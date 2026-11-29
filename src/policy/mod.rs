@@ -43,6 +43,10 @@
 //! and mandatory contexts, those of the `user` policies of its uid, and those of the `group`
 //! policies of its gids.
 //!
+//! Its gids are those that its socket tells, which it does on Linux 4.13 and later alone. On Linux
+//! before 4.13, on Android, on macOS and on the BSDs, a peer has no gids: no `group` policy applies
+//! to it, and no connect rule that names a group matches its client, `<deny>` rules included.
+//!
 //! The names of the users and groups are resolved to ids as the policy is built, through [`Ids`],
 //! and a name that is all digits is the id itself. A policy of a name that does not resolve is
 //! left out, with a warning, as is a connect rule that names one.
