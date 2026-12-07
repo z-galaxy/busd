@@ -1,4 +1,4 @@
-# Run `cargo test` on windwos, linux and mac
+# Run tests on Linux and macOS; check MSRV, formatting, lints, and the plain binary
 name: CI
 
 on:
