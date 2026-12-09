@@ -43,6 +43,12 @@ use crate::trace;
 /// that is partly in, and of the message after it. A platform that hands out the FDs of several
 /// writes with one read only makes fewer sets.
 ///
+/// Where the kernel drops FDs that come in, as Linux does those that the process has no room for,
+/// those of the reads after it close, as there is no telling which messages they are for. Each
+/// message before the first one that then lacks FDs is taken as ever, and that one is an error that
+/// says why, rather than take those of the messages after it. A hand-over carries that over to the
+/// next instance. macOS fails the read instead, which is an error too.
+///
 /// # The end
 ///
 /// The stream ends once the client has closed its end of the socket or shut its writes down, at the
@@ -72,6 +78,9 @@ pub struct Reader {
     /// How many of `fds` came with each read whose file descriptors are still among them, oldest
     /// first.
     fd_sets: VecDeque<usize>,
+    /// Whether the kernel dropped file descriptors that came in, after which those that come
+    /// close.
+    fds_dropped: bool,
     /// Whether the stream ended, at EOF or on an error.
     ///
     /// Nothing comes out after that.
@@ -107,6 +116,7 @@ impl Reader {
             long_filled: 0,
             fds: Vec::new(),
             fd_sets: VecDeque::new(),
+            fds_dropped: false,
             ended: false,
         }
     }
@@ -117,6 +127,8 @@ impl Reader {
     /// It yields `unread` first, and then what it reads from the socket. `unread` holds the bytes
     /// that the previous instance read but no message took, from the start of a message. `fds`
     /// holds the file descriptors that came with those bytes and that no message took.
+    /// `fds_dropped` is whether the kernel dropped FDs that came in before, after which those that
+    /// come close, as they did in the previous instance.
     ///
     /// The FDs wait as one set, which stands for the sets that waited in the previous instance.
     /// There was at least one such set, so no more sets wait here than waited there. If `unread`
@@ -124,7 +136,12 @@ impl Reader {
     /// own allocation, as any such message does. Any other bytes go into the buffer that the reader
     /// reads into.
     #[cfg(target_os = "linux")]
-    pub fn taken_over(socket: Rc<UnixStream<Local>>, unread: Vec<u8>, fds: Vec<OwnedFd>) -> Self {
+    pub fn taken_over(
+        socket: Rc<UnixStream<Local>>,
+        unread: Vec<u8>,
+        fds: Vec<OwnedFd>,
+        fds_dropped: bool,
+    ) -> Self {
         let fd_sets = match fds.len() {
             0 => VecDeque::new(),
             count => VecDeque::from([count]),
@@ -155,6 +172,7 @@ impl Reader {
             long_filled,
             fds,
             fd_sets,
+            fds_dropped,
             ended: false,
         }
     }
@@ -181,6 +199,13 @@ impl Reader {
         };
 
         (unread, self.fds)
+    }
+
+    /// Whether the kernel dropped file descriptors that came in, after which those that come close,
+    /// for the next instance to go on with.
+    #[cfg(target_os = "linux")]
+    pub(super) fn fds_dropped(&self) -> bool {
+        self.fds_dropped
     }
 
     /// Whether the client closed its end of the socket or shut its writes down, the bus shut the
@@ -270,7 +295,8 @@ impl Reader {
                         cx,
                         room,
                         &mut self.fds,
-                        &mut self.fd_sets
+                        &mut self.fd_sets,
+                        &mut self.fds_dropped,
                     ))?;
                     if read == 0 {
                         return Poll::Ready(Err(ended_in_a_message()));
@@ -347,7 +373,8 @@ impl Reader {
             cx,
             room,
             &mut self.fds,
-            &mut self.fd_sets
+            &mut self.fd_sets,
+            &mut self.fds_dropped,
         ))?;
         self.end += read;
 
@@ -359,7 +386,14 @@ impl Reader {
     fn frame(&mut self, bytes: Vec<u8>) -> zbus::Result<Message> {
         // Fewer FDs than the header counts are an error of the message, which takes none of them.
         let waiting = self.fds.len();
-        let msg = Message::from_parts(bytes, &mut self.fds)?;
+        let msg = match Message::from_parts(bytes, &mut self.fds) {
+            // The message lacks FDs that the kernel dropped, or those of the reads after them,
+            // which closed.
+            Err(zbus::Error::MissingParameter(_)) if self.fds_dropped => {
+                return Err(fds_dropped_error())
+            }
+            msg => msg?,
+        };
         let mut taken = waiting - self.fds.len();
         while let Some(set) = self.fd_sets.front_mut() {
             if *set > taken {
@@ -383,6 +417,7 @@ impl fmt::Debug for Reader {
             .field("long_filled", &self.long_filled)
             .field("fds", &self.fds.len())
             .field("fd_sets", &self.fd_sets)
+            .field("fds_dropped", &self.fds_dropped)
             .field("ended", &self.ended)
             .finish()
     }
@@ -392,19 +427,27 @@ impl fmt::Debug for Reader {
 /// 0 at EOF.
 ///
 /// The file descriptors that came join those that wait in `fds`, as their own set in `fd_sets`. If
-/// [`MAX_FD_SETS`] sets wait already, that is an error.
+/// [`MAX_FD_SETS`] sets wait already, that is an error. Once the kernel dropped some that came in,
+/// as `fds_dropped` says, which this sets, those that come close instead: see [`Reader`].
 fn poll_recv(
     stream: &UnixStream<Local>,
     cx: &mut Context<'_>,
     room: &mut [u8],
     fds: &mut Vec<OwnedFd>,
     fd_sets: &mut VecDeque<usize>,
+    fds_dropped: &mut bool,
 ) -> Poll<zbus::Result<usize>> {
     let zocket::Received {
         len: read,
         fds: mut came,
+        control_truncated,
         ..
     } = ready!(stream.poll_read_with(cx, |stream| zocket::recvmsg(stream, room)))?;
+    if *fds_dropped {
+        came.clear();
+    } else if control_truncated {
+        *fds_dropped = true;
+    }
     if !came.is_empty() {
         if fd_sets.len() == MAX_FD_SETS {
             return Poll::Ready(Err(io::Error::new(
@@ -436,6 +479,11 @@ fn ended_in_a_message() -> zbus::Error {
         "the input ended in the middle of a message",
     )
     .into()
+}
+
+/// The error of a message that lacks file descriptors, once the kernel dropped some that came in.
+pub(super) fn fds_dropped_error() -> zbus::Error {
+    io::Error::other("the kernel dropped file descriptors that came in over the socket").into()
 }
 
 /// The error of a handshake that went wrong, as `what` says.

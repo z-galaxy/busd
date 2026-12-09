@@ -13,8 +13,10 @@
 //! ```text
 //! offset  size            field
 //!      0  8               b"busd-cnx"
-//!      8  2               format version, 1
-//!     10  2               flags: bit 0 if the client passes file descriptors; no other bits
+//!      8  2               format version, 2
+//!     10  2               flags: bit 0 if the client passes file descriptors, bit 1 if the
+//!                         kernel dropped file descriptors that came in over the socket; no
+//!                         other bits
 //!     12  4               W, the number of whole messages left to write
 //!     16  8               U, the length of the unread bytes
 //!     24  8               C, the length of the rest of a partly written message
@@ -58,6 +60,9 @@ pub struct Handover {
     /// took, in the order that they came in.
     pub(super) unread: Vec<u8>,
     pub(super) unread_fds: Vec<OwnedFd>,
+    /// Whether the kernel dropped file descriptors that came in over the socket, after which those
+    /// that come close: see [`Reader`](super::Reader).
+    pub(super) fds_dropped: bool,
     /// The rest of a partly written message, without its file descriptors, which went with its
     /// first byte.
     pub(super) rest: Vec<u8>,
@@ -91,6 +96,7 @@ impl fmt::Debug for Handover {
             .field("fd_passing", &self.fd_passing)
             .field("unread_len", &self.unread_len())
             .field("unread_fds", &self.unread_fds.len())
+            .field("fds_dropped", &self.fds_dropped)
             .field("unwritten_len", &self.unwritten_len())
             .field("unwritten_fds", &unwritten_fds)
             .finish()
@@ -134,7 +140,13 @@ impl Save for Handover {
             .iter()
             .map(|msg| Ok([count(msg.data().len())?, count(msg.data().fds().len())?]))
             .collect::<io::Result<Vec<_>>>()?;
-        let flags = if self.fd_passing { FD_PASSING } else { 0 };
+        let mut flags = 0;
+        if self.fd_passing {
+            flags |= FD_PASSING;
+        }
+        if self.fds_dropped {
+            flags |= FDS_DROPPED;
+        }
 
         // Nothing fails from here on.
         let mut record = Record(dest);
@@ -205,7 +217,7 @@ impl Restore for Handover {
             _ => return Err(malformed()),
         }
         let flags = u16::from_le_bytes(field(record, 10)?);
-        if flags & !FD_PASSING != 0 || field::<4>(record, 36)? != [0; 4] {
+        if flags & !(FD_PASSING | FDS_DROPPED) != 0 || field::<4>(record, 36)? != [0; 4] {
             return Err(malformed());
         }
         let kept = count_at(record, 12)?;
@@ -263,6 +275,7 @@ impl Restore for Handover {
             fd_passing: flags & FD_PASSING != 0,
             unread: unread.to_vec(),
             unread_fds,
+            fds_dropped: flags & FDS_DROPPED != 0,
             rest: rest.to_vec(),
             kept,
         })
@@ -363,9 +376,12 @@ fn invalid_input(reason: &'static str) -> io::Error {
 /// The bytes that start a record.
 const MAGIC: &[u8] = b"busd-cnx";
 /// Record format version. Readers reject records with a newer version.
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 /// The flag of a record of a client that passes file descriptors.
 const FD_PASSING: u16 = 1;
+/// The flag of a record of a connection whose kernel dropped file descriptors that came in over its
+/// socket.
+const FDS_DROPPED: u16 = 1 << 1;
 /// The length of a record's header, after which comes the table of the whole messages.
 const HEADER: usize = 40;
 /// The length of an entry of the table: a message's length, then its number of file descriptors,

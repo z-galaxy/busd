@@ -17,6 +17,7 @@ use zbus::{wire::Fd, Guid, MessageStream};
 use zruntime::Task;
 #[cfg(target_os = "linux")]
 use {
+    futures_util::FutureExt,
     rustix::process::{getrlimit, setrlimit, Resource, Rlimit},
     std::{env, os::fd::AsRawFd, process::Command},
 };
@@ -324,6 +325,72 @@ fn missing_fds_end_the_input() {
         let error = reader.next().await.unwrap().unwrap_err();
         assert!(matches!(error, zbus::Error::MissingParameter(_)), "{error}");
         assert!(reader.next().await.is_none());
+    });
+}
+
+/// Where the kernel drops the file descriptors that come in, as Linux does those that the process
+/// has no room for, the messages before the first one that then lacks FDs are taken, those that
+/// came in the same read included, and that one is an error that says why. The input ends after it.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn a_message_whose_fds_the_kernel_dropped_is_an_error() {
+    if !in_own_process(
+        module_path!(),
+        "a_message_whose_fds_the_kernel_dropped_is_an_error",
+    ) {
+        return;
+    }
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        let (_ours, theirs) = fd_pair();
+        let before = signal(10, 0);
+        let lacking = signal_with_fds(&[&theirs]);
+        // The first write brings no FD, so the read that takes it goes on to take the second.
+        send_raw(&client, before.data().bytes(), &[]);
+        send_raw(&client, lacking.data().bytes(), &[theirs.as_fd()]);
+
+        let took = at_the_fd_limit(|| reader.next().now_or_never());
+        let took = took.flatten().expect("the messages are there to read");
+        assert_eq!(took.unwrap().data().bytes(), before.data().bytes());
+        let error = reader.next().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), read::fds_dropped_error().to_string());
+        assert!(reader.next().await.is_none());
+    });
+}
+
+/// The file descriptors that come in after those that the kernel dropped close, rather than go to
+/// the message that lacks those, which is an error.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn fds_after_those_that_the_kernel_dropped_close() {
+    if !in_own_process(
+        module_path!(),
+        "fds_after_those_that_the_kernel_dropped_close",
+    ) {
+        return;
+    }
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        let (_ours, theirs) = fd_pair();
+        let lacking = signal_with_fds(&[&theirs]);
+        let (start, rest) = lacking.data().bytes().split_at(40);
+        send_raw(&client, start, &[theirs.as_fd()]);
+        assert!(at_the_fd_limit(|| reader.next().now_or_never()).is_none());
+
+        // The next FD to come, which the message would take, is the only read end of a pipe.
+        let write_end = {
+            let (read_end, write_end) = io::pipe().unwrap();
+            send_raw(&client, rest, &[read_end.as_fd()]);
+
+            write_end
+        };
+        let error = reader.next().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), read::fds_dropped_error().to_string());
+        assert_read_end_closed(&write_end);
     });
 }
 
@@ -1331,7 +1398,8 @@ mod linux {
             let bytes = msg.data().bytes();
             for taken in [5, 30] {
                 let (bus, client) = pair();
-                let mut reader = Reader::taken_over(bus, bytes[..taken].to_vec(), Vec::new());
+                let mut reader =
+                    Reader::taken_over(bus, bytes[..taken].to_vec(), Vec::new(), false);
 
                 assert!(poll_once(&mut reader).await.is_pending());
                 send_raw(&client, &bytes[taken..], &[]);
@@ -1353,14 +1421,14 @@ mod linux {
             let long = signal(10_000, 7);
             let bytes = long.data().bytes();
             let (bus, client) = pair();
-            let mut reader = Reader::taken_over(bus.clone(), bytes.to_vec(), Vec::new());
+            let mut reader = Reader::taken_over(bus.clone(), bytes.to_vec(), Vec::new(), false);
             assert_eq!(next(&mut reader).await.data().bytes(), bytes);
             assert!(poll_once(&mut reader).await.is_pending());
 
             let (ours, theirs) = fd_pair();
             let after = signal_with_fds(&[&theirs]);
             let fds = vec![OwnedFd::from(theirs.try_clone().unwrap())];
-            let mut reader = Reader::taken_over(bus.clone(), bytes[..3000].to_vec(), fds);
+            let mut reader = Reader::taken_over(bus.clone(), bytes[..3000].to_vec(), fds, false);
             assert!(poll_once(&mut reader).await.is_pending());
             send_raw(&client, &bytes[3000..6000], &[]);
             assert!(poll_once(&mut reader).await.is_pending());
@@ -1368,7 +1436,7 @@ mod linux {
             assert_eq!(unread, bytes[..6000]);
             assert_eq!(fds.len(), 1);
 
-            let mut reader = Reader::taken_over(bus, unread, fds);
+            let mut reader = Reader::taken_over(bus, unread, fds, false);
             let mut rest = bytes[6000..].to_vec();
             rest.extend_from_slice(after.data().bytes());
             send_raw(&client, &rest, &[]);
@@ -1392,7 +1460,7 @@ mod linux {
             let bytes = long.data().bytes();
             let mut unread = msg.data().bytes().to_vec();
             unread.extend_from_slice(&bytes[..3000]);
-            let mut reader = Reader::taken_over(bus, unread, Vec::new());
+            let mut reader = Reader::taken_over(bus, unread, Vec::new(), false);
             assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
             assert!(poll_once(&mut reader).await.is_pending());
 
@@ -1754,6 +1822,16 @@ pub(super) async fn read_to_end(client: &UnixStream<Local>) -> Vec<u8> {
 /// It is far longer than the tests wait for what should happen at once, so that a send that waits
 /// for no reason fails the test.
 pub(super) const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Check that `write_end` has no read end open, which makes a write fail.
+#[cfg(target_os = "linux")]
+pub(super) fn assert_read_end_closed(write_end: &io::PipeWriter) {
+    let written = (&*write_end).write(b"!");
+    assert!(
+        matches!(&written, Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
+        "a read end is open: {written:?}"
+    );
+}
 
 /// Whether `test`, a test of `module`, runs in this process on its own.
 ///

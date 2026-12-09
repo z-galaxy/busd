@@ -117,12 +117,13 @@ impl Connection {
             fd_passing,
             unread,
             unread_fds,
+            fds_dropped,
             rest,
             kept,
         } = handover;
         let socket = std::os::unix::net::UnixStream::from(socket);
         let socket = Rc::new(UnixStream::from_std(&runtime::local()?, socket)?);
-        let reader = Reader::taken_over(socket.clone(), unread, unread_fds);
+        let reader = Reader::taken_over(socket.clone(), unread, unread_fds, fds_dropped);
         let outgoing = Outgoing::taken_over(rest, kept);
 
         Ok((
@@ -229,7 +230,8 @@ impl Connection {
     /// This takes the connection and the reader, so the bus writes nothing more to the client, and
     /// reads nothing more from it. The socket closes with them, so the hand-over holds a duplicate
     /// of it. It also holds the unread bytes of `reader`, and what is left to write to the client,
-    /// with the file descriptors of both.
+    /// with the file descriptors of both, and whether the kernel dropped file descriptors that came
+    /// in over the socket.
     ///
     /// There is no hand-over if the bus is disconnecting the client, or if the client's socket
     /// fails to be duplicated. The socket closes then, which disconnects the client.
@@ -256,6 +258,7 @@ impl Connection {
             }
         };
         let (rest, kept) = outgoing.into_unwritten();
+        let fds_dropped = reader.fds_dropped();
         let (unread, unread_fds) = reader.into_unread();
 
         Some(Handover {
@@ -263,6 +266,7 @@ impl Connection {
             fd_passing: self.fd_passing,
             unread,
             unread_fds,
+            fds_dropped,
             rest,
             kept,
         })
