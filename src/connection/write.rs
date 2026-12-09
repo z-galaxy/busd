@@ -8,8 +8,6 @@ use std::{
 
 use zbus::Message;
 
-use super::socket;
-
 /// What is left to write to a client, in the order that it goes out, and how much of what the bus
 /// queued was written.
 #[derive(Debug)]
@@ -135,7 +133,7 @@ impl Outgoing {
                     _ => Vec::new(),
                 };
 
-                socket::send(socket, &bufs[..len], &fds)
+                zocket::sendmsg(socket, &bufs[..len], &fds)
             };
             let sent = match sent {
                 Ok(sent) => sent,

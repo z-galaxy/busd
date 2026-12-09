@@ -5,7 +5,7 @@ use std::{
     fmt,
     future::poll_fn,
     io, mem,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::OwnedFd,
     pin::Pin,
     rc::Rc,
     task::{ready, Context, Poll},
@@ -17,10 +17,7 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use zbus::{message::PrimaryHeader, Message, OwnedGuid};
 use zruntime::{net::unix::UnixStream, Local};
 
-use super::{
-    handshake::{write_answer, Server},
-    socket,
-};
+use super::handshake::{write_answer, Server};
 use crate::trace;
 
 /// The reader of a client's messages.
@@ -403,9 +400,11 @@ fn poll_recv(
     fds: &mut Vec<OwnedFd>,
     fd_sets: &mut VecDeque<usize>,
 ) -> Poll<zbus::Result<usize>> {
-    let mut came = Vec::new();
-    let read =
-        ready!(stream.poll_read_with(cx, |stream| socket::recv(stream.as_fd(), room, &mut came)))?;
+    let zocket::Received {
+        len: read,
+        fds: mut came,
+        ..
+    } = ready!(stream.poll_read_with(cx, |stream| zocket::recvmsg(stream, room)))?;
     if !came.is_empty() {
         if fd_sets.len() == MAX_FD_SETS {
             return Poll::Ready(Err(io::Error::new(

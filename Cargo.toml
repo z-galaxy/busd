@@ -93,6 +93,9 @@ rustix = { version = "1.1.2", default-features = false, features = [
 foldhash = "0.2.0"
 # Draws the diagrams of the docs, which are in mermaid, in the HTML that `cargo doc` builds.
 simple-mermaid = "0.2.0"
+# Reads and writes the sockets of the clients, with the file descriptors that go along with the
+# bytes.
+zocket = "0.1.0"
 
 # Restarts through the file descriptor store of systemd, with the clients connected throughout.
 # busd's record of each client's connection is an item of zoter's hand-over.

@@ -15,7 +15,6 @@ pub use handover::Handover;
 mod handshake;
 mod read;
 pub use read::Reader;
-mod socket;
 mod write;
 
 use std::{
