@@ -15,6 +15,11 @@ use ntest::timeout;
 use serde_bytes::Bytes;
 use zbus::{wire::Fd, Guid, MessageStream};
 use zruntime::Task;
+#[cfg(target_os = "linux")]
+use {
+    rustix::process::{getrlimit, setrlimit, Resource, Rlimit},
+    std::{env, os::fd::AsRawFd, process::Command},
+};
 
 use super::*;
 use crate::testing::within;
@@ -1749,3 +1754,59 @@ pub(super) async fn read_to_end(client: &UnixStream<Local>) -> Vec<u8> {
 /// It is far longer than the tests wait for what should happen at once, so that a send that waits
 /// for no reason fails the test.
 pub(super) const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether `test`, a test of `module`, runs in this process on its own.
+///
+/// A test that changes what the whole process may do, such as how many file descriptors it may
+/// have open, can't run among the threads of the other tests. In the test's own process, which
+/// runs that test alone, this is true, and the test goes on. Anywhere else, this runs the test in
+/// its own process and checks that it passed, and the test is done.
+#[cfg(target_os = "linux")]
+pub(super) fn in_own_process(module: &str, test: &str) -> bool {
+    if env::var_os(OWN_PROCESS).is_some() {
+        return true;
+    }
+    // A test goes by its path in the crate, which leaves the name of the crate out.
+    let (_, module) = module.split_once("::").expect("the module is in the crate");
+    let test = format!("{module}::{test}");
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", &test])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .unwrap();
+    // A process that finds no test of that name succeeds all the same.
+    let passed = String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok"));
+    assert!(output.status.success() && passed, "{output:?}");
+
+    false
+}
+
+/// What `f` gives, called while the process has as many file descriptors open as it may, so that
+/// opening or duplicating an FD in `f` fails.
+#[cfg(target_os = "linux")]
+pub(super) fn at_the_fd_limit<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let limit = getrlimit(Resource::Nofile);
+    // A duplicate takes the first FD that isn't open, and this one closes at once. With the limit
+    // at that FD, every FD that the process may have is open.
+    let first_free = io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .unwrap()
+        .as_raw_fd();
+    let at_the_limit = Rlimit {
+        current: Some(u64::try_from(first_free).unwrap()),
+        ..limit
+    };
+    setrlimit(Resource::Nofile, at_the_limit).unwrap();
+    let given = f();
+    setrlimit(Resource::Nofile, limit).unwrap();
+
+    given
+}
+
+/// The environment variable that tells a test that it runs in its own process.
+#[cfg(target_os = "linux")]
+const OWN_PROCESS: &str = "BUSD_TEST_OWN_PROCESS";

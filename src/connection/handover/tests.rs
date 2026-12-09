@@ -1,27 +1,24 @@
 use std::{
-    env,
     fs::File,
     io::{self, Read},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{fs::MetadataExt, net},
     },
-    process::Command,
     rc::Rc,
     time::Duration,
 };
 
 use futures_util::future::join;
 use ntest::timeout;
-use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 
 use super::*;
 use crate::{
     connection::{
         tests::{
-            concat, connection, fd_pair, fill, name, next, pair, poll_once, read_exact, read_fill,
-            read_to_end, recv_exact, send_raw, signal, signal_with_fds, start_send, write_all,
-            LONG_TIMEOUT,
+            at_the_fd_limit, concat, connection, fd_pair, fill, in_own_process, name, next, pair,
+            poll_once, read_exact, read_fill, read_to_end, recv_exact, send_raw, signal,
+            signal_with_fds, start_send, write_all, LONG_TIMEOUT,
         },
         Connection, Reader,
     },
@@ -364,7 +361,10 @@ fn hand_overs_take_what_the_paused_sends_left() {
 #[test]
 #[timeout(30000)]
 fn clients_that_fail_to_be_handed_over_are_disconnected() {
-    if !in_own_process("clients_that_fail_to_be_handed_over_are_disconnected") {
+    if !in_own_process(
+        module_path!(),
+        "clients_that_fail_to_be_handed_over_are_disconnected",
+    ) {
         return;
     }
     crate::testing::block_on(async {
@@ -636,58 +636,3 @@ fn owned(fd: &impl AsFd) -> OwnedFd {
 async fn sleep(duration: Duration) {
     runtime::local().unwrap().sleep(duration).await;
 }
-
-/// Whether `test`, a test of this module, runs in this process on its own.
-///
-/// A test that changes what the whole process may do, such as how many file descriptors it may
-/// have open, can't run among the threads of the other tests. In the test's own process, which
-/// runs that test alone, this is true, and the test goes on. Anywhere else, this runs the test in
-/// its own process and checks that it passed, and the test is done.
-fn in_own_process(test: &str) -> bool {
-    if env::var_os(OWN_PROCESS).is_some() {
-        return true;
-    }
-    // A test goes by its path in the crate, which leaves the name of the crate out.
-    let (_, module) = module_path!()
-        .split_once("::")
-        .expect("the module is in the crate");
-    let test = format!("{module}::{test}");
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", &test])
-        .env(OWN_PROCESS, "1")
-        .output()
-        .unwrap();
-    // A process that finds no test of that name succeeds all the same.
-    let passed = String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok"));
-    assert!(output.status.success() && passed, "{output:?}");
-
-    false
-}
-
-/// What `f` gives, called while the process has as many file descriptors open as it may, so that
-/// opening or duplicating an FD in `f` fails.
-fn at_the_fd_limit<F, T>(f: F) -> T
-where
-    F: FnOnce() -> T,
-{
-    let limit = getrlimit(Resource::Nofile);
-    // A duplicate takes the first FD that isn't open, and this one closes at once. With the limit
-    // at that FD, every FD that the process may have is open.
-    let first_free = io::stderr()
-        .as_fd()
-        .try_clone_to_owned()
-        .unwrap()
-        .as_raw_fd();
-    let at_the_limit = Rlimit {
-        current: Some(u64::try_from(first_free).unwrap()),
-        ..limit
-    };
-    setrlimit(Resource::Nofile, at_the_limit).unwrap();
-    let given = f();
-    setrlimit(Resource::Nofile, limit).unwrap();
-
-    given
-}
-
-/// The environment variable that tells a test that it runs in its own process.
-const OWN_PROCESS: &str = "BUSD_TEST_OWN_PROCESS";
