@@ -1,27 +1,25 @@
 use std::{
-    env,
     fs::File,
     io::{self, Read},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{fs::MetadataExt, net},
     },
-    process::Command,
     rc::Rc,
     time::Duration,
 };
 
-use futures_util::future::join;
+use futures_util::{future::join, FutureExt, StreamExt};
 use ntest::timeout;
-use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 
 use super::*;
 use crate::{
     connection::{
+        read::fds_dropped_error,
         tests::{
-            concat, connection, fd_pair, fill, name, next, pair, poll_once, read_exact, read_fill,
-            read_to_end, recv_exact, send_raw, signal, signal_with_fds, start_send, write_all,
-            LONG_TIMEOUT,
+            assert_read_end_closed, at_the_fd_limit, concat, connection, fd_pair, fill,
+            in_own_process, name, next, pair, poll_once, read_exact, read_fill, read_to_end,
+            recv_exact, send_raw, signal, signal_with_fds, start_send, write_all, LONG_TIMEOUT,
         },
         Connection, Reader,
     },
@@ -30,9 +28,9 @@ use crate::{
 };
 
 /// A hand-over goes through its record and its file descriptors whole: the socket, whether the
-/// client passes FDs, the unread bytes with their FDs, and what is left to write. The unread bytes
-/// run from the start of a message. What is left to write is the rest of a message, and whole
-/// messages with their FDs.
+/// client passes FDs, the unread bytes with their FDs, whether the kernel dropped FDs that came in,
+/// and what is left to write. The unread bytes run from the start of a message. What is left to
+/// write is the rest of a message, and whole messages with their FDs.
 #[test]
 fn records_go_through_whole() {
     let pairs: Vec<_> = (0..4).map(|_| fd_pair()).collect();
@@ -42,23 +40,27 @@ fn records_go_through_whole() {
     partly.extend_from_slice(&signal(100, 3).data().bytes()[..30]);
     let cases = [
         // Nothing but the socket.
-        (false, Vec::new(), 0, Vec::new(), Vec::new()),
+        (false, Vec::new(), 0, false, Vec::new(), Vec::new()),
         // Unread bytes: whole messages and the start of one, with the FD that one of the messages
         // carries, and an FD for a message to come.
-        (true, partly.clone(), 2, Vec::new(), Vec::new()),
+        (true, partly.clone(), 2, false, Vec::new(), Vec::new()),
         // The start of a message longer than a reader reads at a time.
         (
             true,
             long.data().bytes()[..6000].to_vec(),
             0,
+            false,
             Vec::new(),
             Vec::new(),
         ),
+        // The kernel dropped FDs that came in, from a client that doesn't pass any.
+        (false, Vec::new(), 0, true, Vec::new(), Vec::new()),
         // What is left to write: the rest of a message, and whole ones, with FDs.
         (
             true,
             Vec::new(),
             0,
+            false,
             long.data().bytes()[3..].to_vec(),
             vec![
                 signal_with_fds(&[theirs(1)]),
@@ -67,23 +69,25 @@ fn records_go_through_whole() {
             ],
         ),
         // A message alone, whose length is a multiple of 8, so that no zeros follow it.
-        (true, Vec::new(), 0, Vec::new(), vec![signal(4, 5)]),
+        (true, Vec::new(), 0, false, Vec::new(), vec![signal(4, 5)]),
         // All of those.
         (
             true,
             partly,
             1,
+            true,
             long.data().bytes()[5000..].to_vec(),
             vec![signal(20, 6), signal_with_fds(&[theirs(1), theirs(3)])],
         ),
     ];
-    for (fd_passing, unread, unread_fds, rest, kept) in cases {
+    for (fd_passing, unread, unread_fds, fds_dropped, rest, kept) in cases {
         let (socket, _peer) = net::UnixStream::pair().unwrap();
         let handover = Handover {
             socket: socket.into(),
             fd_passing,
             unread,
             unread_fds: (0..unread_fds).map(|i| owned(theirs(i))).collect(),
+            fds_dropped,
             rest,
             kept,
         };
@@ -107,6 +111,7 @@ fn records_are_saved_into_their_length_alone() {
         fd_passing: true,
         unread: vec![1; 10],
         unread_fds: Vec::new(),
+        fds_dropped: false,
         rest: Vec::new(),
         kept: vec![signal(10, 1)],
     };
@@ -123,7 +128,7 @@ fn records_are_saved_into_their_length_alone() {
 /// Restoring a record that no hand-over saved, or a record that comes with other file descriptors
 /// than it counts, fails rather than panicking, and the file descriptors close. The cases include a
 /// record of a later version, which this version can't read, and spoiled records of every other
-/// kind.
+/// kind, such as a record of an earlier version, which this version doesn't take over.
 #[test]
 fn malformed_records_are_refused() {
     let pairs: Vec<_> = (0..3).map(|_| fd_pair()).collect();
@@ -135,6 +140,7 @@ fn malformed_records_are_refused() {
         // Not a multiple of 8 long, so that zeros follow it.
         unread: concat(&[signal(5, 2)])[..21].to_vec(),
         unread_fds: vec![owned(&pairs[1].1), owned(&pairs[2].1)],
+        fds_dropped: true,
         rest: vec![7; 13],
         kept: kept.to_vec(),
     };
@@ -170,13 +176,14 @@ fn malformed_records_are_refused() {
             invalid,
         ),
         ("version 0", Box::new(|r| u16_at(r, 8, 0)), 4, invalid),
+        ("version 1", Box::new(|r| u16_at(r, 8, 1)), 4, invalid),
         (
-            "version 2",
-            Box::new(|r| u16_at(r, 8, 2)),
+            "version 3",
+            Box::new(|r| u16_at(r, 8, 3)),
             4,
             io::ErrorKind::Unsupported,
         ),
-        ("unknown flag", Box::new(|r| u16_at(r, 10, 3)), 4, invalid),
+        ("unknown flag", Box::new(|r| u16_at(r, 10, 7)), 4, invalid),
         ("not 0", Box::new(|r| r[38] = 1), 4, invalid),
         (
             "one message more",
@@ -364,7 +371,10 @@ fn hand_overs_take_what_the_paused_sends_left() {
 #[test]
 #[timeout(30000)]
 fn clients_that_fail_to_be_handed_over_are_disconnected() {
-    if !in_own_process("clients_that_fail_to_be_handed_over_are_disconnected") {
+    if !in_own_process(
+        module_path!(),
+        "clients_that_fail_to_be_handed_over_are_disconnected",
+    ) {
         return;
     }
     crate::testing::block_on(async {
@@ -380,6 +390,49 @@ fn clients_that_fail_to_be_handed_over_are_disconnected() {
         assert!(at_the_fd_limit(|| connection.hand_over(reader)).is_none());
         read_fill(&client, filled).await;
         assert_eq!(within(read_to_end(&client)).await, b"");
+    });
+}
+
+/// A hand-over carries over that the kernel dropped file descriptors that came in: in the next
+/// instance too, those that come close, and the message that lacks those that were dropped is an
+/// error.
+#[test]
+#[timeout(30000)]
+fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
+    if !in_own_process(
+        module_path!(),
+        "hand_overs_carry_over_that_the_kernel_dropped_fds",
+    ) {
+        return;
+    }
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus.clone());
+        let connection = connection(bus, LONG_TIMEOUT);
+        let (_ours, theirs) = fd_pair();
+        let lacking = signal_with_fds(&[&theirs]);
+        let (start, rest) = lacking.data().bytes().split_at(40);
+        send_raw(&client, start, &[theirs.as_fd()]);
+        assert!(at_the_fd_limit(|| reader.next().now_or_never()).is_none());
+
+        let handover = alone(connection).hand_over(reader).unwrap();
+        assert!(handover.fds_dropped);
+        assert_eq!(handover.unread, start);
+        assert!(handover.unread_fds.is_empty());
+        // The next FD to come, which the message would take, is the only read end of a pipe.
+        let write_end = {
+            let (read_end, write_end) = io::pipe().unwrap();
+            send_raw(&client, rest, &[read_end.as_fd()]);
+
+            write_end
+        };
+        let handover = carried(handover, true);
+        let (mut reader, _connection) =
+            Connection::taken_over(handover, name(), LONG_TIMEOUT).unwrap();
+
+        let error = reader.next().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), fds_dropped_error().to_string());
+        assert_read_end_closed(&write_end);
     });
 }
 
@@ -584,6 +637,7 @@ fn assert_same(restored: &Handover, handover: &Handover) {
         identities(&restored.unread_fds),
         identities(&handover.unread_fds)
     );
+    assert_eq!(restored.fds_dropped, handover.fds_dropped);
     assert_eq!(restored.rest, handover.rest);
     assert_eq!(restored.kept.len(), handover.kept.len());
     for (restored, kept) in restored.kept.iter().zip(&handover.kept) {
@@ -636,58 +690,3 @@ fn owned(fd: &impl AsFd) -> OwnedFd {
 async fn sleep(duration: Duration) {
     runtime::local().unwrap().sleep(duration).await;
 }
-
-/// Whether `test`, a test of this module, runs in this process on its own.
-///
-/// A test that changes what the whole process may do, such as how many file descriptors it may
-/// have open, can't run among the threads of the other tests. In the test's own process, which
-/// runs that test alone, this is true, and the test goes on. Anywhere else, this runs the test in
-/// its own process and checks that it passed, and the test is done.
-fn in_own_process(test: &str) -> bool {
-    if env::var_os(OWN_PROCESS).is_some() {
-        return true;
-    }
-    // A test goes by its path in the crate, which leaves the name of the crate out.
-    let (_, module) = module_path!()
-        .split_once("::")
-        .expect("the module is in the crate");
-    let test = format!("{module}::{test}");
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", &test])
-        .env(OWN_PROCESS, "1")
-        .output()
-        .unwrap();
-    // A process that finds no test of that name succeeds all the same.
-    let passed = String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok"));
-    assert!(output.status.success() && passed, "{output:?}");
-
-    false
-}
-
-/// What `f` gives, called while the process has as many file descriptors open as it may, so that
-/// opening or duplicating an FD in `f` fails.
-fn at_the_fd_limit<F, T>(f: F) -> T
-where
-    F: FnOnce() -> T,
-{
-    let limit = getrlimit(Resource::Nofile);
-    // A duplicate takes the first FD that isn't open, and this one closes at once. With the limit
-    // at that FD, every FD that the process may have is open.
-    let first_free = io::stderr()
-        .as_fd()
-        .try_clone_to_owned()
-        .unwrap()
-        .as_raw_fd();
-    let at_the_limit = Rlimit {
-        current: Some(u64::try_from(first_free).unwrap()),
-        ..limit
-    };
-    setrlimit(Resource::Nofile, at_the_limit).unwrap();
-    let given = f();
-    setrlimit(Resource::Nofile, limit).unwrap();
-
-    given
-}
-
-/// The environment variable that tells a test that it runs in its own process.
-const OWN_PROCESS: &str = "BUSD_TEST_OWN_PROCESS";
