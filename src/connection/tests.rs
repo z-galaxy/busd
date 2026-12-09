@@ -110,6 +110,26 @@ fn fd_with_its_message() {
     });
 }
 
+/// The file descriptors that a client sends come in close-on-exec, so that no program that the bus
+/// executes inherits them.
+#[test]
+#[timeout(30000)]
+fn fds_come_in_close_on_exec() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        let (_ours, theirs) = fd_pair();
+        let msg = signal_with_fds(&[&theirs]);
+
+        send_raw(&client, msg.data().bytes(), &[theirs.as_fd()]);
+        let read = next(&mut reader).await;
+        let fds = read.data().fds();
+        assert_eq!(fds.len(), 1);
+        let flags = rustix::io::fcntl_getfd(&fds[0]).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+    });
+}
+
 /// A message takes as many of the file descriptors that came as its header counts, from the first,
 /// in the order that they came in, whichever reads brought them. An FD that came with a message
 /// that counts none waits for the next message.

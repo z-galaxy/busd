@@ -14,7 +14,8 @@ use rustix::net::{
 
 /// One `recvmsg` into `buf`: how many bytes came, 0 at EOF.
 ///
-/// It has room for [`MAX_FDS`] file descriptors, and appends those that come to `fds`.
+/// It has room for [`MAX_FDS`] file descriptors, and appends those that come to `fds`. They come in
+/// close-on-exec (see [`RECV_FLAGS`]).
 ///
 /// On an error, nothing is appended to `fds`.
 pub(super) fn recv(
@@ -25,7 +26,7 @@ pub(super) fn recv(
     let mut iov = [IoSliceMut::new(buf)];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
-    let msg = match recvmsg(socket, &mut iov, &mut control, RecvFlags::empty()) {
+    let msg = match recvmsg(socket, &mut iov, &mut control, RECV_FLAGS) {
         // On Linux, if a peer closes its socket while bytes that it was sent are still unread in
         // it, a read fails with ECONNRESET. It fails only once the reads before it took everything
         // that the peer sent, so that read is EOF, and nothing is lost.
@@ -46,6 +47,14 @@ pub(super) fn recv(
                     "unexpected control message",
                 ))
             }
+        }
+    }
+    // Where the read can't make them close-on-exec, they are made so right after it: a program
+    // that another thread executes in between still inherits them.
+    if RECV_FLAGS.is_empty() {
+        for fd in &received {
+            // This fails only for a descriptor that isn't open, and these are.
+            let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
         }
     }
     fds.append(&mut received);
@@ -88,6 +97,28 @@ pub(super) fn send(
 /// write at most, so this is never full there. macOS passes more, and zbus takes them whole, up to
 /// this many.
 const MAX_FDS: usize = 1024;
+
+/// The flags of each [`recv`]: the file descriptors that come along with the bytes are
+/// close-on-exec, so that no program that the process executes inherits them, where the platform
+/// can receive them so.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+const RECV_FLAGS: RecvFlags = RecvFlags::empty();
 
 /// The flags of each [`send`].
 ///
