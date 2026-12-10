@@ -96,6 +96,8 @@ simple-mermaid = "0.2.0"
 # Reads and writes the sockets of the clients, with the file descriptors that go along with the
 # bytes.
 zocket = "0.2.0"
+# The system calls that busd makes itself, besides zocket's on the sockets of the clients.
+libc = "0.2.191"
 
 # Restarts through the file descriptor store of systemd, with the clients connected throughout.
 # busd's record of each client's connection is an item of zoter's hand-over.
@@ -147,11 +149,6 @@ zruntime = { version = "0.2.4", features = ["helper", "lock", "mpmc"], default-f
 # The comparison with other brokers writes its results as JSON, and reads them back: its runs keep
 # the order of their fields, and their numbers read back exactly as they were written.
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
-
-# The comparison with other brokers measures the CPU time of their processes with `getrusage`,
-# which rustix has no call for.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-libc = "0.2.191"
 
 # The tests restart busd through zoter's fake service manager, and the fake systemd of the
 # benchmark creates its stores with zoter's `testing::store`.

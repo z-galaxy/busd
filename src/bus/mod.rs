@@ -227,7 +227,7 @@ fn default_address() -> String {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            let dir = Path::new("/run/user").join(rustix::process::getuid().to_string());
+            let dir = Path::new("/run/user").join(crate::process::getuid().to_string());
 
             dir.is_dir().then_some(dir)
         })
