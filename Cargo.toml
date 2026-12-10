@@ -162,6 +162,12 @@ features = ["testing"]
 git = "https://github.com/z-galaxy/zbus"
 rev = "3a289f02ea841aa1ffcaaf4283eea2cee0d77c80"
 
+# The next release of zocket adds API that busd needs: the options of a socket, and a non-blocking
+# connection to a unix socket. Until it is out, busd builds on a commit of zocket.
+[patch.crates-io.zocket]
+git = "https://github.com/z-galaxy/zocket"
+rev = "51ea7e9a9c0f6cda646aa8aceda7e175d1e7c68a"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
