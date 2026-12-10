@@ -6,15 +6,17 @@ use std::os::unix::net::UnixDatagram;
 #[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
 use std::{
     collections::HashSet,
-    io::Write,
+    io::{self, Write},
     os::unix::net::UnixStream,
     process::ChildStderr,
+    ptr,
     sync::mpsc::{self, Receiver},
 };
 use std::{
     env::temp_dir,
     fs,
     io::{BufRead, BufReader, Read},
+    os::raw::c_int,
     path::Path,
     process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     str::FromStr,
@@ -30,9 +32,6 @@ use rand::{
     distr::{Alphanumeric, SampleString},
     rng,
 };
-#[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
-use rustix::process::{getuid, prlimit, Resource, Rlimit};
-use rustix::process::{kill_process, Pid, Signal};
 use zbus::{connection, fdo, Address, Connection};
 
 /// On SIGTERM, which service managers and `kill` send to stop a service, busd stops as it does on
@@ -46,7 +45,7 @@ fn sigterm() {
     busd.address();
     assert!(path.exists(), "busd doesn't listen on {}", path.display());
 
-    let status = busd.stop(Signal::TERM);
+    let status = busd.stop(libc::SIGTERM);
     assert!(status.success(), "busd exited with {status}");
     assert!(!path.exists(), "busd left {} behind", path.display());
 }
@@ -60,7 +59,7 @@ fn print_address() {
     let mut busd = Busd::spawn(&format!("unix:path={}", path.display()), Some("trace"));
     busd.address();
 
-    busd.stop(Signal::TERM);
+    busd.stop(libc::SIGTERM);
     let mut rest = String::new();
     busd.stdout.read_to_string(&mut rest).unwrap();
     assert_eq!(rest, "", "busd printed more than its address");
@@ -78,7 +77,7 @@ fn logs_plainly_by_default() {
     let mut busd = Busd::start(command);
     busd.address();
 
-    let status = busd.stop(Signal::TERM);
+    let status = busd.stop(libc::SIGTERM);
     assert!(status.success(), "busd exited with {status}");
     let mut logs = String::new();
     let mut stderr = busd.child.stderr.take().unwrap();
@@ -153,7 +152,7 @@ fn reloads_its_configuration() {
     });
 
     fs::remove_file(&config).unwrap();
-    let status = busd.stop(Signal::TERM);
+    let status = busd.stop(libc::SIGTERM);
     assert!(status.success(), "busd exited with {status}");
 }
 
@@ -178,13 +177,17 @@ fn serves_its_clients_out_of_file_descriptors() {
         let _held = [authenticating(&path), authenticating(&path)];
         // From now on, busd can't open another file descriptor: every one below the limit is open,
         // as the kernel always hands out the lowest free one, the ones held for `_held` included.
-        let pid = Pid::from_child(&busd.child);
-        let limit = Some(lowest_free_fd(pid));
-        let limit = Rlimit {
-            current: limit,
-            maximum: limit,
+        let pid = busd.child.id();
+        let limit = lowest_free_fd(pid);
+        let limit = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
         };
-        prlimit(Some(pid), Resource::Nofile, limit).unwrap();
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: `limit` is the `rlimit` that the call reads, and the null pointer has it write
+        // no other.
+        let set = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, ptr::null_mut()) };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
 
         let late = thread::spawn(move || {
             zruntime::block_on(async {
@@ -212,7 +215,7 @@ fn serves_its_clients_out_of_file_descriptors() {
 
     late.join().unwrap().unwrap();
     logs.until("Accepting new connections again");
-    let status = busd.stop(Signal::TERM);
+    let status = busd.stop(libc::SIGTERM);
     assert!(status.success(), "busd exited with {status}");
 }
 
@@ -258,8 +261,7 @@ where
 #[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
 fn authenticating(path: &Path) -> UnixStream {
     let mut client = UnixStream::connect(path).unwrap();
-    let uid: String = getuid()
-        .as_raw()
+    let uid: String = busd::process::getuid()
         .to_string()
         .bytes()
         .map(|byte| format!("{byte:02x}"))
@@ -275,8 +277,8 @@ fn authenticating(path: &Path) -> UnixStream {
 /// The lowest file descriptor number that the process `pid` doesn't have open. With its limit of
 /// open file descriptors set to this, the process can't open any more.
 #[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
-fn lowest_free_fd(pid: Pid) -> u64 {
-    let open: HashSet<u64> = fs::read_dir(format!("/proc/{}/fd", pid.as_raw_pid()))
+fn lowest_free_fd(pid: u32) -> libc::rlim_t {
+    let open: HashSet<libc::rlim_t> = fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .map(|entry| {
             entry
@@ -397,8 +399,8 @@ impl Busd {
     ///
     /// A busd that doesn't exit so fails the test, which then kills it, rather than hang the test
     /// until it times out, which would leave busd running.
-    fn stop(&mut self, signal: Signal) -> ExitStatus {
-        kill_process(Pid::from_child(&self.child), signal).unwrap();
+    fn stop(&mut self, signal: c_int) -> ExitStatus {
+        busd::testing::kill(&self.child, signal).unwrap();
 
         self.wait()
     }

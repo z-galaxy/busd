@@ -338,7 +338,10 @@ fn unix_socket(addr: &SocketAddr) -> Result<UnixSocket> {
 mod tests {
     use std::{
         fs,
-        os::unix::net::{SocketAddr, UnixListener, UnixStream},
+        os::{
+            fd::AsRawFd,
+            unix::net::{SocketAddr, UnixListener, UnixStream},
+        },
     };
 
     use ntest::timeout;
@@ -376,29 +379,28 @@ mod tests {
     #[test]
     #[timeout(10000)]
     fn bind_leaves_a_busy_socket_file() {
-        use rustix::{
-            io::{ioctl_fionbio, Errno},
-            net::{self, connect, listen, socket, AddressFamily, SocketAddrUnix, SocketType},
-        };
-
         let path = socket_path();
-        let unix = SocketAddrUnix::new(&path).unwrap();
-        let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
-        net::bind(&listener, &unix).unwrap();
-        listen(&listener, 0).unwrap();
+        let addr = SocketAddr::from_pathname(&path).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        // std has the connections that wait for the listener queue up to as many as the system
+        // takes. The shortest queue is full after a few.
+        // SAFETY: The call has no preconditions, and `listener` stays open for as long as it lasts.
+        let listening = unsafe { libc::listen(listener.as_raw_fd(), 0) };
+        assert_eq!(listening, 0, "{}", io::Error::last_os_error());
         // The connections wait until the queue of the listener is full.
         let mut waiting = Vec::new();
         loop {
-            let client = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
-            ioctl_fionbio(&client, true).unwrap();
-            match connect(&client, &unix) {
-                Err(Errno::AGAIN) => break,
+            match zocket::connect_nonblocking(&addr) {
+                Ok(client) => waiting.push(client),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => panic!("Failed to connect: {e}"),
-                _ => waiting.push(client),
             }
         }
+        // The queue took some before it was full: `connect_nonblocking`, which `bind` relies on
+        // too, connects where there is room.
+        assert!(!waiting.is_empty());
 
-        let error = bind(&SocketAddr::from_pathname(&path).unwrap()).unwrap_err();
+        let error = bind(&addr).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(path.exists());
         fs::remove_file(&path).unwrap();

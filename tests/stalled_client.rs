@@ -316,7 +316,7 @@ async fn stall_holds_up_no_one_else_(address: String) -> anyhow::Result<()> {
             let dbus = DBusProxy::new(&newcomer).await?;
             let uid = dbus.get_connection_unix_user(stalled_name).await?;
             ensure!(
-                uid == rustix::process::getuid().as_raw(),
+                uid == busd::process::getuid(),
                 "the stalled client's UID is {uid}"
             );
             let name = WellKnownName::try_from("org.zbus.Others")?;
@@ -1380,7 +1380,7 @@ impl RawClient {
     /// Returns the client, and the unique name that the bus gave it.
     fn connect(path: &str) -> anyhow::Result<(Self, OwnedUniqueName)> {
         let mut stream = UnixStream::connect(path)?;
-        let uid = rustix::process::getuid().as_raw().to_string();
+        let uid = busd::process::getuid().to_string();
         let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
         stream.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())?;
         read_line(&stream, "OK ")?;
@@ -1478,7 +1478,7 @@ impl RawClient {
 /// to be of another user than the one that its socket tells, without going on with it.
 fn rejected_handshake(path: &str) -> anyhow::Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
-    let uid = (rustix::process::getuid().as_raw() + 1).to_string();
+    let uid = (busd::process::getuid() + 1).to_string();
     let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
     stream.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())?;
     read_line(&stream, "REJECTED")?;

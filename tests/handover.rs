@@ -14,6 +14,7 @@ use std::{
         unix::net::{UnixListener, UnixStream},
     },
     pin::pin,
+    ptr,
     rc::Rc,
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -106,7 +107,7 @@ fn credentials_of_a_client_that_was_handed_over() {
         let asker = connect(&address).await;
         let dbus = DBusProxy::new(&asker).await.unwrap();
         let uid = dbus.get_connection_unix_user(name.clone()).await.unwrap();
-        assert_eq!(uid, rustix::process::getuid().as_raw());
+        assert_eq!(uid, busd::process::getuid());
         let pid = dbus
             .get_connection_unix_process_id(name.clone())
             .await
@@ -146,7 +147,7 @@ fn credentials_of_a_stalled_client_that_was_handed_over() {
         let started = Instant::now();
         let uid = dbus.get_connection_unix_user(name).await.unwrap();
         let took = started.elapsed();
-        assert_eq!(uid, rustix::process::getuid().as_raw());
+        assert_eq!(uid, busd::process::getuid());
         assert!(
             took < SEND_TIMEOUT / 2,
             "The bus told the credentials after {took:?}"
@@ -499,9 +500,9 @@ fn messages_that_the_bus_did_not_take_are_handed_over() {
             .find(|client| client.id == id_of(&sender))
             .expect("The sender wasn't handed over");
         let socket = client.connection.fds()[0];
-        let unread = rustix::io::ioctl_fionread(socket).unwrap();
+        let unread = testing::unread(socket).unwrap();
         assert!(
-            client.connection.unread_len() as u64 + unread > 0,
+            client.connection.unread_len() + unread > 0,
             "The bus took all of the signals"
         );
         let bus = Running::take_over(handover).await;
@@ -1687,8 +1688,7 @@ fn start_handshake(path: &str) -> io::Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(WAIT))?;
     // The user ID goes as the hex of its decimal digits.
-    let uid: String = rustix::process::getuid()
-        .as_raw()
+    let uid: String = busd::process::getuid()
         .to_string()
         .bytes()
         .map(|digit| format!("{digit:02x}"))
@@ -1821,17 +1821,10 @@ async fn get_id(conn: &Connection) {
 /// give.
 async fn check_credentials(dbus: &DBusProxy<'_>, name: BusName<'_>) {
     let credentials = dbus.get_connection_credentials(name).await.unwrap();
-    assert_eq!(
-        credentials.unix_user_id(),
-        Some(rustix::process::geteuid().as_raw())
-    );
+    assert_eq!(credentials.unix_user_id(), Some(busd::process::geteuid()));
     assert_eq!(credentials.process_id(), Some(std::process::id()));
-    let mut groups: Vec<u32> = rustix::process::getgroups()
-        .unwrap()
-        .into_iter()
-        .chain([rustix::process::getegid()])
-        .map(|gid| gid.as_raw())
-        .collect();
+    let mut groups = groups();
+    groups.push(busd::process::getegid());
     groups.sort_unstable();
     groups.dedup();
     assert_eq!(credentials.unix_group_ids(), Some(&groups));
@@ -1848,6 +1841,18 @@ async fn check_credentials(dbus: &DBusProxy<'_>, name: BusName<'_>) {
         let pid = format!("Pid:\t{}", std::process::id());
         assert!(info.lines().any(|line| line == pid), "{info}");
     }
+}
+
+/// The supplementary groups of the process.
+fn groups() -> Vec<u32> {
+    // SAFETY: With a size of 0, the call only counts the groups, and writes none.
+    let count = unsafe { libc::getgroups(0, ptr::null_mut()) };
+    let mut groups = vec![0; usize::try_from(count).unwrap()];
+    // SAFETY: `groups` has room for `count` groups, as many as the call writes at most.
+    let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    groups.truncate(usize::try_from(count).unwrap());
+
+    groups
 }
 
 /// The number of the client `conn`, which its unique name carries.
@@ -1947,7 +1952,7 @@ fn owns_no_name() -> Policy {
     )
     .unwrap();
 
-    Policy::new(&config, &Ids::default(), rustix::process::getuid().as_raw())
+    Policy::new(&config, &Ids::default(), busd::process::getuid())
 }
 
 /// Run a bus on a UNIX socket of a random name, and return the address that its clients connect

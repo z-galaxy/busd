@@ -13,6 +13,7 @@ use std::{
     io::{self, IoSlice, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
+        raw::c_int,
         unix::{
             net::{UnixListener, UnixStream},
             process::CommandExt,
@@ -32,7 +33,6 @@ use rand::{
     distr::{Alphanumeric, SampleString},
     rng,
 };
-use rustix::process::{getuid, kill_process, Pid, Signal};
 use zbus::{
     connection, fdo::DBusProxy, message, names::BusName, wire::Fd, Connection, Message,
     MessageStream,
@@ -555,7 +555,7 @@ fn notify_socket_nobody_listens_on() {
     let client = Client::connect(&address, Some(NAME));
     assert_eq!(owner(&client, NAME), client.unique_name);
 
-    busd.signal(Signal::TERM);
+    busd.signal(libc::SIGTERM);
     let status = busd.wait();
     assert!(!status.success(), "busd handed over to no one");
     assert!(try_owner(&client, NAME).is_err(), "the client is connected");
@@ -578,7 +578,7 @@ fn serialize() -> MutexGuard<'static, ()> {
 ///
 /// It exits successfully, and leaves the file of the listening socket at `socket` where it is.
 fn hand_over(busd: &mut Busd, systemd: &mut Systemd, socket: &Removed) {
-    busd.signal(Signal::TERM);
+    busd.signal(libc::SIGTERM);
     systemd.until_barrier();
     let status = busd.wait();
     assert!(status.success(), "busd exited with {status}");
@@ -704,8 +704,7 @@ impl FdClient {
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(WAIT))?;
         // The user ID goes as the hex of its decimal digits.
-        let uid: String = getuid()
-            .as_raw()
+        let uid: String = busd::process::getuid()
             .to_string()
             .bytes()
             .map(|digit| format!("{digit:02x}"))
@@ -856,8 +855,8 @@ impl Busd {
     }
 
     /// Sends `signal` to busd.
-    fn signal(&self, signal: Signal) {
-        kill_process(Pid::from_child(&self.child), signal).unwrap();
+    fn signal(&self, signal: c_int) {
+        busd::testing::kill(&self.child, signal).unwrap();
     }
 
     /// Waits a few seconds at most for busd to exit.

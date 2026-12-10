@@ -11,9 +11,15 @@ use std::{
     cell::RefCell,
     env::temp_dir,
     future::{Future, IntoFuture},
-    os::unix::net::UnixStream,
+    io,
+    os::{
+        fd::{AsFd, AsRawFd},
+        raw::c_int,
+        unix::net::UnixStream,
+    },
     path::PathBuf,
     pin::pin,
+    process::Child,
     sync::Once,
     time::Duration,
 };
@@ -226,6 +232,29 @@ pub fn socket_path() -> PathBuf {
         .collect();
 
     temp_dir().join(name)
+}
+
+/// How many bytes are in `socket`, yet to be read.
+pub fn unread(socket: impl AsFd) -> io::Result<usize> {
+    let mut unread: c_int = 0;
+    // SAFETY: `unread` is the `int` that the call writes, and `socket` stays open for as long as
+    // the call lasts.
+    if unsafe { libc::ioctl(socket.as_fd().as_raw_fd(), libc::FIONREAD, &raw mut unread) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    usize::try_from(unread).map_err(io::Error::other)
+}
+
+/// Send `signal` to the process of `child`.
+pub fn kill(child: &Child, signal: c_int) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+    // SAFETY: The call has no preconditions.
+    if unsafe { libc::kill(pid, signal) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
 }
 
 /// Note the bus of `peers` for [`block_on`] to wait for, if `block_on` runs on this thread.

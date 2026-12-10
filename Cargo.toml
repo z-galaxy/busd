@@ -125,10 +125,10 @@ ntest = "0.10.0"
 rand = "0.10.0"
 futures-util = { version = "0.3.30", default-features = true }
 tracing = "0.1.40"
-# The tests and the benchmarks make system calls of their own through rustix: `net` for sockets
-# and the file descriptors that they pass, `process` for the IDs, the limits and the signals of
-# processes, `thread` to pin the threads of the benchmarks to CPUs of their own, and `param` to tell
-# the comparison with other brokers how long a clock tick of the CPU times of /proc is.
+# The benchmarks make system calls of their own through rustix: `net` to receive the file
+# descriptors that the bus stores, `process` for the IDs, the limits, the signals and the exits of
+# processes, `thread` to pin their threads to CPUs of their own, and `param` to tell the comparison
+# with other brokers how long a clock tick of the CPU times of /proc is.
 rustix = { version = "1.1.2", features = ["net", "process", "thread", "param"] }
 criterion = { version = "6.0.0", package = "codspeed-criterion-compat" }
 serde = { version = "1.0.200", features = ["derive"] }
