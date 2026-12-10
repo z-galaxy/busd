@@ -6,7 +6,6 @@ use std::{
     collections::HashSet,
     fs,
     io::{self, IoSlice, Read, Write},
-    mem::MaybeUninit,
     net::Shutdown,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
@@ -37,10 +36,6 @@ use futures_util::{
     StreamExt,
 };
 use ntest::timeout;
-use rustix::{
-    cmsg_space,
-    net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags},
-};
 use serde::Serialize;
 use zbus::{
     connection,
@@ -1596,16 +1591,7 @@ impl FdClient {
 
 /// Send `bytes` over `stream` in one write, with `fd`.
 fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
-    let fds = [fd];
-    let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-    let sent = sendmsg(
-        stream,
-        &[IoSlice::new(bytes)],
-        &mut control,
-        SendFlags::empty(),
-    )?;
+    let sent = zocket::sendmsg(stream, &[IoSlice::new(bytes)], &[fd])?;
     // A stream that nothing was written to yet takes a short message whole.
     assert_eq!(sent, bytes.len());
 

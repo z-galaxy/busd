@@ -11,7 +11,6 @@ use std::{
     env::temp_dir,
     fs::{self, File},
     io::{self, IoSlice, Read, Seek, SeekFrom, Write},
-    mem::MaybeUninit,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{
@@ -33,11 +32,7 @@ use rand::{
     distr::{Alphanumeric, SampleString},
     rng,
 };
-use rustix::{
-    cmsg_space,
-    net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags},
-    process::{getuid, kill_process, Pid, Signal},
-};
+use rustix::process::{getuid, kill_process, Pid, Signal};
 use zbus::{
     connection, fdo::DBusProxy, message, names::BusName, wire::Fd, Connection, Message,
     MessageStream,
@@ -735,15 +730,7 @@ impl FdClient {
                 Some(_) => 1,
                 None => bytes.len(),
             };
-            let mut space = vec![MaybeUninit::uninit(); cmsg_space!(ScmRights(fds.len()))];
-            let mut control = SendAncillaryBuffer::new(&mut space);
-            assert!(control.push(SendAncillaryMessage::ScmRights(fds)));
-            let sent = sendmsg(
-                &stream,
-                &[IoSlice::new(&bytes[..part])],
-                &mut control,
-                SendFlags::empty(),
-            )?;
+            let sent = zocket::sendmsg(&stream, &[IoSlice::new(&bytes[..part])], fds)?;
             // A stream that no message was written to yet takes a short one whole.
             assert_eq!(sent, part);
             bytes = &bytes[part..];

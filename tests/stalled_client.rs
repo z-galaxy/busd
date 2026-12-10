@@ -43,15 +43,7 @@ use zruntime::{AsyncIo, Shared, SharedRuntime};
 #[cfg(target_os = "linux")]
 use {
     busd::peer::MAX_MESSAGE_FDS,
-    rustix::net::{
-        recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
-        SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
-    },
-    std::{
-        io::{IoSlice, IoSliceMut},
-        mem::MaybeUninit,
-        os::fd::AsFd,
-    },
+    std::{io::IoSlice, os::fd::AsFd},
     zbus::names::OwnedUniqueName,
 };
 
@@ -1432,12 +1424,8 @@ impl RawClient {
             } else {
                 data.len()
             };
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_MESSAGE_FDS))];
-            let mut control = SendAncillaryBuffer::new(&mut space);
-            control.push(SendAncillaryMessage::ScmRights(chunk));
             let iov = [IoSlice::new(&data[sent..end])];
-            sent += sendmsg(&self.0, &iov, &mut control, SendFlags::empty())?;
+            sent += zocket::sendmsg(&self.0, &iov, chunk)?;
         }
 
         (&self.0).write_all(&data[sent..])
@@ -1465,20 +1453,12 @@ impl RawClient {
     /// Fill `buf` from the socket, and add the file descriptors that come with it to `fds`.
     fn read_exact_with_fds(&self, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
         while !buf.is_empty() {
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_MESSAGE_FDS))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let mut iov = [IoSliceMut::new(buf)];
-            let read = recvmsg(&self.0, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC)?.bytes;
-            for msg in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(received) = msg {
-                    fds.extend(received);
-                }
-            }
-            if read == 0 {
+            let received = zocket::recvmsg(&self.0, buf)?;
+            fds.extend(received.fds);
+            if received.len == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            buf = &mut buf[read..];
+            buf = &mut buf[received.len..];
         }
 
         Ok(())
