@@ -82,7 +82,6 @@ dependencies = [
  "ntest",
  "quick-xml",
  "rand",
- "rustix",
  "serde",
  "serde_bytes",
  "serde_json",
