@@ -19,6 +19,7 @@ pub mod name_registry;
 pub mod peer;
 pub mod peers;
 pub mod policy;
+pub mod process;
 mod runtime;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

@@ -333,7 +333,7 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
     // The calls that the bus didn't take are in the unread bytes of the caller's connection, or
     // still in the caller's socket, which goes to the next instance with the connection.
     let connection = &handed_over.clients[0].connection;
-    let unread = rustix::io::ioctl_fionread(connection.socket()).unwrap();
+    let unread = crate::testing::unread(connection.socket()).unwrap();
     assert!(
         connection.unread_len() > 0 || unread > 0,
         "the bus took every call, rather than leave some to the next instance"
@@ -603,7 +603,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
         peers.users().set_max_objects(1);
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::process::getuid();
         let user = peers.users().user(uid);
         let credentials = ConnectionCredentials::from_socket(&theirs).unwrap();
         let adding = peers.add(bus.guid(), 1, theirs, credentials, SEND_TIMEOUT, uid);
@@ -904,7 +904,7 @@ where
 async fn connect(bus: &Bus, id: usize) -> (Connection, UnixStream) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let socket = ours.try_clone().unwrap();
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::process::getuid();
     let credentials = ConnectionCredentials::from_socket(&theirs).unwrap();
     let adding = bus
         .peers()

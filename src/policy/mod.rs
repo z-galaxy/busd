@@ -137,7 +137,7 @@ impl Policy {
     /// This blocks, as it looks the names of the users and groups of the policy up in the files of
     /// the system.
     pub fn of(config: &Config) -> Self {
-        Self::new(config, &Ids::read(), rustix::process::getuid().as_raw())
+        Self::new(config, &Ids::read(), crate::process::getuid())
     }
 
     /// The policy of `config`, the `<policy>` elements of the configuration in its order, for a
@@ -249,7 +249,7 @@ impl Policy {
 /// [`Policy::open`] for the user of the process.
 impl Default for Policy {
     fn default() -> Self {
-        Self::open(rustix::process::getuid().as_raw())
+        Self::open(crate::process::getuid())
     }
 }
 

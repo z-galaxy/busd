@@ -39,8 +39,8 @@ pub fn interrupted() -> bool {
 pub fn listen() -> Result<()> {
     let mut signals = vec![Signal::Interrupt];
     for (signal, number) in [
-        (Signal::Terminate, rustix::process::Signal::TERM.as_raw()),
-        (Signal::Hangup, rustix::process::Signal::HUP.as_raw()),
+        (Signal::Terminate, libc::SIGTERM),
+        (Signal::Hangup, libc::SIGHUP),
     ] {
         if !procfs::ignores(number) {
             signals.push(signal);

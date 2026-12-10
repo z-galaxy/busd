@@ -16,9 +16,6 @@ use std::{
 };
 
 use fastrand::Rng;
-use rustix::process::{
-    getpid, kill_process, set_child_subreaper, waitid, Pid, Signal, WaitId, WaitIdOptions,
-};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::Value;
 
@@ -35,6 +32,7 @@ use crate::{
     setup::Setup,
     strace::Tracer,
     summary,
+    sys::{self, Pid},
     usage::Usage,
     workload::Workload,
     RunArgs,
@@ -46,7 +44,7 @@ use crate::{
 pub fn compare(args: &RunArgs) -> Result<ExitCode> {
     // The processes that a broker leaves behind as it stops come to the runner, rather than to
     // init, to be reaped and counted with the broker.
-    set_child_subreaper(Some(getpid()))?;
+    sys::become_subreaper()?;
     let setup = Setup::prepare(args)?;
     interrupt::listen()?;
 
@@ -486,14 +484,11 @@ fn run_client(
         None => Err("the standard output of the client is not piped".into()),
     };
     if phases.is_err() {
-        let _ = kill_process(pid, Signal::KILL);
+        let _ = sys::kill(pid, libc::SIGKILL);
     }
     // The client is waited for without being reaped, so that its pid stays its own, and the
     // watchdog cannot kill another process that got it, until the watchdog has ended.
-    let _ = waitid(
-        WaitId::Pid(pid),
-        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-    );
+    let _ = sys::wait_exited(pid);
     drop(watch);
     let killed = watchdog.join().unwrap_or(None);
     let status = client.wait()?;
@@ -554,7 +549,7 @@ fn watchdog(watched: &Receiver<Pid>) -> Option<Kill> {
         } else {
             continue;
         };
-        let _ = kill_process(pid, Signal::KILL);
+        let _ = sys::kill(pid, libc::SIGKILL);
 
         return Some(kill);
     }

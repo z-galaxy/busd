@@ -366,8 +366,8 @@ fn ensure_not_reserved(name: &WellKnownName<'_>) -> Result<()> {
 fn own_credentials() -> ConnectionCredentials {
     ConnectionCredentials::default()
         .set_process_id(std::process::id())
-        .set_unix_user_id(rustix::process::geteuid().as_raw())
-        .add_unix_group_id(rustix::process::getegid().as_raw())
+        .set_unix_user_id(crate::process::geteuid())
+        .add_unix_group_id(crate::process::getegid())
 }
 
 /// A signal of the bus, from its object, as `member` of its interface, to `destination` if any,

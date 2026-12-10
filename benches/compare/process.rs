@@ -12,7 +12,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::{
         net::UnixStream,
-        process::{CommandExt, ExitStatusExt},
+        process::{parent_id, CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -20,15 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::{
-    io::Errno,
-    process::{
-        getpid, getppid, getuid, kill_process, set_parent_process_death_signal, waitpid, Pid,
-        Signal, WaitOptions,
-    },
+use crate::{
+    calls::Result,
+    interrupt,
+    output::note,
+    procfs,
+    sys::{self, Pid},
 };
-
-use crate::{calls::Result, interrupt, output::note, procfs};
 
 /// A broker that runs, as a child of the runner, which reaps it and what it leaves behind once it
 /// is stopped or dropped.
@@ -91,7 +89,7 @@ impl BrokerProcess {
     pub fn wait_ready(&mut self, socket: &Path) -> Result<()> {
         // The EXTERNAL mechanism, with the runner's uid in hex-encoded ASCII, as every D-Bus client
         // on a unix-domain socket starts. A broker that serves the connection answers it with OK.
-        let uid = getuid().as_raw().to_string();
+        let uid = busd::process::getuid().to_string();
         let uid: String = uid.bytes().map(|byte| format!("{byte:02x}")).collect();
         let auth = format!("\0AUTH EXTERNAL {uid}\r\n");
         let deadline = Instant::now() + READY_TIMEOUT;
@@ -153,7 +151,7 @@ impl BrokerProcess {
     /// reaps it and the processes that it leaves behind, and returns its exit status as the results
     /// note it.
     pub fn stop(&mut self) -> Result<i32> {
-        let status = self.stop_with(&[Signal::INT, Signal::KILL])?;
+        let status = self.stop_with(&[libc::SIGINT, libc::SIGKILL])?;
 
         Ok(exit_code(status))
     }
@@ -161,7 +159,7 @@ impl BrokerProcess {
     /// Sends `signals` to the broker, one at a time, each `STOP_TIMEOUT` after the one before,
     /// until it exits, then reaps it and the processes that it leaves behind, and returns its exit
     /// status.
-    fn stop_with(&mut self, signals: &[Signal]) -> Result<ExitStatus> {
+    fn stop_with(&mut self, signals: &[libc::c_int]) -> Result<ExitStatus> {
         // Found while the broker still runs: once it has exited, those that are left are the
         // runner's, as their subreaper, and no longer its descendants.
         let orphans = match self.exited()? {
@@ -172,7 +170,7 @@ impl BrokerProcess {
             if self.exited()?.is_some() {
                 break;
             }
-            kill_process(self.pid, signal)?;
+            sys::kill(self.pid, signal)?;
             let deadline = Instant::now() + STOP_TIMEOUT;
             while self.exited()?.is_none() && Instant::now() < deadline {
                 thread::sleep(TICK);
@@ -226,10 +224,10 @@ impl BrokerProcess {
                 // A process that has not exited is reaped by the next round. One that is not the
                 // runner's child is reaped by its parent, or comes to the runner, as their
                 // subreaper, once that parent is gone.
-                if let Ok(Some(_)) = waitpid(Some(pid), WaitOptions::NOHANG) {
+                if let Ok(true) = sys::reap(pid) {
                     orphans.retain(|&orphan| orphan != pid);
                 } else if Instant::now() > deadline {
-                    let _ = kill_process(pid, Signal::KILL);
+                    let _ = sys::kill(pid, libc::SIGKILL);
                 }
             }
             thread::sleep(TICK);
@@ -252,7 +250,7 @@ impl Drop for BrokerProcess {
         if self.gone {
             return;
         }
-        if let Err(e) = self.stop_with(&[Signal::KILL]) {
+        if let Err(e) = self.stop_with(&[libc::SIGKILL]) {
             note!("warning: {e}");
         }
     }
@@ -301,13 +299,13 @@ pub fn read_tail(path: &Path) -> String {
 /// runner: the brokers and strace are started from the main thread, which lives as long as the
 /// runner does.
 pub fn die_with_runner(command: &mut Command) {
-    let runner = getpid();
+    let runner = std::process::id();
     let watch = move || -> io::Result<()> {
-        set_parent_process_death_signal(Some(Signal::KILL))?;
+        sys::die_with_parent()?;
         // The runner may have gone before the signal was set, in which case none comes, and the
         // process has another parent by now: it ends there, before it runs anything.
-        if getppid() != Some(runner) {
-            return Err(Errno::SRCH.into());
+        if parent_id() != runner {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
 
         Ok(())

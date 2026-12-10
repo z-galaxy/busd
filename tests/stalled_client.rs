@@ -43,15 +43,7 @@ use zruntime::{AsyncIo, Shared, SharedRuntime};
 #[cfg(target_os = "linux")]
 use {
     busd::peer::MAX_MESSAGE_FDS,
-    rustix::net::{
-        recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
-        SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
-    },
-    std::{
-        io::{IoSlice, IoSliceMut},
-        mem::MaybeUninit,
-        os::fd::AsFd,
-    },
+    std::{io::IoSlice, os::fd::AsFd},
     zbus::names::OwnedUniqueName,
 };
 
@@ -324,7 +316,7 @@ async fn stall_holds_up_no_one_else_(address: String) -> anyhow::Result<()> {
             let dbus = DBusProxy::new(&newcomer).await?;
             let uid = dbus.get_connection_unix_user(stalled_name).await?;
             ensure!(
-                uid == rustix::process::getuid().as_raw(),
+                uid == busd::process::getuid(),
                 "the stalled client's UID is {uid}"
             );
             let name = WellKnownName::try_from("org.zbus.Others")?;
@@ -1388,7 +1380,7 @@ impl RawClient {
     /// Returns the client, and the unique name that the bus gave it.
     fn connect(path: &str) -> anyhow::Result<(Self, OwnedUniqueName)> {
         let mut stream = UnixStream::connect(path)?;
-        let uid = rustix::process::getuid().as_raw().to_string();
+        let uid = busd::process::getuid().to_string();
         let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
         stream.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())?;
         read_line(&stream, "OK ")?;
@@ -1432,12 +1424,8 @@ impl RawClient {
             } else {
                 data.len()
             };
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_MESSAGE_FDS))];
-            let mut control = SendAncillaryBuffer::new(&mut space);
-            control.push(SendAncillaryMessage::ScmRights(chunk));
             let iov = [IoSlice::new(&data[sent..end])];
-            sent += sendmsg(&self.0, &iov, &mut control, SendFlags::empty())?;
+            sent += zocket::sendmsg(&self.0, &iov, chunk)?;
         }
 
         (&self.0).write_all(&data[sent..])
@@ -1465,20 +1453,12 @@ impl RawClient {
     /// Fill `buf` from the socket, and add the file descriptors that come with it to `fds`.
     fn read_exact_with_fds(&self, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
         while !buf.is_empty() {
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_MESSAGE_FDS))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let mut iov = [IoSliceMut::new(buf)];
-            let read = recvmsg(&self.0, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC)?.bytes;
-            for msg in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(received) = msg {
-                    fds.extend(received);
-                }
-            }
-            if read == 0 {
+            let received = zocket::recvmsg(&self.0, buf)?;
+            fds.extend(received.fds);
+            if received.len == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            buf = &mut buf[read..];
+            buf = &mut buf[received.len..];
         }
 
         Ok(())
@@ -1498,7 +1478,7 @@ impl RawClient {
 /// to be of another user than the one that its socket tells, without going on with it.
 fn rejected_handshake(path: &str) -> anyhow::Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
-    let uid = (rustix::process::getuid().as_raw() + 1).to_string();
+    let uid = (busd::process::getuid() + 1).to_string();
     let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
     stream.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())?;
     read_line(&stream, "REJECTED")?;

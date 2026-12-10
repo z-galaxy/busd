@@ -1,8 +1,6 @@
 //! The socket on which the bus accepts its clients.
 
 #[cfg(target_os = "linux")]
-use rustix::net::{sockopt, AddressFamily, SocketType};
-#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -13,7 +11,6 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use rustix::io::Errno;
 use zbus::{
     address::{
         transport::{Unix, UnixSocket},
@@ -21,6 +18,8 @@ use zbus::{
     },
     Address, OwnedGuid,
 };
+#[cfg(target_os = "linux")]
+use zocket::{Domain, SocketType};
 use zruntime::{fs::remove_file, Local};
 
 use crate::{debug, info, runtime, warn};
@@ -64,14 +63,14 @@ impl Listener {
     /// it, for example systemd for socket activation.
     #[cfg(target_os = "linux")]
     pub(super) fn from_fd(socket: OwnedFd, bound: bool) -> Result<Self> {
-        if !sockopt::socket_acceptconn(&socket)? {
+        if !zocket::is_listening(&socket)? {
             bail!("The socket to listen on doesn't listen.");
         }
-        if sockopt::socket_type(&socket)? != SocketType::STREAM {
+        if zocket::socket_type(&socket)? != SocketType::STREAM {
             bail!("The socket to listen on isn't a stream socket.");
         }
-        let family = sockopt::socket_domain(&socket)?;
-        if family != AddressFamily::UNIX {
+        let family = zocket::socket_domain(&socket)?;
+        if family != Domain::UNIX {
             bail!(
                 "The socket to listen on is of the {family:?} family: the bus only listens on unix \
                  sockets."
@@ -130,11 +129,11 @@ impl Listener {
                 }
                 Err(e) => e,
             };
-            match Errno::from_io_error(&e) {
+            match e.raw_os_error() {
                 Some(
-                    Errno::BADF | Errno::FAULT | Errno::INVAL | Errno::NOTSOCK | Errno::OPNOTSUPP,
+                    libc::EBADF | libc::EFAULT | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP,
                 ) => return Err(e),
-                Some(Errno::CONNABORTED) => {
+                Some(libc::ECONNABORTED) => {
                     debug!("A client disconnected before its connection was accepted.");
 
                     continue;
@@ -274,7 +273,7 @@ fn replace_stale(
     if !is_socket {
         return Err(error);
     }
-    match Probe::of(path)? {
+    match Probe::of(addr) {
         Probe::InUse => return Err(error),
         Probe::Gone => return UnixListener::bind_addr(addr),
         Probe::Stale => (),
@@ -304,25 +303,16 @@ enum Probe {
 
 #[cfg(target_os = "linux")]
 impl Probe {
-    /// What connecting to the socket at `path` tells of it.
+    /// What connecting to the socket at `addr` tells of it.
     ///
     /// The connection doesn't wait: a bus that listens on the socket but doesn't accept the
     /// connections that wait for it, as one that hangs, would have it wait for ever.
-    fn of(path: &Path) -> io::Result<Self> {
-        use rustix::{
-            io::{ioctl_fionbio, Errno},
-            net::{connect, socket, AddressFamily, SocketAddrUnix, SocketType},
-        };
-
-        let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
-        ioctl_fionbio(&socket, true)?;
-        let addr = SocketAddrUnix::new(path)?;
-
-        io::Result::Ok(match connect(&socket, &addr) {
-            Err(Errno::CONNREFUSED) => Self::Stale,
-            Err(Errno::NOENT) => Self::Gone,
+    fn of(addr: &SocketAddr) -> Self {
+        match zocket::connect_nonblocking(addr) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Self::Stale,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Gone,
             _ => Self::InUse,
-        })
+        }
     }
 }
 
@@ -348,7 +338,10 @@ fn unix_socket(addr: &SocketAddr) -> Result<UnixSocket> {
 mod tests {
     use std::{
         fs,
-        os::unix::net::{SocketAddr, UnixListener, UnixStream},
+        os::{
+            fd::AsRawFd,
+            unix::net::{SocketAddr, UnixListener, UnixStream},
+        },
     };
 
     use ntest::timeout;
@@ -386,29 +379,28 @@ mod tests {
     #[test]
     #[timeout(10000)]
     fn bind_leaves_a_busy_socket_file() {
-        use rustix::{
-            io::{ioctl_fionbio, Errno},
-            net::{self, connect, listen, socket, AddressFamily, SocketAddrUnix, SocketType},
-        };
-
         let path = socket_path();
-        let unix = SocketAddrUnix::new(&path).unwrap();
-        let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
-        net::bind(&listener, &unix).unwrap();
-        listen(&listener, 0).unwrap();
+        let addr = SocketAddr::from_pathname(&path).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        // std has the connections that wait for the listener queue up to as many as the system
+        // takes. The shortest queue is full after a few.
+        // SAFETY: The call has no preconditions, and `listener` stays open for as long as it lasts.
+        let listening = unsafe { libc::listen(listener.as_raw_fd(), 0) };
+        assert_eq!(listening, 0, "{}", io::Error::last_os_error());
         // The connections wait until the queue of the listener is full.
         let mut waiting = Vec::new();
         loop {
-            let client = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
-            ioctl_fionbio(&client, true).unwrap();
-            match connect(&client, &unix) {
-                Err(Errno::AGAIN) => break,
+            match zocket::connect_nonblocking(&addr) {
+                Ok(client) => waiting.push(client),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => panic!("Failed to connect: {e}"),
-                _ => waiting.push(client),
             }
         }
+        // The queue took some before it was full: `connect_nonblocking`, which `bind` relies on
+        // too, connects where there is room.
+        assert!(!waiting.is_empty());
 
-        let error = bind(&SocketAddr::from_pathname(&path).unwrap()).unwrap_err();
+        let error = bind(&addr).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(path.exists());
         fs::remove_file(&path).unwrap();

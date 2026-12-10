@@ -2,7 +2,7 @@ extern crate busd;
 
 use std::{
     fs::File,
-    io::Write,
+    io::{self, Write},
     os::fd::FromRawFd,
     path::{Path, PathBuf},
     pin::pin,
@@ -14,7 +14,6 @@ use busd::{bus, config::Config, error, info, policy::Policy, warn};
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::future::{select, Either};
-use rustix::process::{getrlimit, setrlimit, Resource};
 use zruntime::{
     signal::{Signal, Signals},
     LocalRuntime,
@@ -205,26 +204,26 @@ fn systemd_store(passed: &zoter::Passed) -> Result<Option<zoter::Store>> {
 /// busd waits on its file descriptors with epoll, kqueue or `poll`, or on Apple's platforms with a
 /// `select` whose sets have no fixed size, so none of them is held to the 1024 that the sets of a
 /// fixed size take.
-fn raise_fd_limit() -> rustix::io::Result<()> {
-    let mut limit = getrlimit(Resource::Nofile);
-    // `None` is no limit.
-    let Some(current) = limit.current else {
-        return Ok(());
-    };
-    #[cfg(target_vendor = "apple")]
-    let maximum = Some(
-        limit
-            .maximum
-            .map_or(OPEN_MAX, |maximum| maximum.min(OPEN_MAX)),
-    );
-    #[cfg(not(target_vendor = "apple"))]
-    let maximum = limit.maximum;
-    if maximum.is_some_and(|maximum| maximum <= current) {
-        return Ok(());
+fn raise_fd_limit() -> io::Result<()> {
+    // zoter raises it on Linux, the one platform that it builds for.
+    #[cfg(target_os = "linux")]
+    zoter::raise_fd_limit()?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut limit = busd::process::fd_limit()?;
+        #[cfg(target_vendor = "apple")]
+        let maximum = limit.rlim_max.min(OPEN_MAX);
+        #[cfg(not(target_vendor = "apple"))]
+        let maximum = limit.rlim_max;
+        // `RLIM_INFINITY`, no limit, compares above any limit.
+        if maximum <= limit.rlim_cur {
+            return Ok(());
+        }
+        limit.rlim_cur = maximum;
+        busd::process::set_fd_limit(&limit)?;
     }
-    limit.current = maximum;
 
-    setrlimit(Resource::Nofile, limit)
+    Ok(())
 }
 
 impl Args {

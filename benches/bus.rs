@@ -70,7 +70,6 @@ use criterion::{
 use futures_util::future::{join_all, select, try_join_all, Either};
 #[cfg(target_os = "linux")]
 use handover::{IdleClients, Restart, RestartingBus};
-use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 use shared::SharedConnection;
 use zbus::{connection, names::BusName};
 use zruntime::{mpmc, LocalRuntime, SharedRuntime};
@@ -214,25 +213,20 @@ fn restarts(group: &mut BenchmarkGroup<'_, WallTime>, id: &str, how: Restart, cl
 /// bus's end of each, and the runtimes of the threads. That is more than the 256 that macOS allows
 /// by default.
 fn raise_open_files_limit() {
-    let limit = getrlimit(Resource::Nofile);
-    let wanted = limit
-        .maximum
-        .map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
-    // `None` is no limit.
-    if limit.current.is_none_or(|current| current >= wanted) {
+    let mut limit = busd::process::fd_limit().expect("the limit of open files");
+    // `RLIM_INFINITY`, no limit, compares above any limit.
+    let wanted = limit.rlim_max.min(OPEN_FILES);
+    if limit.rlim_cur >= wanted {
         return;
     }
-    let raised = Rlimit {
-        current: Some(wanted),
-        maximum: limit.maximum,
-    };
-    if let Err(e) = setrlimit(Resource::Nofile, raised) {
+    limit.rlim_cur = wanted;
+    if let Err(e) = busd::process::set_fd_limit(&limit) {
         eprintln!("Cannot raise the limit of open files to {wanted}: {e}");
     }
 }
 
 /// How many open files `raise_open_files_limit` raises the limit to, at most.
-const OPEN_FILES: u64 = 4096;
+const OPEN_FILES: libc::rlim_t = 4096;
 
 /// Benchmarks `clients` clients that each call a service of its own `per_round` times a round, one
 /// call after the other, with `data` for the byte array, all at once.

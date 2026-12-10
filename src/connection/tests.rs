@@ -3,7 +3,7 @@ use std::{
     future::poll_fn,
     io::{IoSlice, Read, Write},
     os::{
-        fd::{BorrowedFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd, OwnedFd},
         unix::net,
     },
     slice,
@@ -18,8 +18,7 @@ use zruntime::Task;
 #[cfg(target_os = "linux")]
 use {
     futures_util::FutureExt,
-    rustix::process::{getrlimit, setrlimit, Resource, Rlimit},
-    std::{env, os::fd::AsRawFd, process::Command},
+    std::{env, process::Command},
 };
 
 use super::*;
@@ -131,8 +130,10 @@ fn fds_come_in_close_on_exec() {
         let read = next(&mut reader).await;
         let fds = read.data().fds();
         assert_eq!(fds.len(), 1);
-        let flags = rustix::io::fcntl_getfd(&fds[0]).unwrap();
-        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+        // SAFETY: The call has no preconditions, and `fds` stays open for as long as it lasts.
+        let flags = unsafe { libc::fcntl(fds[0].as_fd().as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "{}", io::Error::last_os_error());
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "{flags:#x}");
     });
 }
 
@@ -1580,7 +1581,7 @@ const GUID: &str = "0123456789abcdef0123456789abcdef";
 
 /// The uid of this process, which its sockets report.
 fn uid() -> u32 {
-    rustix::process::getuid().as_raw()
+    crate::process::getuid()
 }
 
 /// The bus's end of a pair of connected sockets, and the client's end, both on the runtime that
@@ -1866,7 +1867,7 @@ pub(super) fn at_the_fd_limit<F, T>(f: F) -> T
 where
     F: FnOnce() -> T,
 {
-    let limit = getrlimit(Resource::Nofile);
+    let limit = crate::process::fd_limit().unwrap();
     // A duplicate takes the first FD that isn't open, and this one closes at once. With the limit
     // at that FD, every FD that the process may have is open.
     let first_free = io::stderr()
@@ -1874,13 +1875,13 @@ where
         .try_clone_to_owned()
         .unwrap()
         .as_raw_fd();
-    let at_the_limit = Rlimit {
-        current: Some(u64::try_from(first_free).unwrap()),
+    let at_the_limit = libc::rlimit {
+        rlim_cur: libc::rlim_t::try_from(first_free).unwrap(),
         ..limit
     };
-    setrlimit(Resource::Nofile, at_the_limit).unwrap();
+    crate::process::set_fd_limit(&at_the_limit).unwrap();
     let given = f();
-    setrlimit(Resource::Nofile, limit).unwrap();
+    crate::process::set_fd_limit(&limit).unwrap();
 
     given
 }

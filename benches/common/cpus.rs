@@ -11,7 +11,7 @@
 //! threads are left where the operating system places them.
 
 #[cfg(target_os = "linux")]
-use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+use std::{io, mem};
 
 /// The CPUs a thread may run on, in the order they are handed out to threads to be pinned to.
 pub struct Cpus {
@@ -25,9 +25,12 @@ impl Cpus {
     pub fn allowed() -> Self {
         #[cfg(target_os = "linux")]
         {
-            let allowed = sched_getaffinity(None).expect("the CPUs this thread may run on");
-            let ids = (0..CpuSet::MAX_CPU)
-                .filter(|&id| allowed.is_set(id))
+            let allowed = affinity().expect("the CPUs this thread may run on");
+            // All the CPUs that a `cpu_set_t` has room for: libc's `CPU_SETSIZE` is less than that
+            // on musl, unless libc is built for musl 1.2.
+            let ids = (0..8 * mem::size_of::<libc::cpu_set_t>())
+                // SAFETY: The call only reads `allowed`, which has room for each of these CPUs.
+                .filter(|&id| unsafe { libc::CPU_ISSET(id, &allowed) })
                 .collect();
 
             Self { ids }
@@ -65,10 +68,13 @@ impl Cpu {
     pub fn pin(self) -> Pinned {
         #[cfg(target_os = "linux")]
         {
-            let previous = sched_getaffinity(None).expect("the CPUs this thread may run on");
-            let mut pinned = CpuSet::new();
-            pinned.set(self.id);
-            sched_setaffinity(None, &pinned).expect("pin the thread to its CPU");
+            let previous = affinity().expect("the CPUs this thread may run on");
+            // SAFETY: All zeros is a valid `cpu_set_t`, which has no CPU.
+            let mut pinned: libc::cpu_set_t = unsafe { mem::zeroed() };
+            // SAFETY: The call only writes `pinned`, which has room for `self.id`, one of the CPUs
+            // of a set that `Cpus::allowed` got.
+            unsafe { libc::CPU_SET(self.id, &mut pinned) };
+            set_affinity(&pinned).expect("pin the thread to its CPU");
 
             Pinned { previous }
         }
@@ -83,12 +89,36 @@ impl Cpu {
 pub struct Pinned {
     /// The CPUs that the thread could run on before it was pinned.
     #[cfg(target_os = "linux")]
-    previous: CpuSet,
+    previous: libc::cpu_set_t,
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for Pinned {
     fn drop(&mut self) {
-        sched_setaffinity(None, &self.previous).expect("unpin the thread");
+        set_affinity(&self.previous).expect("unpin the thread");
     }
+}
+
+/// The CPUs that the calling thread may run on.
+#[cfg(target_os = "linux")]
+fn affinity() -> io::Result<libc::cpu_set_t> {
+    // SAFETY: All zeros is a valid `cpu_set_t`, which has no CPU.
+    let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
+    // SAFETY: `set` is the `cpu_set_t` that the call writes, of the size that it is told.
+    if unsafe { libc::sched_getaffinity(0, mem::size_of_val(&set), &mut set) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(set)
+}
+
+/// Has the calling thread run on the CPUs of `set` alone.
+#[cfg(target_os = "linux")]
+fn set_affinity(set: &libc::cpu_set_t) -> io::Result<()> {
+    // SAFETY: `set` is the `cpu_set_t` that the call reads, of the size that it is told.
+    if unsafe { libc::sched_setaffinity(0, mem::size_of_val(set), set) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
 }

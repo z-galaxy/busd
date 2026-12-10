@@ -85,7 +85,7 @@ impl Peers {
     /// the bus.
     pub fn new(guid: OwnedGuid) -> Self {
         let users = Users::new(MAX_OBJECTS);
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::process::getuid();
         let chores = Chores::default();
         let (calls, queue) = fdo::Calls::new(chores.clone());
         // The bus is of the user of its process, as with dbus-broker.

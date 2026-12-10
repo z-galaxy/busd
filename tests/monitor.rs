@@ -63,7 +63,7 @@ fn unprivileged() {
 #[instrument(skip(bus), fields(address = bus.address()))]
 async fn unprivileged_clients(bus: TestBus) -> anyhow::Result<()> {
     // A client of a user that is neither root nor the user of the bus.
-    let our_uid = rustix::process::getuid().as_raw();
+    let our_uid = busd::process::getuid();
     let conn = bus.connect_as(1_000_001, our_uid + 1).await?;
     let monitoring = MonitoringProxy::builder(&conn)
         .cache_properties(CacheProperties::No)

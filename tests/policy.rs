@@ -868,7 +868,7 @@ async fn next_owner_change(msgs: &mut MessageStream, name: &str) -> anyhow::Resu
 
 /// The uid of the user that runs the test, which the bus runs as too.
 fn our_uid() -> u32 {
-    rustix::process::getuid().as_raw()
+    busd::process::getuid()
 }
 
 /// A uid that is neither that of root nor that of the user that runs the test.

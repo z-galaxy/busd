@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, fs};
 
-use rustix::process::Pid;
+use crate::sys::{self, Pid};
 
 /// The CPU time, user and system, in clock ticks, that the processes `pids` have used so far, if
 /// they are all still there, as a process that has exited is until it is reaped.
@@ -167,5 +167,5 @@ fn status_field<'s>(status: &'s str, name: &str) -> Option<&'s str> {
 
 /// How many clock ticks there are in a second.
 fn clock_ticks() -> f64 {
-    rustix::param::clock_ticks_per_second() as f64
+    sys::clock_ticks_per_second() as f64
 }
