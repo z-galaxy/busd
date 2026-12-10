@@ -28,7 +28,6 @@ use std::{
 };
 
 use futures_util::future::try_join_all;
-use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 use zbus::{connection, names::BusName};
 use zruntime::mpmc;
 
@@ -107,14 +106,17 @@ async fn caller(connection: &SharedConnection, data: &[u8]) -> Result<()> {
 /// If it cannot, it says so on the standard error, and leaves the limit as it is: the phase then
 /// fails if the limit is too low for it.
 fn raise_open_files_limit() {
-    let limit = getrlimit(Resource::Nofile);
-    let raised = Rlimit {
-        current: limit.maximum,
-        maximum: limit.maximum,
+    let limit = busd::process::fd_limit().expect("the limit on open files");
+    let raised = libc::rlimit {
+        rlim_cur: limit.rlim_max,
+        ..limit
     };
-    if let Err(e) = setrlimit(Resource::Nofile, raised) {
-        let show = |limit: Option<u64>| limit.map_or("unlimited".to_owned(), |n| n.to_string());
-        let (current, maximum) = (show(limit.current), show(limit.maximum));
+    if let Err(e) = busd::process::set_fd_limit(&raised) {
+        let show = |limit| match limit {
+            libc::RLIM_INFINITY => "unlimited".to_owned(),
+            limit => limit.to_string(),
+        };
+        let (current, maximum) = (show(limit.rlim_cur), show(limit.rlim_max));
         eprintln!("could not raise the limit on open files from {current} to {maximum}: {e}");
     }
 }

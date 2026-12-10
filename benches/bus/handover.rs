@@ -4,8 +4,7 @@
 //! connections across its restarts.
 
 use std::{
-    io::IoSliceMut,
-    mem::{self, MaybeUninit},
+    mem,
     os::{
         fd::OwnedFd,
         unix::net::{UnixDatagram, UnixListener},
@@ -23,10 +22,6 @@ use busd::{
     peer::SEND_TIMEOUT,
 };
 use futures_util::future::{select, try_join_all, Either};
-use rustix::{
-    cmsg_space,
-    net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags},
-};
 use zbus::connection;
 use zoter::{testing, Passed, Store};
 use zruntime::{mpmc, LocalRuntime};
@@ -314,32 +309,14 @@ const FD_STORE_MAX: usize = 16;
 fn receive(socket: &UnixDatagram) -> (String, Vec<OwnedFd>) {
     // The bus sends one file descriptor with each, and a few bytes.
     let mut state = [0; 4096];
-    let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(4))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let received = recvmsg(
-        socket,
-        &mut [IoSliceMut::new(&mut state)],
-        &mut control,
-        RecvFlags::CMSG_CLOEXEC,
-    )
-    .expect("a notification");
+    let received = zocket::recvmsg(socket, &mut state).expect("a notification");
     assert!(
-        !received
-            .flags
-            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC),
+        !received.truncated && !received.control_truncated,
         "a notification of the bus is too large for the fake systemd"
     );
-    let fds = control
-        .drain()
-        .filter_map(|message| match message {
-            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let state = String::from_utf8_lossy(&state[..received.bytes]).into_owned();
+    let state = String::from_utf8_lossy(&state[..received.len]).into_owned();
 
-    (state, fds)
+    (state, received.fds)
 }
 
 /// Clients of a bus, on a thread of their own, that keep their connections, idle, until this is

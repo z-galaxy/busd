@@ -191,6 +191,8 @@ mod strace;
 #[cfg(target_os = "linux")]
 mod summary;
 #[cfg(target_os = "linux")]
+mod sys;
+#[cfg(target_os = "linux")]
 mod usage;
 mod workload;
 

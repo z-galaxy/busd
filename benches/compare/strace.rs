@@ -13,13 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::process::{kill_process, Pid, Signal};
-
 use crate::{
     calls::Result,
     interrupt,
     process::{die_with_runner, exit_code, with_log, TICK},
     procfs,
+    sys::{self, Pid},
 };
 
 /// strace, attached to the processes of a broker.
@@ -107,7 +106,7 @@ impl Tracer {
         if !matches!(self.child.try_wait(), Ok(None)) {
             return;
         }
-        let _ = kill_process(self.pid, Signal::INT);
+        let _ = sys::kill(self.pid, libc::SIGINT);
         let deadline = Instant::now() + EXIT_TIMEOUT;
         while matches!(self.child.try_wait(), Ok(None)) {
             if Instant::now() > deadline {
