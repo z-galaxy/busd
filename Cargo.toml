@@ -95,7 +95,7 @@ foldhash = "0.2.0"
 simple-mermaid = "0.2.0"
 # Reads and writes the sockets of the clients, with the file descriptors that go along with the
 # bytes.
-zocket = "0.1.0"
+zocket = "0.2.0"
 
 # Restarts through the file descriptor store of systemd, with the clients connected throughout.
 # busd's record of each client's connection is an item of zoter's hand-over.
