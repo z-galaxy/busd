@@ -12,8 +12,6 @@ use std::{
 };
 
 use futures_util::Stream;
-#[cfg(target_os = "linux")]
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use zbus::{message::PrimaryHeader, Message, OwnedGuid};
 use zruntime::{net::unix::UnixStream, Local};
 
@@ -214,10 +212,19 @@ impl Reader {
     /// It doesn't wait, and it is false where the socket can't be asked.
     #[cfg(target_os = "linux")]
     pub fn is_closed(&self) -> bool {
-        let mut fds = [PollFd::new(&*self.socket, PollFlags::RDHUP)];
-        let closed = PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR;
+        use std::os::fd::{AsFd, AsRawFd};
 
-        poll(&mut fds, Some(&Timespec::default())).is_ok() && fds[0].revents().intersects(closed)
+        let mut fd = libc::pollfd {
+            fd: self.socket.as_fd().as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: `fd` is the one `pollfd` that the call reads and writes, and the socket stays
+        // open for as long as the call lasts, which doesn't wait.
+        let polled = unsafe { libc::poll(&mut fd, 1, 0) };
+        let closed = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR;
+
+        polled > 0 && (fd.revents & closed) != 0
     }
 
     /// Authenticate the client whose messages the reader reads, and return whether it asked to pass
