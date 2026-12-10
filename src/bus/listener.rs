@@ -1,8 +1,6 @@
 //! The socket on which the bus accepts its clients.
 
 #[cfg(target_os = "linux")]
-use rustix::net::{sockopt, AddressFamily, SocketType};
-#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -13,7 +11,6 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use rustix::io::Errno;
 use zbus::{
     address::{
         transport::{Unix, UnixSocket},
@@ -21,6 +18,8 @@ use zbus::{
     },
     Address, OwnedGuid,
 };
+#[cfg(target_os = "linux")]
+use zocket::{Domain, SocketType};
 use zruntime::{fs::remove_file, Local};
 
 use crate::{debug, info, runtime, warn};
@@ -64,14 +63,14 @@ impl Listener {
     /// it, for example systemd for socket activation.
     #[cfg(target_os = "linux")]
     pub(super) fn from_fd(socket: OwnedFd, bound: bool) -> Result<Self> {
-        if !sockopt::socket_acceptconn(&socket)? {
+        if !zocket::is_listening(&socket)? {
             bail!("The socket to listen on doesn't listen.");
         }
-        if sockopt::socket_type(&socket)? != SocketType::STREAM {
+        if zocket::socket_type(&socket)? != SocketType::STREAM {
             bail!("The socket to listen on isn't a stream socket.");
         }
-        let family = sockopt::socket_domain(&socket)?;
-        if family != AddressFamily::UNIX {
+        let family = zocket::socket_domain(&socket)?;
+        if family != Domain::UNIX {
             bail!(
                 "The socket to listen on is of the {family:?} family: the bus only listens on unix \
                  sockets."
@@ -130,11 +129,11 @@ impl Listener {
                 }
                 Err(e) => e,
             };
-            match Errno::from_io_error(&e) {
+            match e.raw_os_error() {
                 Some(
-                    Errno::BADF | Errno::FAULT | Errno::INVAL | Errno::NOTSOCK | Errno::OPNOTSUPP,
+                    libc::EBADF | libc::EFAULT | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP,
                 ) => return Err(e),
-                Some(Errno::CONNABORTED) => {
+                Some(libc::ECONNABORTED) => {
                     debug!("A client disconnected before its connection was accepted.");
 
                     continue;
@@ -274,7 +273,7 @@ fn replace_stale(
     if !is_socket {
         return Err(error);
     }
-    match Probe::of(path)? {
+    match Probe::of(addr) {
         Probe::InUse => return Err(error),
         Probe::Gone => return UnixListener::bind_addr(addr),
         Probe::Stale => (),
@@ -304,25 +303,16 @@ enum Probe {
 
 #[cfg(target_os = "linux")]
 impl Probe {
-    /// What connecting to the socket at `path` tells of it.
+    /// What connecting to the socket at `addr` tells of it.
     ///
     /// The connection doesn't wait: a bus that listens on the socket but doesn't accept the
     /// connections that wait for it, as one that hangs, would have it wait for ever.
-    fn of(path: &Path) -> io::Result<Self> {
-        use rustix::{
-            io::{ioctl_fionbio, Errno},
-            net::{connect, socket, AddressFamily, SocketAddrUnix, SocketType},
-        };
-
-        let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
-        ioctl_fionbio(&socket, true)?;
-        let addr = SocketAddrUnix::new(path)?;
-
-        io::Result::Ok(match connect(&socket, &addr) {
-            Err(Errno::CONNREFUSED) => Self::Stale,
-            Err(Errno::NOENT) => Self::Gone,
+    fn of(addr: &SocketAddr) -> Self {
+        match zocket::connect_nonblocking(addr) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Self::Stale,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Gone,
             _ => Self::InUse,
-        })
+        }
     }
 }
 
