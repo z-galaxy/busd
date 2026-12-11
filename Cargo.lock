@@ -1306,10 +1306,12 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.0"
-source = "git+https://github.com/z-galaxy/zocket?rev=51ea7e9a9c0f6cda646aa8aceda7e175d1e7c68a#51ea7e9a9c0f6cda646aa8aceda7e175d1e7c68a"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
 dependencies = [
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
