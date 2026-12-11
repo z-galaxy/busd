@@ -1327,16 +1327,15 @@ dependencies = [
 
 [[package]]
 name = "zruntime"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac67096b97c00742108c4674db6bb6178adb78c4b66a506b0e4a7a9593aa5d9e"
+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
 dependencies = [
  "errno",
  "futures-core",
  "futures-io",
  "libc",
- "rustix",
- "socket2",
  "tracing",
  "windows-sys",
+ "zocket",
 ]
