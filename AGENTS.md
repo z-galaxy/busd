@@ -23,6 +23,10 @@ more — follow the guidelines in [`CONTRIBUTING.md`](CONTRIBUTING.md).
   project has what busd needs. Only a release of busd waits for theirs, as `cargo package`
   drops the patch.
 
+## Code Review Rules
+
+When reviewing a pull request, follow the rules in [`.github/AI_REVIEW.md`](.github/AI_REVIEW.md).
+
 ## Project Overview
 
 busd is a pure-Rust D-Bus bus (broker) implementation — the sibling daemon to the [zbus]
