@@ -1219,8 +1219,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.5.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=3a289f02ea841aa1ffcaaf4283eea2cee0d77c80#3a289f02ea841aa1ffcaaf4283eea2cee0d77c80"
+version = "6.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0ea2f1a9da0558d47969ca08a4bb5397aa0a2d1e700e599c72f2064b2c0abe"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -1248,8 +1249,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.5.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=3a289f02ea841aa1ffcaaf4283eea2cee0d77c80#3a289f02ea841aa1ffcaaf4283eea2cee0d77c80"
+version = "6.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1259,8 +1261,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.1.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=3a289f02ea841aa1ffcaaf4283eea2cee0d77c80#3a289f02ea841aa1ffcaaf4283eea2cee0d77c80"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
 dependencies = [
  "proc-macro2",
  "quote",
