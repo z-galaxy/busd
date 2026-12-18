@@ -9,7 +9,14 @@ use std::{
     str::FromStr,
     time::Duration,
 };
-use zbus::{address::Transport, fdo::ConnectionCredentials, Address, Guid, OwnedGuid};
+use zbus::{
+    address::{
+        transport::{Unix, UnixSocket},
+        Transport,
+    },
+    fdo::ConnectionCredentials,
+    Address, Guid, OwnedGuid,
+};
 use zruntime::spawn_local;
 
 #[cfg(target_os = "linux")]
@@ -50,7 +57,7 @@ impl Bus {
     pub async fn for_address(address: Option<&str>) -> Result<Self> {
         let address = match address {
             Some(address) => Address::from_str(address)?,
-            None => Address::from_str(&default_address())?,
+            None => default_address(),
         };
         let Transport::Unix(unix) = address.transport() else {
             bail!("Unsupported address `{address}`: the bus only listens on unix sockets.");
@@ -222,7 +229,10 @@ impl Bus {
 
 /// A socket in the user's runtime directory, `$XDG_RUNTIME_DIR` or else `/run/user/<uid>`, or in
 /// the directory for temporary files if the user has no runtime directory.
-fn default_address() -> String {
+///
+/// The address holds the path of the directory as it is. Parsed out of an address, the path would
+/// end at a `,`, and a `%` in it would start an escape.
+fn default_address() -> Address {
     let dir = env::var_os("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
@@ -233,5 +243,5 @@ fn default_address() -> String {
         })
         .unwrap_or_else(env::temp_dir);
 
-    format!("unix:dir={}", dir.display())
+    Address::new(Transport::Unix(Unix::new(UnixSocket::Dir(dir))))
 }
