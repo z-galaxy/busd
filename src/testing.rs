@@ -20,14 +20,21 @@ use std::{
     path::PathBuf,
     pin::pin,
     process::Child,
+    str::FromStr,
     sync::Once,
     time::Duration,
 };
 
 use futures_util::future::{join, select, Either};
-use zbus::{connection, fdo::ConnectionCredentials, Address, Connection, OwnedGuid};
+use zbus::{
+    address::{transport::UnixSocket, Transport},
+    connection,
+    fdo::ConnectionCredentials,
+    Address, Connection, OwnedGuid,
+};
 use zruntime::{Event, Local, LocalRuntime, SharedRuntime, Task};
 
+pub use crate::bus::address_of;
 use crate::{
     bus::Bus,
     peer::SEND_TIMEOUT,
@@ -220,9 +227,28 @@ where
 /// How long a test waits for something that should happen at once.
 pub const WAIT: Duration = Duration::from_secs(10);
 
-/// The address of a test's own UNIX socket: `unix:path=` followed by [`socket_path`].
+/// The address of a test's own UNIX socket, at [`socket_path`].
 pub fn unix_address() -> String {
-    format!("unix:path={}", socket_path().display())
+    address_of(&socket_path())
+}
+
+/// The decoded path of the UNIX socket file that `address` names, such as one that [`address_of`]
+/// gives.
+///
+/// # Panics
+///
+/// If `address` is not the address of a UNIX socket file.
+pub fn path_of(address: &str) -> PathBuf {
+    let parsed =
+        Address::from_str(address).unwrap_or_else(|e| panic!("`{address}` is not an address: {e}"));
+    let Transport::Unix(unix) = parsed.transport() else {
+        panic!("`{address}` is not the address of a UNIX socket");
+    };
+    let UnixSocket::File(path) = unix.path() else {
+        panic!("`{address}` is not the address of a UNIX socket file");
+    };
+
+    path.clone()
 }
 
 /// A path for a test's own socket, in the directory for temporary files.

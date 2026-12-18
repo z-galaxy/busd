@@ -24,15 +24,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use busd::testing::socket_path;
 #[cfg(target_os = "linux")]
 use busd::testing::unix_address;
+use busd::testing::{address_of, socket_path};
 use ntest::timeout;
 use rand::{
     distr::{Alphanumeric, SampleString},
     rng,
 };
-use zbus::{connection, fdo, Address, Connection};
+use zbus::{
+    address::{transport::UnixSocket, Transport},
+    connection, fdo, Address, Connection,
+};
 
 /// On SIGTERM, which service managers and `kill` send to stop a service, busd stops as it does on
 /// SIGINT: it removes the file of its socket, and exits successfully.
@@ -40,7 +43,7 @@ use zbus::{connection, fdo, Address, Connection};
 #[timeout(30000)]
 fn sigterm() {
     let path = socket_path();
-    let mut busd = Busd::spawn(&format!("unix:path={}", path.display()), None);
+    let mut busd = Busd::spawn(&address_of(&path), None);
     // Once busd prints its address, it listens.
     busd.address();
     assert!(path.exists(), "busd doesn't listen on {}", path.display());
@@ -56,13 +59,52 @@ fn sigterm() {
 #[timeout(30000)]
 fn print_address() {
     let path = socket_path();
-    let mut busd = Busd::spawn(&format!("unix:path={}", path.display()), Some("trace"));
+    let mut busd = Busd::spawn(&address_of(&path), Some("trace"));
     busd.address();
 
     busd.stop(libc::SIGTERM);
     let mut rest = String::new();
     busd.stdout.read_to_string(&mut rest).unwrap();
     assert_eq!(rest, "", "busd printed more than its address");
+}
+
+/// Without an address to listen on, from its arguments or its configuration, busd listens on a
+/// socket in the directory that `XDG_RUNTIME_DIR` names, even where its path holds a `%`, which
+/// would start an escape in an address.
+#[test]
+#[timeout(30000)]
+fn listens_in_the_runtime_directory_by_default() {
+    let name = Alphanumeric.sample_string(&mut rng(), 10);
+    let runtime_dir = temp_dir().join(format!("{name}%20x"));
+    // Where busd would listen, were the `%20` of the runtime directory taken for an escape.
+    let decoded = temp_dir().join(format!("{name} x"));
+    let config = temp_dir().join(format!("{name}.conf"));
+    for dir in [&runtime_dir, &decoded] {
+        fs::create_dir(dir).unwrap();
+    }
+    write_config(&config, "");
+    let mut command = Busd::command_with(config.to_str().unwrap(), None, None);
+    command.env("XDG_RUNTIME_DIR", &runtime_dir);
+    let mut busd = Busd::start(command);
+    let address = busd.address();
+
+    let Transport::Unix(unix) = address.transport() else {
+        panic!("busd listens on {address}");
+    };
+    let UnixSocket::File(path) = unix.path() else {
+        panic!("busd listens on {address}");
+    };
+    assert_eq!(path.parent(), Some(runtime_dir.as_path()), "{address}");
+    // The address that busd prints reaches it.
+    let _ = zruntime::block_on(connection::Builder::address(address.clone()).build()).unwrap();
+
+    let status = busd.stop(libc::SIGTERM);
+    assert!(status.success(), "busd exited with {status}");
+    fs::remove_file(&config).unwrap();
+    // Each is empty again: busd removed the file of its socket as it stopped.
+    for dir in [&runtime_dir, &decoded] {
+        fs::remove_dir(dir).unwrap();
+    }
 }
 
 /// busd logs where it listens without being asked to, and without the escape codes of colors, as
@@ -72,7 +114,7 @@ fn print_address() {
 #[timeout(30000)]
 fn logs_plainly_by_default() {
     let path = socket_path();
-    let mut command = Busd::command(&format!("unix:path={}", path.display()), None);
+    let mut command = Busd::command(&address_of(&path), None);
     command.stderr(Stdio::piped());
     let mut busd = Busd::start(command);
     busd.address();
@@ -117,10 +159,14 @@ fn no_start_without_a_store() {
 #[timeout(30000)]
 fn reloads_its_configuration() {
     let s = Alphanumeric.sample_string(&mut rng(), 10);
-    let address = format!("unix:path={}", temp_dir().join(&s).display());
+    let address = address_of(&temp_dir().join(&s));
     let config = temp_dir().join(format!("{s}.conf"));
     write_config(&config, r#"<allow own="*"/>"#);
-    let mut busd = Busd::start(Busd::command_with(config.to_str().unwrap(), &address, None));
+    let mut busd = Busd::start(Busd::command_with(
+        config.to_str().unwrap(),
+        Some(&address),
+        None,
+    ));
     let address = busd.address();
 
     zruntime::block_on(async {
@@ -164,7 +210,7 @@ fn reloads_its_configuration() {
 #[timeout(30000)]
 fn serves_its_clients_out_of_file_descriptors() {
     let path = socket_path();
-    let mut command = Busd::command(&format!("unix:path={}", path.display()), None);
+    let mut command = Busd::command(&address_of(&path), None);
     command.stderr(Stdio::piped());
     let mut busd = Busd::start(command);
     let address = busd.address();
@@ -355,17 +401,21 @@ impl Busd {
     ///
     /// busd runs as it would without systemd, whatever the environment of the tests tells of it.
     fn command(address: &str, log: Option<&str>) -> Command {
-        Self::command_with(CONFIG, address, log)
+        Self::command_with(CONFIG, Some(address), log)
     }
 
     /// The command that [`Busd::spawn`] runs, with the configuration file `config` rather than the
-    /// session configuration of the tests.
-    fn command_with(config: &str, address: &str, log: Option<&str>) -> Command {
+    /// session configuration of the tests. Without `address`, busd listens where `config` says, or
+    /// where it does by default.
+    fn command_with(config: &str, address: Option<&str>, log: Option<&str>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_busd"));
         command
-            .args(["--config", config, "--address", address, "--print-address"])
+            .args(["--config", config, "--print-address"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(address) = address {
+            command.args(["--address", address]);
+        }
         match log {
             Some(log) => command.env("RUST_LOG", log),
             None => command.env_remove("RUST_LOG"),

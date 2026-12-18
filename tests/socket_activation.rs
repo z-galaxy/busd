@@ -12,7 +12,10 @@ use std::{
     pin::pin,
 };
 
-use busd::{bus::Bus, testing::socket_path};
+use busd::{
+    bus::Bus,
+    testing::{address_of, socket_path},
+};
 use futures_util::future::{select, Either};
 use ntest::timeout;
 use rand::{
@@ -32,7 +35,7 @@ fn socket_file() {
 
         let bus = Bus::for_listener(OwnedFd::from(listener)).await.unwrap();
         let address = bus.address().to_string();
-        let expected = format!("unix:path={},guid=", path.display());
+        let expected = format!("{},guid=", address_of(&path));
         assert!(address.starts_with(&expected), "{address}");
         let bus = serve_a_client(bus).await;
 

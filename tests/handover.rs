@@ -13,6 +13,7 @@ use std::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::net::{UnixListener, UnixStream},
     },
+    path::Path,
     pin::pin,
     ptr,
     rc::Rc,
@@ -555,7 +556,7 @@ async fn monitor_batches_are_forwarded(leave: bool) {
     // Mind the queue of one signal: see `hand_over_does_not_wait_for_a_slow_receiver`.
     receiver.set_max_queued(NonZeroUsize::MIN);
     let sender = connect(&address).await;
-    let path = socket_path(&address);
+    let path = testing::path_of(&address);
     let runtime = SharedRuntime::current().unwrap();
 
     // Each client sends signals that are small enough to go in one batch of the bus, along
@@ -664,7 +665,7 @@ fn bus_on_a_given_socket_hands_over() {
     init_tracing();
 
     busd::testing::block_on(async {
-        let path = socket_path(&unix_address());
+        let path = testing::socket_path();
         let listener = UnixListener::bind(&path).unwrap();
         let activator_copy = OwnedFd::from(listener.try_clone().unwrap());
         let bus = Bus::for_listener(OwnedFd::from(listener)).await.unwrap();
@@ -885,7 +886,7 @@ fn signal_of_a_client_that_goes_while_the_bus_pauses_is_passed_on() {
 
     busd::testing::block_on(async {
         let (bus, address) = start().await;
-        let path = socket_path(&address);
+        let path = testing::path_of(&address);
         let receiver = connect(&address).await;
         let mut signals = listen(&receiver, signal_rule("Bye")).await;
         let mut changes = listen(&receiver, owner_changes_rule()).await;
@@ -1053,7 +1054,7 @@ fn client_in_the_middle_of_a_message_is_handed_over() {
     busd::testing::block_on(async {
         let (bus, address) = start().await;
         let bystander = connect(&address).await;
-        let path = socket_path(&address);
+        let path = testing::path_of(&address);
         let stuck = zruntime::unblock(move || StuckClient::connect(&path))
             .await
             .unwrap();
@@ -1089,7 +1090,7 @@ fn fds_sent_ahead_are_handed_over() {
         let receiver = connect(&address).await;
         let mut messages = MessageStream::from(&receiver);
         let destination = receiver.unique_name().unwrap().to_string();
-        let path = socket_path(&address);
+        let path = testing::path_of(&address);
         // What goes into one end of the pair comes out of the other, which tells that the end that
         // the receiver gets is the one that the sender sent.
         let (sent, mut kept) = UnixStream::pair().unwrap();
@@ -1134,7 +1135,7 @@ fn client_whose_handshake_ends_while_the_bus_pauses_is_handed_over() {
     busd::testing::block_on(async {
         let (bus, address) = start().await;
         let watcher = connect(&address).await;
-        let path = socket_path(&address);
+        let path = testing::path_of(&address);
         let late = zruntime::unblock(move || LateClient::connect(&path))
             .await
             .unwrap();
@@ -1192,7 +1193,7 @@ fn client_whose_handshake_ends_too_late_is_disconnected() {
         let (bus, address) = start().await;
         let watcher = connect(&address).await;
         let mut changes = listen(&watcher, owner_changes_rule()).await;
-        let path = socket_path(&address);
+        let path = testing::path_of(&address);
         let late = zruntime::unblock(move || LateClient::connect(&path))
             .await
             .unwrap();
@@ -1533,7 +1534,7 @@ struct StuckClient {
 impl StuckClient {
     /// Connect to the bus at `path`, authenticate and say hello. Then start a second message, a
     /// call to the bus, and leave it at that: all but its last byte.
-    fn connect(path: &str) -> io::Result<Self> {
+    fn connect(path: &Path) -> io::Result<Self> {
         let mut stream = authenticate(path, false)?;
 
         let hello = call_bus("Hello", &());
@@ -1568,7 +1569,7 @@ impl FdClient {
     /// Connect to the bus at `path`, authenticate, agreeing to pass file descriptors, and say
     /// hello, with `fd` along with the call, ahead of the message that it is for. Then wait for
     /// the reply, which tells that the bus read both the call and `fd`.
-    fn connect(path: &str, fd: impl AsFd) -> io::Result<Self> {
+    fn connect(path: &Path, fd: impl AsFd) -> io::Result<Self> {
         let mut stream = authenticate(path, true)?;
         let hello = call_bus("Hello", &());
         send_with_fd(&stream, hello.data().bytes(), fd.as_fd())?;
@@ -1604,7 +1605,7 @@ struct LateClient(UnixStream);
 
 impl LateClient {
     /// Connect to the bus at `path` and authenticate, but leave the handshake at that.
-    fn connect(path: &str) -> io::Result<Self> {
+    fn connect(path: &Path) -> io::Result<Self> {
         start_handshake(path).map(Self)
     }
 
@@ -1623,7 +1624,7 @@ struct BatchClient(UnixStream);
 
 impl BatchClient {
     /// Connect to the bus at `path`, authenticate and say hello, and wait for the reply.
-    fn connect(path: &str) -> io::Result<Self> {
+    fn connect(path: &Path) -> io::Result<Self> {
         let mut stream = authenticate(path, false)?;
         stream.write_all(call_bus("Hello", &()).data().bytes())?;
         reply(&mut stream)?;
@@ -1668,7 +1669,7 @@ impl BatchClient {
 
 /// Connect to the bus at `path` and authenticate, with a read timeout of [`WAIT`], agreeing to pass
 /// file descriptors if `fds`. The stream is ready for the first message, which has to be `Hello`.
-fn authenticate(path: &str, fds: bool) -> io::Result<UnixStream> {
+fn authenticate(path: &Path, fds: bool) -> io::Result<UnixStream> {
     let mut stream = start_handshake(path)?;
     if fds {
         stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
@@ -1684,7 +1685,7 @@ fn authenticate(path: &str, fds: bool) -> io::Result<UnixStream> {
 
 /// Connect to the bus at `path` and authenticate, with a read timeout of [`WAIT`]. The handshake
 /// goes on from there.
-fn start_handshake(path: &str) -> io::Result<UnixStream> {
+fn start_handshake(path: &Path) -> io::Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(WAIT))?;
     // The user ID goes as the hex of its decimal digits.
@@ -1923,13 +1924,6 @@ where
         }
     })
     .await;
-}
-
-/// The file of the UNIX socket that `address` is of.
-fn socket_path(address: &str) -> String {
-    let path = address.strip_prefix("unix:path=").unwrap();
-
-    path.split(',').next().unwrap().to_string()
 }
 
 /// Connect to the bus at `address`.

@@ -709,7 +709,7 @@ async fn serve(
 
 /// The address of a unix socket of its own for a bus of the benchmark.
 fn bus_address() -> String {
-    format!("unix:path={}", socket_path("bus").display())
+    busd::bus::address_of(&socket_path("bus"))
 }
 
 /// A path of its own for a unix socket of the benchmark, for `what`, in the directory for temporary

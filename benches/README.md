@@ -77,6 +77,11 @@ built the same way:
 cargo bench --bench compare -- --baseline main
 ```
 
+If the baseline's Cargo.lock has a zbus older than 6.7, set `TMPDIR` to a directory whose path
+needs no escaping, such as `/tmp`. Such a zbus reads escapes like `%20` literally, so with a space
+or a `%` in the path of the temporary directory, the baseline tries to create its socket in a
+directory that doesn't exist, and fails to start.
+
 `--workload` picks some of the workloads, `--broker` the brokers (another one as
 `LABEL=COMMAND`), and `--help` lists the rest.
 
