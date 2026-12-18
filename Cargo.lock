@@ -1319,9 +1319,9 @@ dependencies = [
 
 [[package]]
 name = "zoter"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53631f00e5a6a392ba5c0a6b5963f2e000421dcc4b9a89774a2a2355344ec7c9"
+checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
 dependencies = [
  "libc",
  "tracing",

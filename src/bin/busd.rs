@@ -184,7 +184,7 @@ async fn run(
 /// over, while its clients wait in the socket. So this fails then, and says what the unit lacks.
 #[cfg(target_os = "linux")]
 fn systemd_store(passed: &zoter::Passed) -> Result<Option<zoter::Store>> {
-    match zoter::Store::from_env(bus::STORE_KEY, passed) {
+    match zoter::Store::from_env(bus::STORE_KEY, Some(passed)) {
         Ok(store) => Ok(Some(store)),
         Err(zoter::Error::NoManager) => Ok(None),
         Err(e) => Err(e).context(

@@ -63,7 +63,8 @@
 //! `FileDescriptorStoreMax=` to 2 at least, under systemd 254 or later, and has `Requires=` on the
 //! socket unit, as systemd starts a service without its socket where the socket unit isn't active
 //! (systemd.socket(5): "the service may be started without the socket"). zoter gives the bus the
-//! store of such a service, and fails to otherwise ([`zoter::Store::from_env`]).
+//! store of such a service, and fails to otherwise ([`zoter::Store::from_env`]), as the bus passes
+//! it `Some` whatever systemd passed, nothing included: `None` would skip the check for the socket.
 //!
 //! The bus tells systemd that it has started as it takes over through the store, which a unit of
 //! `Type=notify` has systemd wait for, before it restores the connections that it took over. Its
@@ -103,13 +104,13 @@ impl Bus {
     ///
     /// With a store, the bus takes over from the instance that handed over through it, as
     /// [`Bus::hand_over_to_systemd`] does, if one did, and tells systemd that it has started as it
-    /// does, while its clients wait in the socket of the socket activation. The bus listens on
-    /// that socket, whatever `address` says: the store of [`zoter::Store::from_env`] comes with
-    /// one, and this fails if systemd passed none. busd listens on one socket: where systemd
-    /// passed more than one listening socket of socket activation, it listens on the first, and
-    /// closes the others with a warning, which leaves the clients that connect to those without an
-    /// answer. Taking over may fail, as when the previous instance encoded its state otherwise, or
-    /// when what it handed over doesn't fit under the limit of open FDs of this one: the clients
+    /// does, while its clients wait in the socket of the socket activation. The bus listens on that
+    /// socket, whatever `address` says: [`zoter::Store::from_env`], given `Some(passed)`, gives no
+    /// store without one, and this fails if systemd passed none. busd listens on one socket: where
+    /// systemd passed more than one listening socket of socket activation, it listens on the first,
+    /// and closes the others with a warning, which leaves the clients that connect to those without
+    /// an answer. Taking over may fail, as when the previous instance encoded its state otherwise,
+    /// or when what it handed over doesn't fit under the limit of open FDs of this one: the clients
     /// that were handed over get disconnected then, and the bus starts as if nothing was handed
     /// over. What was stored is removed from the store first, so that whatever comes of it, the
     /// instances that come after don't find it again.
