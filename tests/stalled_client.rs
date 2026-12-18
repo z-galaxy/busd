@@ -10,6 +10,7 @@ use std::{
         fd::{BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -17,7 +18,7 @@ use std::{
 use anyhow::{ensure, Context};
 use busd::{
     bus::Bus,
-    testing::{connect, init_tracing, unix_address, with},
+    testing::{connect, init_tracing, path_of, unix_address, with},
     user::MAX_OBJECTS,
 };
 use futures_util::{
@@ -817,7 +818,7 @@ async fn stalled_handshake_counts_(address: String) -> anyhow::Result<()> {
 /// of its user out, as the quota of the user takes one client. The stalled client goes as this
 /// returns.
 async fn stalled_handshake_keeps_others_out(address: &str) -> anyhow::Result<()> {
-    let path = address.strip_prefix("unix:path=").unwrap().to_owned();
+    let path = path_of(address);
     let _stalled = {
         let path = path.clone();
         zruntime::unblock(move || rejected_handshake(&path)).await?
@@ -878,7 +879,7 @@ async fn too_many_fds_(address: String) -> anyhow::Result<()> {
         .member("WithFds")
         .build()?;
     let mut signals = MessageStream::for_match_rule(rule, &recipient, None).await?;
-    let path = address.strip_prefix("unix:path=").unwrap().to_owned();
+    let path = path_of(&address);
     let (sender, _) = zruntime::unblock(move || RawClient::connect(&path)).await?;
     let files = (0..=MAX_MESSAGE_FDS)
         .map(|_| File::open("/dev/null"))
@@ -906,7 +907,7 @@ async fn too_many_fds_(address: String) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 async fn undeclared_fds_(address: String) -> anyhow::Result<()> {
-    let path = address.strip_prefix("unix:path=").unwrap().to_owned();
+    let path = path_of(&address);
     let files = (0..3)
         .map(|_| File::open("/dev/null"))
         .collect::<io::Result<Vec<_>>>()?;
@@ -941,7 +942,7 @@ async fn undeclared_fds_(address: String) -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 async fn partial_write_(address: String) -> anyhow::Result<()> {
     // A client that reads what the bus sends it as it says hello, and then stops reading.
-    let path = address.strip_prefix("unix:path=").unwrap().to_owned();
+    let path = path_of(&address);
     let (client, client_name) = zruntime::unblock(move || {
         let (client, name) = RawClient::connect(&path)?;
         // The `NameAcquired` signal of its unique name.
@@ -1090,7 +1091,7 @@ async fn stall(conn: &Connection) -> anyhow::Result<MessageStream> {
 
 /// A client on a socket that zbus doesn't negotiate passing file descriptors over.
 async fn client_on_socket(address: &str) -> anyhow::Result<(Connection, ClientSocket)> {
-    let path = address.strip_prefix("unix:path=").unwrap().to_owned();
+    let path = path_of(address);
     let stream = zruntime::unblock(move || UnixStream::connect(path)).await?;
     let socket = ClientSocket(Arc::new(AsyncIo::new(&SharedRuntime::current()?, stream)?));
     let conn = connection::Builder::socket(socket.clone())
@@ -1378,7 +1379,7 @@ impl RawClient {
     /// Connect to the bus on `path`, negotiate passing file descriptors, and say hello.
     ///
     /// Returns the client, and the unique name that the bus gave it.
-    fn connect(path: &str) -> anyhow::Result<(Self, OwnedUniqueName)> {
+    fn connect(path: &Path) -> anyhow::Result<(Self, OwnedUniqueName)> {
         let mut stream = UnixStream::connect(path)?;
         let uid = busd::process::getuid().to_string();
         let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
@@ -1476,7 +1477,7 @@ impl RawClient {
 
 /// Connect to the bus on `path`, and start a handshake that the bus rejects, as the client claims
 /// to be of another user than the one that its socket tells, without going on with it.
-fn rejected_handshake(path: &str) -> anyhow::Result<UnixStream> {
+fn rejected_handshake(path: &Path) -> anyhow::Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
     let uid = (busd::process::getuid() + 1).to_string();
     let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();

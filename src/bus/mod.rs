@@ -227,6 +227,16 @@ impl Bus {
     }
 }
 
+/// The address of the unix socket file at `path`.
+///
+/// The address percent-encodes the characters of the path that an address can't hold as they are,
+/// such as `%` and `,`. The tests and the benchmarks build the addresses of their sockets with it.
+pub fn address_of(path: &Path) -> String {
+    let unix = Unix::new(UnixSocket::File(path.to_owned()));
+
+    Address::new(Transport::Unix(unix)).to_string()
+}
+
 /// A socket in the user's runtime directory, `$XDG_RUNTIME_DIR` or else `/run/user/<uid>`, or in
 /// the directory for temporary files if the user has no runtime directory.
 ///

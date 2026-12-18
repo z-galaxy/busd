@@ -450,7 +450,7 @@ fn run_client(
     broker: &mut BrokerProcess,
     dir: &Path,
 ) -> Result<ClientRun> {
-    let address = format!("unix:path={}", socket.display());
+    let address = busd::bus::address_of(socket);
     let log = dir.join("client.log");
     let stderr = File::create(&log)?;
     // The first word of the client's command line, which ps shows: the path of the runner.

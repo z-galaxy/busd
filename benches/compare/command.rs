@@ -13,9 +13,10 @@ use crate::calls::Result;
 /// The command line of a broker, split into words, with the placeholders of the socket still in
 /// them.
 ///
-/// `{address}` in a word stands for the address of the socket of a run, `unix:path=<socket>`, and
-/// `{path}` for the path of the socket alone. The words before the program that look like
-/// `NAME=value` set environment variables for the broker alone.
+/// `{address}` in a word stands for the address of the socket of a run, `unix:path=<socket>`, which
+/// percent-encodes the characters of the path that an address can't hold as they are, such as `%`
+/// and `,`, and `{path}` for the path of the socket alone. The words before the program that look
+/// like `NAME=value` set environment variables for the broker alone.
 pub struct CommandLine {
     /// The words, as the command line has them.
     words: Vec<String>,
@@ -49,7 +50,7 @@ impl CommandLine {
     /// the socket at `socket`.
     pub fn resolve(&self, socket: &Path) -> (Vec<(String, String)>, Vec<String>) {
         let path = socket.to_string_lossy();
-        let address = format!("unix:path={path}");
+        let address = busd::bus::address_of(socket);
         let mut words = self
             .words
             .iter()

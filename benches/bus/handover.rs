@@ -56,7 +56,7 @@ impl RestartingBus {
     /// listens.
     pub(super) fn start(how: Restart, cpu: Option<Cpu>, systemd_cpu: Option<Cpu>) -> Self {
         let path = socket_path("bus");
-        let address = format!("unix:path={}", path.display());
+        let address = busd::bus::address_of(&path);
         let (requests, requested) = mpmc::unbounded::<(u64, mpsc::Sender<Duration>)>();
         let (listening, listens) = mpsc::channel();
         let bus_address = address.clone();

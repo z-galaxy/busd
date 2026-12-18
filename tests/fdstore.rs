@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use busd::testing::{socket_path, within, WAIT};
+use busd::testing::{address_of, socket_path, within, WAIT};
 use futures_util::StreamExt;
 use ntest::timeout;
 use rand::{
@@ -991,7 +991,7 @@ struct Removed(PathBuf);
 impl Removed {
     /// The address of a bus that listens at this path.
     fn address(&self) -> String {
-        format!("unix:path={}", self.0.display())
+        address_of(&self.0)
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context};
-use busd::testing::{connect, init_tracing, with_bus};
+use busd::testing::{connect, init_tracing, path_of, with_bus};
 use futures_util::TryStreamExt;
 use ntest::timeout;
 use tracing::instrument;
@@ -184,10 +184,7 @@ async fn incomplete_connections_(address: String) -> anyhow::Result<()> {
         "unexpected counts: {counts:?}"
     );
 
-    let path = address
-        .strip_prefix("unix:path=")
-        .context("not a path address")?;
-    let silent = UnixStream::connect(path)?;
+    let silent = UnixStream::connect(path_of(&address))?;
     while stats.get_stats().await?.incomplete_connections() != Some(2) {}
 
     drop(silent);

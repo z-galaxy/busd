@@ -24,9 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use busd::testing::socket_path;
 #[cfg(target_os = "linux")]
 use busd::testing::unix_address;
+use busd::testing::{address_of, socket_path};
 use ntest::timeout;
 use rand::{
     distr::{Alphanumeric, SampleString},
@@ -43,7 +43,7 @@ use zbus::{
 #[timeout(30000)]
 fn sigterm() {
     let path = socket_path();
-    let mut busd = Busd::spawn(&format!("unix:path={}", path.display()), None);
+    let mut busd = Busd::spawn(&address_of(&path), None);
     // Once busd prints its address, it listens.
     busd.address();
     assert!(path.exists(), "busd doesn't listen on {}", path.display());
@@ -59,7 +59,7 @@ fn sigterm() {
 #[timeout(30000)]
 fn print_address() {
     let path = socket_path();
-    let mut busd = Busd::spawn(&format!("unix:path={}", path.display()), Some("trace"));
+    let mut busd = Busd::spawn(&address_of(&path), Some("trace"));
     busd.address();
 
     busd.stop(libc::SIGTERM);
@@ -114,7 +114,7 @@ fn listens_in_the_runtime_directory_by_default() {
 #[timeout(30000)]
 fn logs_plainly_by_default() {
     let path = socket_path();
-    let mut command = Busd::command(&format!("unix:path={}", path.display()), None);
+    let mut command = Busd::command(&address_of(&path), None);
     command.stderr(Stdio::piped());
     let mut busd = Busd::start(command);
     busd.address();
@@ -159,7 +159,7 @@ fn no_start_without_a_store() {
 #[timeout(30000)]
 fn reloads_its_configuration() {
     let s = Alphanumeric.sample_string(&mut rng(), 10);
-    let address = format!("unix:path={}", temp_dir().join(&s).display());
+    let address = address_of(&temp_dir().join(&s));
     let config = temp_dir().join(format!("{s}.conf"));
     write_config(&config, r#"<allow own="*"/>"#);
     let mut busd = Busd::start(Busd::command_with(
@@ -210,7 +210,7 @@ fn reloads_its_configuration() {
 #[timeout(30000)]
 fn serves_its_clients_out_of_file_descriptors() {
     let path = socket_path();
-    let mut command = Busd::command(&format!("unix:path={}", path.display()), None);
+    let mut command = Busd::command(&address_of(&path), None);
     command.stderr(Stdio::piped());
     let mut busd = Busd::start(command);
     let address = busd.address();
