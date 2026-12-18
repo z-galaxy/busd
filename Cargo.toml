@@ -93,7 +93,7 @@ libc = "0.2.191"
 # Restarts through the file descriptor store of systemd, with the clients connected throughout.
 # busd's record of each client's connection is an item of zoter's hand-over.
 [target.'cfg(target_os = "linux")'.dependencies.zoter]
-version = "0.2.0"
+version = "0.3.0"
 default-features = false
 
 [features]
@@ -141,7 +141,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtr
 # The tests restart busd through zoter's fake service manager, and the fake systemd of the
 # benchmark creates its stores with zoter's `testing::store`.
 [target.'cfg(target_os = "linux")'.dev-dependencies.zoter]
-version = "0.2.0"
+version = "0.3.0"
 default-features = false
 features = ["testing"]
 
