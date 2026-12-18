@@ -99,6 +99,13 @@ rm -rf "$profiles"
 # busd writes its profile where `-Cprofile-generate` says, unless this says otherwise.
 unset LLVM_PROFILE_FILE
 
+# The address of the unix socket at the path $1, with every byte of the path percent-encoded, which
+# an address may do to any byte. The address is decoded where it's read, so a `%` of the path would
+# otherwise start an escape, and a `,` would end the path.
+address_of() {
+    printf 'unix:path=%s' "$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g')"
+}
+
 run=$(mktemp -d)
 pid=
 stop() {
@@ -115,7 +122,7 @@ trap stop EXIT
 mkfifo "$run/ready"
 for workload in calls signals latency shared dicts; do
     echo "Training busd with the $workload workload" >&2
-    address=unix:path=$run/$workload
+    address=$(address_of "$run/$workload")
     "$instrumented" --address "$address" --ready-fd 3 3> "$run/ready" 2> "$run/busd.log" &
     pid=$!
     if ! read -r -t 60 _ < "$run/ready"; then
