@@ -5,6 +5,90 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.9.0 - 2026-12-19
+
+### 💥 Breaking
+- Take over only from an instance of the same version, as hand-overs only have to work between
+  instances of the same version until 1.0: a restart under systemd from 0.8 into this release
+  disconnects the clients.
+- Stop looking up the groups of a client in the name service (NSS) on Linux before 4.13 and on
+  Android, where its socket doesn't tell them. As on macOS and the BSDs, such a client has no
+  groups: no `group` policy applies to it, and no connect rule that names a group matches it,
+  `<deny>` rules included. GetConnectionCredentials leaves UnixGroupIDs out. #494
+
+### 👷 CI
+- Lint the tests and the build for macOS.
+
+### ♻️ Changed
+- Raise the limit of open file descriptors through zoter on Linux.
+- Poll for the hang-up of a client through libc.
+- Make the listener's system calls through zocket and libc.
+- Ask libc for the IDs of the user and group of the process.
+- Share the helpers of the tests that run at the limit of open FDs.
+- Pass file descriptors through zocket.
+- Turn connection::handshake::authenticate into Reader::authenticate.
+- Turn policy::outranked into Rank::outranked_by.
+- Turn policy::add_rule into RuleSet::add_rule.
+- Move the binary's policy_of into the library, as Policy::of.
+- Turn the binary's read_config into Args::read_config.
+- Turn bus::listener::probe into Probe::of.
+- Turn peers::outbox::with_recipient into a method of Recipient.
+- Turn peers::handover::paused into Routing::all_paused.
+- Build busd on zbus's core features, without its connections.
+- Borrow the routing of the bus from a RefCell, not a lock.
+- Keep the state of the bus in Rc and RefCell, not Arc and locks.
+- Run the bus on a LocalRuntime, on the thread that drives it.
+- Serve the clients on the bus's own I/O, not on zbus's connections.
+- Add the records of the clients' connections for their hand-over.
+- Add the bus's own reads, writes and handshake of its clients.
+- Look up the credentials of each client once, from its socket.
+- Add the sender field of the clients' messages without with_sender.
+- Check the bodies of the clients' messages in the bus, not in zbus.
+- Answer the calls to the bus without a connection of its own.
+- Move the reload's closure to its thread and back, not an Arc.
+
+### 📦 Dependencies
+- Update criterion to v6.2.0 (#526).
+- Update zbus to 6.7.0, which decodes percent escapes in addresses: in an address that busd is given
+  to listen on, through `--address` or a `<listen>` element of its configuration, `%20` now stands
+  for a space, and a `%` has to be written `%25`.
+- Update zoter to 0.3.0.
+- Update tracing-subscriber to v0.3.24 (#522).
+- Update tracing to v0.1.45 (#521).
+- Update zruntime to drop socket2.
+- Replace rustix with zocket 0.2.1, a new dependency, and libc. #506
+- Update rand to v0.10.5 (#505).
+- Update serde to v1.0.230 (#504).
+- Update serde_json to v1.0.157 (#501).
+- Update clap to v4.6.10 (#496).
+- Update anyhow to v1.0.105 (#491).
+
+### 📝 Documentation
+- Say in CONTRIBUTING.md that an AI agent reviews pull requests.
+- Spell out the commit message guidelines in CONTRIBUTING.md.
+
+### 🐛 Fixed
+- Escape the paths of the sockets that build-pgo.sh trains busd on.
+- Keep the runtime directory's path as it is in the default address.
+- Fail the message whose file descriptors the kernel dropped.
+- Receive the file descriptors of the clients close-on-exec.
+
+### ⚡️ Performance
+- Parse a message's header once while file descriptors wait for it.
+
+### 🔒️ Security
+- Don't deserialize the value of a Properties.Set call to the bus.
+
+### ✅ Testing
+- Build the tests' and benchmarks' socket addresses from their paths.
+- Test that busd listens in a runtime directory with a `%` in its path.
+- Make the system calls of the benchmarks through zocket and libc.
+- Make the other system calls of the tests through libc and std.
+- Pass file descriptors in the tests through zocket.
+- Fold testing::connect_as into TestBus::connect_as.
+- Build the helpers of the tests only with a testing feature.
+- Skip the replies to earlier calls in the streams of the tests.
+
 ## 0.8.0 - 2026-11-20
 
 ### 💥 Breaking
