@@ -85,11 +85,13 @@ commit_preprocessors = [
     # Filter out non-latest dependency updates (keep only most recent bump per dependency).
     # Pattern: "⬆️ *Update <dep> to <version>" - if newer commit updates same dep, skip this.
     # Non-latest commits are prefixed with "🔖" to trigger the release-commit skip rule.
+    # Merge messages can repeat the PR title and match "Update <dep> to".
+    # Skip them so the changelog keeps the actual dependency update.
     { pattern = "^⬆️ +Update [^ ]+ to ", replace_command = """sh -c '
         msg=$(cat)
         dep=$(echo "$msg" | sed -E "s/^[^ ]+ +Update ([^ ]+) to.*/\\1/")
-        latest=$(git log --oneline --all -E --grep="Update $dep to" --format=%H 2>/dev/null \
-            | head -1)
+        latest=$(git log --oneline --all --no-merges -E --grep="Update $dep to" --format=%H \
+            2>/dev/null | head -1)
         if [ "$COMMIT_SHA" != "$latest" ]; then printf "🔖"; else printf "%s" "$msg"; fi
     '""" },
     # Remove optional package prefix (e.g., "busd: ") but keep gimoji emojis.
