@@ -8,8 +8,9 @@ We take security seriously and provide security updates for the latest version o
 
 **Please do not report security vulnerabilities through public GitHub issues.**
 
-If you discover a security vulnerability in busd, please report it privately by emailing
-**zeenixATgmail**.
+If you discover a security vulnerability in busd, please report it privately via the "Report a
+vulnerability" button in the "Security and quality" tab of the repository. See the [GitHub
+documentation on privately reporting a security vulnerability][gh-report] for details.
 
 Please include the following information in your report:
 
@@ -96,3 +97,6 @@ If you prefer to remain anonymous, please let us know in your report.
 - [D-Bus Specification](https://dbus.freedesktop.org/doc/dbus-specification.html)
 
 Thank you for helping to keep busd and the D-Bus ecosystem secure!
+
+[gh-report]:
+  https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately
