@@ -85,7 +85,8 @@ zruntime = { version = "0.2.5", features = [
     "unix",
 ], default-features = false }
 fastrand = "2.2.0"
-quick-xml = { version = "0.43.0", features = ["serialize"] }
+# Parses the XML of the configuration files.
+winnow = "1.0.5"
 foldhash = "0.2.0"
 # Draws the diagrams of the docs, which are in mermaid, in the HTML that `cargo doc` builds.
 simple-mermaid = "0.2.0"
@@ -143,6 +144,8 @@ zruntime = { version = "0.2.5", features = ["helper", "lock", "mpmc"], default-f
 # The comparison with other brokers writes its results as JSON, and reads them back: its runs keep
 # the order of their fields, and their numbers read back exactly as they were written.
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
+# The tests read the introspection XML that the bus gives of its objects.
+zbus_xml = "6.1.0"
 
 # The tests restart busd through zoter's fake service manager, and the fake systemd of the
 # benchmark creates its stores with zoter's `testing::store`.

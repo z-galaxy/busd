@@ -5,8 +5,7 @@
 //! matters.
 
 use crate::config::{
-    Access, BusType, Config, MessageMatch, MessageType, Name, NameOwnership, Operation, Policy,
-    ReceiveOperation, Rule, SendOperation,
+    Access, BusType, Config, Name, NameOwnership, Operation, Policy, ReceiveOperation, Rule,
 };
 
 /// What surrounds the root element is skipped, but for text before it other than whitespace. The
@@ -36,10 +35,13 @@ fn the_root_element_is_read_whatever_surrounds_it() {
         // Before the root element, busd accepts whitespace written as character references or
         // CDATA sections. dbus-daemon rejects both.
         "&#32;<![CDATA[ ]]><busconfig><fork/></busconfig>",
+        // The XML declaration is skipped unchecked, as any processing instruction is.
+        r#"<?xml version="2.0"?><busconfig><fork/></busconfig>"#,
         "<busconfig><fork/></busconfig >",
         // The name of the root element is not checked, and its attributes are ignored once
         // parsed. dbus-daemon requires `<busconfig>`.
         "<foo><fork/></foo>",
+        "<bus'config><fork/></bus'config>",
         r#"<busconfig foo="bar"><fork/></busconfig>"#,
         // Whatever follows the root element is ignored.
         "<busconfig><fork/></busconfig><busconfig><syslog/></busconfig>",
@@ -87,6 +89,14 @@ fn the_content_of_elements_without_values_is_ignored() {
         ),
         (
             "<fork>yes</fork>",
+            Config {
+                fork: true,
+                ..Default::default()
+            },
+        ),
+        // Its text is left unchecked, references included.
+        (
+            "<fork>a & b &foo;</fork>",
             Config {
                 fork: true,
                 ..Default::default()
@@ -170,6 +180,9 @@ fn element_text_is_taken_as_it_stands() {
         ("a\r\nb", "a\nb"),
         ("a\rb", "a\nb"),
         ("ünïcödé", "ünïcödé"),
+        // A character that XML leaves out is taken as it stands, unless a reference stands for it.
+        // dbus-daemon rejects it either way.
+        ("a\u{1}b", "a\u{1}b"),
         ("a>b", "a>b"),
         ("a&amp;b", "a&b"),
         ("&lt;&gt;&quot;&apos;", "<>\"'"),
@@ -202,6 +215,7 @@ fn malformed_element_text_is_rejected() {
         "a&amp b",
         "&foo;",
         "&#0;",
+        "&#1;",
         "&#xD800;",
         "&#x110000;",
         "&#+65;",
@@ -209,6 +223,31 @@ fn malformed_element_text_is_rejected() {
         "a<b/>c",
     ] {
         assert_fails(&busconfig(&format!("<user>{text}</user>")));
+    }
+}
+
+/// A document is read as XML 1.0, whatever version its declaration names, as dbus-daemon reads it:
+/// NEL and U+2028, which XML 1.1 takes for line ends, are characters like any other, and the
+/// control characters that XML 1.1 lets references stand for, such as `&#1;`, are errors.
+#[test]
+fn documents_are_read_as_xml_1_0_whatever_version_they_name() {
+    let xml_1_1 =
+        |content: &str| format!(r#"<?xml version="1.1"?><busconfig>{content}</busconfig>"#);
+    assert_eq!(
+        parse(&xml_1_1("<user>a\u{85}b\u{2028}c\r\u{85}d</user>"))
+            .user
+            .as_deref(),
+        Some("a\u{85}b\u{2028}c\n\u{85}d"),
+    );
+    assert_eq!(
+        parse(&xml_1_1(
+            "<policy context=\"default\"><allow own=\"a\u{2028}b\"/></policy>"
+        ))
+        .policies,
+        [allow_own(Name::Exact("a\u{2028}b".into()))],
+    );
+    for content in ["\u{2028}<fork/>", "<fork/>\u{85}", "<user>&#1;</user>"] {
+        assert_fails(&xml_1_1(content));
     }
 }
 
@@ -336,14 +375,14 @@ fn attribute_values_are_unescaped_and_normalized() {
     }
 }
 
-/// Attributes that busd doesn't know are ignored, such as dbus-daemon's `log`, values and all:
-/// only the values of those that it knows have their references resolved, which must be valid.
-/// Each attribute must be well-formed, and given once.
+/// Attributes that busd doesn't know are ignored, such as dbus-daemon's `log`, but as any other,
+/// each must have a name and a quoted value, whose references are valid, and be given once. busd
+/// knows no entity that a doctype declares, so a reference to one is an error there too, though
+/// dbus-daemon takes it.
 #[test]
 fn unknown_attributes_are_ignored() {
     for attributes in [
         r#"own="x" foo="y""#,
-        r#"own="x" foo="a&foo;b""#,
         r#"own="x" log="true""#,
         r#"OWN="y" own="x""#,
     ] {
@@ -365,6 +404,7 @@ fn unknown_attributes_are_ignored() {
         r#"own="a&foo;b""#,
         r#"own="a & b""#,
         r#"own="&#0;""#,
+        r#"own="x" foo="a&foo;b""#,
         "own=x",
         "own",
         r#"own "x""#,
@@ -374,6 +414,10 @@ fn unknown_attributes_are_ignored() {
     ] {
         assert_fails(&policy(&format!("<allow {attributes}/>")));
     }
+    assert_fails(&format!(
+        r#"<!DOCTYPE busconfig [<!ENTITY flag "true">]>{}"#,
+        policy(r#"<allow own="x" log="&flag;"/>"#),
+    ));
 }
 
 /// Numbers are trimmed, and booleans take `1` and `0` too, as XML Schema's do, but the other
@@ -488,38 +532,83 @@ fn policies_hold_rules_alone() {
     }
 }
 
-/// Today, the prefix of a name is dropped, and the attributes of an element need no space between
-/// them. dbus-daemon rejects both.
+/// Names are taken whole, prefixes included, as dbus-daemon takes them, and an attribute with a
+/// prefix is an error, rather than one to ignore, as it may stand for one that busd knows. The
+/// attributes of an element need whitespace between them, as XML has it.
 #[test]
-fn namespaces_and_attributes_without_spaces_between() {
-    assert_eq!(
-        parse(&busconfig("<x:fork/>")),
-        Config {
-            fork: true,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        parse(&policy(r#"<allow x:own="x"/>"#)).policies,
-        [allow_own(Name::Exact("x".into()))],
-    );
-    assert_eq!(
-        parse(&policy(
-            r#"<allow send_destination="x"send_type="signal"/>"#
-        ))
-        .policies,
-        [Policy::DefaultContext(vec![Rule {
-            access: Access::Allow,
-            operation: Operation::Send(SendOperation {
-                destination: Some(Name::Exact("x".into())),
-                broadcast: None,
-                message: MessageMatch {
-                    r#type: Some(MessageType::Signal),
-                    ..Default::default()
-                },
-            }),
-        }])],
-    );
+fn names_are_taken_whole_and_attributes_apart() {
+    for document in [
+        // `x:fork` is no element of `<busconfig>`.
+        busconfig("<x:fork/>"),
+        policy(r#"<allow send_destination="a" x:send_interface="b"/>"#),
+        policy(r#"<allow own="x" x:own="y"/>"#),
+        busconfig(r#"<fork xmlns:x="urn:x"/>"#),
+        policy(r#"<allow send_destination="x"send_type="signal"/>"#),
+    ] {
+        assert_fails(&document);
+    }
+}
+
+/// The start tags of the elements that busd ignores, or takes nothing from, are checked all the
+/// same: their attributes must be separated by whitespace, given once, and have quoted values
+/// with valid references. dbus-daemon checks them too.
+#[test]
+fn the_start_tags_of_ignored_elements_are_checked() {
+    for document in [
+        r#"<busconfig foo="a" foo="b"/>"#,
+        r#"<busconfig foo="&#0;"/>"#,
+        r#"<busconfig foo="a"bar="b"/>"#,
+    ] {
+        assert_fails(document);
+    }
+    for content in [
+        r#"<fork foo="a" foo="b"/>"#,
+        r#"<limit name="max_fds" name="1">1</limit>"#,
+        r#"<syslog foo="&bar;"/>"#,
+        r#"<auth foo="a & b"/>"#,
+        r#"<keep_umask foo"bar"/>"#,
+        r#"<user foo="&#0;">alice</user>"#,
+        r#"<policy context="default"><allow own="x"><foo a="&b;"/></allow></policy>"#,
+    ] {
+        assert_fails(&busconfig(content));
+    }
+}
+
+/// XML parsing errors give a line and a column, counted once line ends are folded. For text where
+/// only whitespace may stand, they point at its first character that isn't whitespace.
+#[test]
+fn errors_say_where_they_are() {
+    for (document, expected) in [
+        (
+            "<busconfig>\n  stray</busconfig>",
+            "text in `<busconfig>` at line 2, column 3",
+        ),
+        (
+            "<?xml version=\"1.0\"?>\n\t stray<busconfig/>",
+            "content before the root element at line 2, column 3",
+        ),
+        (
+            "<busconfig>\r\n<policy context=\"default\">\r\n  stray</policy>\r\n</busconfig>",
+            "text in `<policy>` at line 3, column 3",
+        ),
+        (
+            "<busconfig>\n  <![CDATA[stray]]></busconfig>",
+            "text in `<busconfig>` at line 2, column 3",
+        ),
+        (
+            "<busconfig>\n  <fork>\n</busconfig>",
+            "expected `</fork>`, found `</busconfig>` at line 3, column 1",
+        ),
+        (
+            "<busconfig>\n<user>ünï &foo;</user></busconfig>",
+            "unknown entity `&foo;` at line 2, column 11",
+        ),
+    ] {
+        let Err(error) = Config::parse(document) else {
+            panic!("{document:?} should fail to parse");
+        };
+        assert_eq!(error.to_string(), expected, "{document:?}");
+    }
 }
 
 /// The configuration that `document` parses into.

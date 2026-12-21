@@ -3,8 +3,8 @@ use std::{collections::HashMap, sync::mpsc, time::Duration};
 use anyhow::{ensure, Context};
 use futures_util::StreamExt;
 use ntest::timeout;
-use serde::Deserialize;
 use zbus::{connection, Connection, MessageStream, OwnedVariant};
+use zbus_xml::Node;
 use zruntime::unblock;
 
 use super::*;
@@ -35,17 +35,13 @@ fn introspection_lists_what_the_bus_answers() {
         ] {
             let reply = call(&conn, path, INTROSPECTABLE, "Introspect", &()).await;
             let xml: String = reply.body().deserialize()?;
-            let introspected: Node = quick_xml::de::from_str(&xml)?;
+            let introspected = Node::try_from(xml.as_str())?.into_owned();
             let interfaces: Vec<_> = introspected
-                .interfaces
+                .interfaces()
                 .iter()
-                .map(|interface| interface.name.as_str())
+                .map(|interface| interface.name().to_string())
                 .collect();
-            let children: Vec<_> = introspected
-                .nodes
-                .iter()
-                .map(|node| node.name.as_deref())
-                .collect();
+            let children: Vec<_> = introspected.nodes().iter().map(Node::name).collect();
             if child.is_some() {
                 ensure!(interfaces == standard, "`{path}` has {interfaces:?}");
             }
@@ -55,9 +51,9 @@ fn introspection_lists_what_the_bus_answers() {
         }
         let node = node.context("no object introspected")?;
         let interfaces: Vec<_> = node
-            .interfaces
+            .interfaces()
             .iter()
-            .map(|interface| interface.name.as_str())
+            .map(|interface| interface.name().to_string())
             .collect();
         ensure!(
             interfaces
@@ -74,9 +70,10 @@ fn introspection_lists_what_the_bus_answers() {
 
         // A call with no arguments gets an error at most for its missing arguments, if the method
         // takes any, or because the method fails at what it does.
-        for interface in &node.interfaces {
-            for method in &interface.methods {
-                let reply = call(&conn, PATH, &interface.name, &method.name, &()).await;
+        for interface in node.interfaces() {
+            let interface_name = interface.name();
+            for method in interface.methods() {
+                let reply = call(&conn, PATH, &interface_name, &method.name(), &()).await;
                 let error = error_name(&reply);
                 ensure!(
                     !error.as_deref().is_some_and(|name| [
@@ -85,41 +82,37 @@ fn introspection_lists_what_the_bus_answers() {
                         "org.freedesktop.DBus.Error.UnknownObject",
                     ]
                     .contains(&name)),
-                    "`{}.{}` is unknown: {reply:?}",
-                    interface.name,
-                    method.name
+                    "`{interface_name}.{}` is unknown: {reply:?}",
+                    method.name()
                 );
             }
-            let reply = call(&conn, PATH, &interface.name, "NoSuchMethod", &()).await;
+            let reply = call(&conn, PATH, &interface_name, "NoSuchMethod", &()).await;
             ensure!(
                 error_name(&reply).as_deref() == Some("org.freedesktop.DBus.Error.UnknownMethod"),
-                "a method that `{}` doesn't list got {reply:?}",
-                interface.name
+                "a method that `{interface_name}` doesn't list got {reply:?}"
             );
 
-            let reply = call(&conn, PATH, PROPERTIES, "GetAll", &interface.name).await;
+            let reply = call(&conn, PATH, PROPERTIES, "GetAll", &interface_name).await;
             let all: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
             let mut names: Vec<_> = all.keys().map(String::as_str).collect();
             names.sort_unstable();
             let mut listed: Vec<_> = interface
-                .properties
-                .iter()
-                .map(|property| property.name.as_str())
+                .properties()
+                .map(|property| property.name().to_string())
                 .collect();
             listed.sort_unstable();
             ensure!(
                 names == listed,
-                "`{}` has the properties {names:?}, and lists {listed:?}",
-                interface.name
+                "`{interface_name}` has the properties {names:?}, and lists {listed:?}"
             );
-            for property in &interface.properties {
-                let value = &all[&property.name];
+            for property in interface.properties() {
+                let value = &all[property.name().as_str()];
                 ensure!(
-                    value.value_signature().to_string() == property.ty,
+                    value.value_signature() == property.ty(),
                     "`{}` is of the type `{}`, not `{}`",
-                    property.name,
+                    property.name(),
                     value.value_signature(),
-                    property.ty
+                    property.ty()
                 );
             }
         }
@@ -446,42 +439,6 @@ fn calls_of_what_the_bus_has_not() {
 
         Ok(())
     }));
-}
-
-/// A node of the introspection XML: an object, its interfaces, and the nodes below it.
-#[derive(Debug, Deserialize)]
-struct Node {
-    #[serde(rename = "@name", default)]
-    name: Option<String>,
-    #[serde(rename = "interface", default)]
-    interfaces: Vec<Interface>,
-    #[serde(rename = "node", default)]
-    nodes: Vec<Node>,
-}
-
-/// An interface of the introspection XML, with its methods and properties.
-#[derive(Debug, Deserialize)]
-struct Interface {
-    #[serde(rename = "@name")]
-    name: String,
-    #[serde(rename = "method", default)]
-    methods: Vec<Method>,
-    #[serde(rename = "property", default)]
-    properties: Vec<Property>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Method {
-    #[serde(rename = "@name")]
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Property {
-    #[serde(rename = "@name")]
-    name: String,
-    #[serde(rename = "@type")]
-    ty: String,
 }
 
 /// The reload of [`BlockedReload::new`], yet to start.
