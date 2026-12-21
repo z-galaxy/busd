@@ -88,6 +88,7 @@ dependencies = [
  "simple-mermaid",
  "tracing",
  "tracing-subscriber",
+ "winnow",
  "zbus",
  "zbus_xml",
  "zocket",

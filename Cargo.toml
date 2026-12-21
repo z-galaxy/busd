@@ -86,6 +86,8 @@ zruntime = { version = "0.2.5", features = [
 ], default-features = false }
 fastrand = "2.2.0"
 quick-xml = { version = "0.43.0", features = ["serialize"] }
+# Parses the XML of the configuration files.
+winnow = "1.0.5"
 foldhash = "0.2.0"
 # Draws the diagrams of the docs, which are in mermaid, in the HTML that `cargo doc` builds.
 simple-mermaid = "0.2.0"
