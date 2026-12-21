@@ -1,9 +1,10 @@
 # Benchmarks
 
-busd has three sets of benchmarks: `bus`, which CodSpeed runs on every change, to catch what slows
-busd down, `config`, for what parsing a configuration file costs, and `compare`, a comparison with
-other brokers, for the numbers of the [README](../README.md#performance), which tell how busd fares
-against them.
+busd has three sets of benchmarks: `bus` and `config`, which CodSpeed runs on the changes to busd,
+each on a schedule of its own, to catch what slows busd down, the one in routing the traffic of
+clients and the other in parsing configuration files, and `compare`, a comparison with other
+brokers, which only runs by hand, for the numbers of the [README](../README.md#performance), which
+tell how busd fares against them.
 
 `bus` and `compare` have clients of their own make traffic through the bus: method calls, by one
 client and by many at once, with a byte array for their body, and in `compare` with a dict of dicts
@@ -12,7 +13,7 @@ that share one connection. The clients leave the sender out of their messages, a
 GLib and sd-bus do, so that the bus has to set it, as it must for most real clients. They are the
 workloads of [dbus-bench], which measured busd with them before, and keeps those results.
 
-## On CodSpeed: `bus`
+## Routing the traffic of clients: `bus`
 
 ```sh
 cargo bench --bench bus
@@ -46,11 +47,11 @@ The ids of `handover/`, on Linux alone, time a restart of the bus a round instea
 being stopped until its next instance is ready to serve, with clients that keep their connections
 throughout, idle. After their rounds, they check, untimed, that the bus still serves every client.
 
-CodSpeed measures them by the clock, on a bare-metal machine of 16 cores, for every push to `main`
-and every pull request but those of releases, and reports how a pull request changes them
-(`.github/workflows/bench.yml`). The threads of an id share its clients, and its services, between
-at most four of them each, so that every thread, the bus's included, has a CPU of its own there,
-which it is pinned to.
+CodSpeed measures them by the clock, on a bare-metal machine of 16 cores, for each push to `main` or
+to a pull request that changes what they build or run, but for drafts and releases, and reports how
+a pull request changes them (`.github/workflows/bench.yml`). The threads of an id share its
+clients, and its services, between at most four of them each, so that every thread, the bus's
+included, has a CPU of its own there, which it is pinned to.
 
 ## Parsing configuration files: `config`
 
@@ -66,6 +67,11 @@ policy of a service as large as the largest that services install:
 |---|---|
 | `parse/system.conf` | the configuration of the system bus: 126 lines, 20 rules |
 | `parse/Tasks1.conf` | the policy of an imaginary task scheduler: 438 lines, 105 rules |
+
+CodSpeed measures them by simulating the CPU, which counts the instructions that they run and the
+cache misses that they cause, the same on every run, on a GitHub-hosted runner, for every push to
+`main` or to a pull request, whatever it changes, drafts and releases included
+(`.github/workflows/bench.yml`).
 
 ## Against other brokers: `compare`
 

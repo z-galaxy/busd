@@ -40,7 +40,8 @@ bench = false
 name = "bus"
 harness = false
 
-# What busd costs to parse a configuration file.
+# What busd costs to parse a configuration file, which CodSpeed measures by simulating the CPU on
+# every push to `main` and every pull request (`.github/workflows/bench.yml`).
 [[bench]]
 name = "config"
 harness = false

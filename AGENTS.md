@@ -73,6 +73,12 @@ cargo clippy -- -D warnings
 cargo clippy --all-targets -- -D warnings
 ```
 
+On CodSpeed, `.github/workflows/bench.yml` measures each bench target but `compare`, which runs by
+hand alone, in one of two jobs: by CPU simulation, on a GitHub-hosted runner, the targets that run
+on one thread and wait on no timer or socket; by the clock, on a CodSpeed macro runner, those that
+wait on timers, sockets or other threads. A target holds benchmarks of one kind only, and a new one
+goes in the list of its job.
+
 ## Architecture
 
 The crate is both a library (`src/lib.rs`) and a thin CLI binary (`src/bin/busd.rs`,
