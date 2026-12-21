@@ -635,3 +635,6 @@ fn resolve_include_path(base_path: impl AsRef<Path>, include_path: impl AsRef<Pa
 
     base_path.as_ref().join(p)
 }
+
+#[cfg(test)]
+mod tests;

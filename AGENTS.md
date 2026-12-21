@@ -66,12 +66,18 @@ cargo test
 # that share the helpers of `src/testing.rs` build only with the `testing` feature
 cargo test --features testing
 
-# Format (nightly rustfmt) and lint: the build that ships, then the tests and the `bus`
-# benchmark, whose dev-dependencies build the library and the binary with more features
+# Format (nightly rustfmt) and lint: the build that ships, then the tests and the `bus` and
+# `config` benchmarks, whose dev-dependencies build the library and the binary with more features
 cargo +nightly fmt --all
 cargo clippy -- -D warnings
 cargo clippy --all-targets -- -D warnings
 ```
+
+On CodSpeed, `.github/workflows/bench.yml` measures each bench target but `compare`, which runs by
+hand alone, in one of two jobs: by CPU simulation, on a GitHub-hosted runner, the targets that run
+on one thread and wait on no timer or socket; by the clock, on a CodSpeed macro runner, those that
+wait on timers, sockets or other threads. A target holds benchmarks of one kind only, and a new one
+goes in the list of its job.
 
 ## Architecture
 
@@ -114,7 +120,7 @@ argument parsing via clap). Key modules:
   standard `Introspectable` (`introspectable.rs`, with the XML), `Properties` (`properties.rs`)
   and `Peer` (`peer.rs`) interfaces. `hook.rs` holds the bus's answers at gates, for the
   hand-over tests.
-- **`config/`** — bus configuration file parsing: `xml.rs` (the `.conf` format),
+- **`config/`** — bus configuration file parsing: `xml/mod.rs` (the `.conf` format),
   `policy.rs` and `rule.rs` (the access-control policy, as parsed).
 - **`policy/`** — the access-control policy that the bus enforces, built from the parsed one:
   who may connect, own which names, and send and receive which messages; `ids.rs` resolves

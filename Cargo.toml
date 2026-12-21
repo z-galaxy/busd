@@ -40,6 +40,12 @@ bench = false
 name = "bus"
 harness = false
 
+# What busd costs to parse a configuration file, which CodSpeed measures by simulating the CPU on
+# every push to `main` and every pull request (`.github/workflows/bench.yml`).
+[[bench]]
+name = "config"
+harness = false
+
 # busd against other brokers, such as dbus-broker and dbus-daemon: it needs them installed, and
 # takes a while, so neither `cargo bench` nor CI runs it unless asked to, with
 # `cargo bench --bench compare`. `benches/README.md` says how.

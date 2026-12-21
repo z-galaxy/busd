@@ -5,7 +5,7 @@ on:
     branches:
       - "main"
   pull_request:
-    # `ready_for_review` too, as a draft runs no benchmarks until then.
+    # `ready_for_review` too, as a draft runs no walltime benchmarks until then.
     types: [opened, synchronize, reopened, ready_for_review]
   # `workflow_dispatch` allows CodSpeed to trigger backtest
   # performance analysis in order to generate initial data.
@@ -24,11 +24,63 @@ permissions:
   id-token: write
 
 jobs:
-  # Whether the benchmarks are worth the macro runner for this run: they are not for a change that
-  # touches nothing that they build or run. A job of its own, on a GitHub-hosted runner, so that a
-  # run that skips them waits for no macro runner first.
+  # Every bench target but `compare`, which compares busd with other brokers and runs by hand
+  # alone, goes in exactly one of the two jobs that run them: CodSpeed puts the results of the two
+  # together into one report, and takes each benchmark's from one.
+  #
+  # What runs on one thread and waits on no timer or socket, as `config` does: measured by
+  # simulating the CPU it runs on, which counts the same instructions and cache misses on every run,
+  # on any runner, so a GitHub-hosted one does. It runs whatever changes, as CodSpeed's check, which
+  # the branch protection of main requires, needs its upload.
+  #
+  # Each function starts on a cache line of 64 bytes of its own. The simulation counts cache misses,
+  # so the lines that the code of a function spans move the numbers of the benchmarks that run it,
+  # and a change that grows or shrinks one function would otherwise move others to other offsets in
+  # their lines, and the numbers of code that it doesn't touch with them. This covers what cargo
+  # builds, but not the prebuilt standard library. cargo-codspeed adds its own flags to these.
+  simulation:
+    name: Run benchmarks (simulation)
+    runs-on: ubuntu-latest
+    # The job takes a few minutes, most of them to build: one that takes longer than 30 is stuck.
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+      - &setup-rust
+        name: Setup rust toolchain, cache and cargo-codspeed binary
+        uses: moonrepo/setup-rust@v1
+        env:
+          # cargo-binstall looks the release of each binary up on GitHub's API, which limits
+          # requests without a token: a lookup that hit the limit once stalled a job for 8 minutes.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          channel: stable
+          cache-target: release
+          # Only main saves the cache, which pull requests restore: the cache of a pull request
+          # could only be restored by the later runs of that pull request, and would count against
+          # the repository's limit, which could push main's out.
+          cache-base: main
+          # setup-rust's cache key leaves the architecture out: without this, the arm64 job would
+          # find the cache that the x86_64 one saved under the same key, and never save its own.
+          cache-extra-identifier: ${{ runner.arch }}
+          # The major version of cargo-codspeed goes with that of codspeed-criterion-compat, which
+          # Cargo.lock pins: the two are bumped together.
+          bins: cargo-codspeed@6.0.0
+      - name: Build the benchmark target
+        env:
+          RUSTFLAGS: -C llvm-args=-align-all-functions=6
+        run: cargo codspeed build -m simulation --bench config
+      - name: Run the benchmarks
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: simulation
+          run: cargo codspeed run -m simulation --bench config
+
+  # Whether the walltime benchmarks are worth the macro runner for this run: they are not for a
+  # change that touches nothing that they build or run. A job of its own, on a GitHub-hosted runner,
+  # so that a run that skips them waits for no macro runner first.
   changes:
-    name: Look for what the benchmarks measure
+    name: Look for what the walltime benchmarks measure
     runs-on: ubuntu-latest
     outputs:
       measured: ${{ steps.look.outputs.measured }}
@@ -44,7 +96,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           # What can't change what `bus` measures, nor how it runs: documentation and images, the
           # repository's settings, the other workflows, the script that builds busd with PGO, and
-          # the code of the tests and of `compare`, which `bus` doesn't build.
+          # the code of the tests, of `compare` and of `config`, which `bus` doesn't build.
           UNMEASURED: |-
             \.md$
             ^LICENSE(-MIT)?$
@@ -53,6 +105,7 @@ jobs:
             ^\.githooks/
             ^tests/
             ^benches/compare/
+            ^benches/config\.rs$
             ^build-pgo\.sh$
             ^release-plz\.toml$
             ^\.(commitlintrc\.mjs|gitignore)$
@@ -74,7 +127,7 @@ jobs:
             grep -qx '\.github/workflows/bench\.yml' <<< "$changed"; then
             echo measured=true >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Nothing that the benchmarks measure changed: they don't run."
+            echo "::notice::Nothing that the walltime benchmarks measure changed: they don't run."
             echo measured=false >> "$GITHUB_OUTPUT"
           fi
 
@@ -96,8 +149,9 @@ jobs:
   # run once it is marked as ready for review, and for each push after that. A release changes
   # nothing that they measure either: its pull request, which release-plz opens from a branch of its
   # own, only bumps versions and changelogs, and so does its merge, which `release.yml` tells apart
-  # by the release emoji of its commits, as this does. The job that runs them, which needs this one,
-  # is skipped with it.
+  # by the release emoji of its commits, as this does. Wherever they don't run, CodSpeed takes the
+  # results of the walltime ids from the run that it compares this one with, and the job that runs
+  # them, which needs this one, is skipped with it.
   benchmarks:
     name: Build benchmarks (walltime)
     needs: changes
@@ -117,26 +171,8 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git zstd
-      - uses: actions/checkout@v7
-      - name: Setup rust toolchain, cache and cargo-codspeed binary
-        uses: moonrepo/setup-rust@v1
-        env:
-          # cargo-binstall looks the release of each binary up on GitHub's API, which limits
-          # requests without a token: a lookup that hit the limit once stalled a job for 8 minutes.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          channel: stable
-          cache-target: release
-          # Only main saves the cache, which pull requests restore: the cache of a pull request
-          # could only be restored by the later runs of that pull request, and would count against
-          # the repository's limit, which could push main's out.
-          cache-base: main
-          # setup-rust's cache key leaves the architecture out: without this, this arm64 job would
-          # find a cache that an x86_64 job saved under the same key, and never save its own.
-          cache-extra-identifier: ${{ runner.arch }}
-          # The major version of cargo-codspeed goes with that of codspeed-criterion-compat, which
-          # Cargo.lock pins: the two are bumped together.
-          bins: cargo-codspeed@6.0.0
+      - *checkout
+      - *setup-rust
       # `compare` is left out: it measures busd against other brokers, which the macro runner lacks.
       - name: Build the benchmark target
         run: cargo codspeed build -m walltime --bench bus
