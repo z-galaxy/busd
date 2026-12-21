@@ -105,8 +105,7 @@ fn config_parse_with_listen_ok() {
 
 #[test]
 fn config_parse_with_overlapped_lists_ok() {
-    // confirm this works with/without quick-xml's [`overlapped-lists`] feature
-    // [`overlapped-lists`]: https://docs.rs/quick-xml/latest/quick_xml/#overlapped-lists
+    // Elements of one kind need not stand together: others may stand between them.
     let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
         "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
         <busconfig>

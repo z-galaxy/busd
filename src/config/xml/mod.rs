@@ -9,7 +9,6 @@ use std::{
 
 use crate::{debug, error, warn};
 use anyhow::{Error, Result};
-use serde::Deserialize;
 
 use super::{
     rule::{
@@ -19,15 +18,16 @@ use super::{
     BusType, MessageType, Name, Policy,
 };
 
+mod parser;
+
 /// The bus configuration.
 ///
 /// This is currently only loaded from the [XML configuration files] defined by the specification.
 /// We plan to add support for other formats (e.g JSON) in the future.
 ///
 /// [XML configuration files]: https://dbus.freedesktop.org/doc/dbus-daemon.1.html#configuration_file
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document {
-    #[serde(rename = "$value", default)]
     pub busconfig: Vec<Element>,
     file_path: Option<PathBuf>,
 }
@@ -36,7 +36,7 @@ impl FromStr for Document {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        quick_xml::de::from_str(s).map_err(Error::msg)
+        parser::parse(s)
     }
 }
 
@@ -227,8 +227,7 @@ impl Document {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Element {
     AllowAnonymous,
     Auth,
@@ -254,51 +253,40 @@ pub enum Element {
     /// service files.
     StandardSystemServicedirs,
     Syslog,
-    Type(TypeElement),
+    Type(BusType),
     User(String),
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct IncludeElement {
-    #[serde(default, rename = "@ignore_missing")]
     ignore_missing: IncludeOption,
 
     // TODO: implement SELinux
-    #[serde(default, rename = "@if_selinux_enabled")]
     if_selinux_enable: IncludeOption,
-    #[serde(default, rename = "@selinux_root_relative")]
     selinux_root_relative: IncludeOption,
 
-    #[serde(rename = "$value")]
     file_path: PathBuf,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum IncludeOption {
     #[default]
     No,
     Yes,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PolicyContext {
     Default,
     Mandatory,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolicyElement {
-    #[serde(rename = "@at_console")]
     pub at_console: Option<String>,
-    #[serde(rename = "@context")]
     pub context: Option<PolicyContext>,
-    #[serde(rename = "@group")]
     pub group: Option<String>,
-    #[serde(rename = "$value", default)]
     pub rules: Vec<RuleElement>,
-    #[serde(rename = "@user")]
     pub user: Option<String>,
 }
 
@@ -353,68 +341,44 @@ impl PolicyElement {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RuleAttributes {
-    #[serde(rename = "@max_fds")]
     pub max_fds: Option<u32>,
-    #[serde(rename = "@min_fds")]
     pub min_fds: Option<u32>,
 
-    #[serde(rename = "@receive_error")]
     pub receive_error: Option<String>,
-    #[serde(rename = "@receive_interface")]
     pub receive_interface: Option<String>,
     /// deprecated and ignored
-    #[serde(rename = "@receive_member")]
     pub receive_member: Option<String>,
-    #[serde(rename = "@receive_path")]
     pub receive_path: Option<String>,
-    #[serde(rename = "@receive_sender")]
     pub receive_sender: Option<String>,
-    #[serde(rename = "@receive_type")]
     pub receive_type: Option<MessageType>,
 
-    #[serde(rename = "@send_broadcast")]
     pub send_broadcast: Option<bool>,
-    #[serde(rename = "@send_destination")]
     pub send_destination: Option<String>,
-    #[serde(rename = "@send_destination_prefix")]
     pub send_destination_prefix: Option<String>,
-    #[serde(rename = "@send_error")]
     pub send_error: Option<String>,
-    #[serde(rename = "@send_interface")]
     pub send_interface: Option<String>,
-    #[serde(rename = "@send_member")]
     pub send_member: Option<String>,
-    #[serde(rename = "@send_path")]
     pub send_path: Option<String>,
-    #[serde(rename = "@send_type")]
     pub send_type: Option<MessageType>,
 
     /// deprecated and ignored
-    #[serde(rename = "@receive_requested_reply")]
     pub receive_requested_reply: Option<bool>,
     /// deprecated and ignored
-    #[serde(rename = "@send_requested_reply")]
     pub send_requested_reply: Option<bool>,
 
     /// deprecated and ignored
-    #[serde(rename = "@eavesdrop")]
     pub eavesdrop: Option<bool>,
 
-    #[serde(rename = "@own")]
     pub own: Option<String>,
-    #[serde(rename = "@own_prefix")]
     pub own_prefix: Option<String>,
 
-    #[serde(rename = "@group")]
     pub group: Option<String>,
-    #[serde(rename = "@user")]
     pub user: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RuleElement {
     Allow(RuleAttributes),
     Deny(RuleAttributes),
@@ -611,12 +575,6 @@ impl RuleAttributes {
             },
         }
     }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct TypeElement {
-    #[serde(rename = "$text")]
-    pub r#type: BusType,
 }
 
 /// The rules of `elements`, without those that are left out.

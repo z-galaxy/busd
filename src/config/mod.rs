@@ -6,7 +6,6 @@ use std::{
 
 use crate::warn;
 use anyhow::{Error, Result};
-use serde::Deserialize;
 use zbus::{address::Transport, Address};
 
 pub mod policy;
@@ -18,7 +17,7 @@ pub use rule::{
     Access, ConnectOperation, MessageMatch, NameOwnership, Operation, ReceiveOperation, Rule,
     SendOperation,
 };
-use xml::{Document, Element, TypeElement};
+use xml::{Document, Element};
 
 /// The bus configuration.
 ///
@@ -142,7 +141,7 @@ impl TryFrom<Document> for Config {
                         .extend(STANDARD_SYSTEM_SERVICEDIRS.iter().map(PathBuf::from));
                 }
                 Element::Syslog => config.syslog = true,
-                Element::Type(TypeElement { r#type: value }) => config.r#type = Some(value),
+                Element::Type(value) => config.r#type = Some(value),
                 Element::User(s) => config.user = Some(s),
             }
         }
@@ -154,7 +153,7 @@ impl TryFrom<Document> for Config {
 impl Config {
     pub fn parse(s: &str) -> Result<Self> {
         // TODO: validate that our DOCTYPE and root element are correct
-        quick_xml::de::from_str::<Document>(s)?.try_into()
+        Document::from_str(s)?.try_into()
     }
 
     pub fn read_file(file_path: impl AsRef<Path>) -> Result<Self> {
@@ -163,18 +162,15 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BusType {
     Session,
     System,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum MessageType {
     #[default]
-    #[serde(rename = "*")]
     Any,
     MethodCall,
     MethodReturn,
