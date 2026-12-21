@@ -85,7 +85,6 @@ zruntime = { version = "0.2.5", features = [
     "unix",
 ], default-features = false }
 fastrand = "2.2.0"
-quick-xml = { version = "0.43.0", features = ["serialize"] }
 # Parses the XML of the configuration files.
 winnow = "1.0.5"
 foldhash = "0.2.0"
