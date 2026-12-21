@@ -414,6 +414,33 @@ fn config_read_file_real_usr_share_dbus1_system_conf_ok() {
     Config::read_file(config_path).expect("should read and parse XML input");
 }
 
+/// Each typical configuration file parses into a policy for each of its `<policy>` elements, of
+/// the same kind, with a rule for each of their `<allow>` and `<deny>` elements, but for an
+/// `at_console` policy, which busd doesn't support: it parses into a placeholder, without rules.
+#[test]
+fn config_parse_typical_ok() {
+    for (file, expected) in TYPICAL {
+        let config = Config::parse(&read_typical(file)).expect("should parse XML input");
+        let policies: Vec<_> = config.policies.iter().map(policy_summary).collect();
+        assert_eq!(policies, *expected, "{file}");
+    }
+}
+
+/// Every prefix of a typical configuration file parses, or fails to, without a panic, wherever it
+/// ends. The files over 8 KiB, which would take seconds, have nothing that the others lack.
+#[test]
+fn config_parse_typical_prefixes_ok() {
+    for (file, _) in TYPICAL {
+        let text = read_typical(file);
+        if text.len() > 8192 {
+            continue;
+        }
+        for end in (0..text.len()).filter(|end| text.is_char_boundary(*end)) {
+            let _ = Config::parse(&text[..end]);
+        }
+    }
+}
+
 #[should_panic]
 #[test]
 fn config_read_file_with_missing_include_err() {
@@ -508,6 +535,64 @@ fn config_read_file_with_file_included_twice_ok() {
             ..Default::default()
         }
     );
+}
+
+/// The files of `tests/data/typical`, each with a summary of each of its policies, in order.
+const TYPICAL: &[(&str, &[&str])] = &[
+    ("session.conf", &["default: 3"]),
+    (
+        "system.conf",
+        &[
+            "default: 16",
+            "user root: 1",
+            "user root: 1",
+            "group adm: 1",
+            "user root: 1",
+        ],
+    ),
+    ("system-local.conf", &["mandatory: 2"]),
+    (
+        "system.d/org.example.Authority1.conf",
+        &[
+            "user example-authority: 2",
+            "at_console",
+            "default: 2",
+            "user example-authority: 1",
+        ],
+    ),
+    (
+        "system.d/org.example.Clock1.conf",
+        &["user root: 3", "default: 2"],
+    ),
+    (
+        "system.d/org.example.Network1.conf",
+        &["user example-network: 3", "group netdev: 1", "default: 4"],
+    ),
+    (
+        "system.d/org.example.Packages.conf",
+        &["default: 5", "user root: 1", "group sudo: 1"],
+    ),
+    (
+        "system.d/org.example.Tasks1.conf",
+        &["user root: 3", "default: 102"],
+    ),
+];
+
+/// The text of `file` of `tests/data/typical`.
+fn read_typical(file: &str) -> String {
+    let path = PathBuf::from("tests/data/typical").join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+/// The kind of `policy`, and the number of its rules.
+fn policy_summary(policy: &Policy) -> String {
+    match policy {
+        Policy::DefaultContext(rules) => format!("default: {}", rules.len()),
+        Policy::Group(rules, group) => format!("group {group}: {}", rules.len()),
+        Policy::MandatoryContext(rules) => format!("mandatory: {}", rules.len()),
+        Policy::User(rules, user) => format!("user {user}: {}", rules.len()),
+        Policy::Unsupported => String::from("at_console"),
+    }
 }
 
 /// A default-context policy that allows owning `name`.
