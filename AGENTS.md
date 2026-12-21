@@ -114,7 +114,7 @@ argument parsing via clap). Key modules:
   standard `Introspectable` (`introspectable.rs`, with the XML), `Properties` (`properties.rs`)
   and `Peer` (`peer.rs`) interfaces. `hook.rs` holds the bus's answers at gates, for the
   hand-over tests.
-- **`config/`** — bus configuration file parsing: `xml.rs` (the `.conf` format),
+- **`config/`** — bus configuration file parsing: `xml/mod.rs` (the `.conf` format),
   `policy.rs` and `rule.rs` (the access-control policy, as parsed).
 - **`policy/`** — the access-control policy that the bus enforces, built from the parsed one:
   who may connect, own which names, and send and receive which messages; `ids.rs` resolves
