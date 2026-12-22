@@ -532,6 +532,27 @@ fn policies_hold_rules_alone() {
     }
 }
 
+/// The bus doesn't support `at_console` policies: it skips their content, whatever that is, but
+/// keeps the policies, without rules.
+#[test]
+fn the_content_of_at_console_policies_is_skipped() {
+    for (at_console, content) in [
+        ("true", ""),
+        ("false", r#"<allow own="x"/>"#),
+        ("true", r#"<allow own="x" own_prefix="y"/>"#),
+        ("true", "a & b<foo><allow/></foo>"),
+    ] {
+        let document = busconfig(&format!(
+            r#"<policy at_console="{at_console}">{content}</policy>"#
+        ));
+        assert_eq!(
+            parse(&document).policies,
+            [Policy::Unsupported],
+            "{document:?}"
+        );
+    }
+}
+
 /// Names are taken whole, prefixes included, as dbus-daemon takes them, and an attribute with a
 /// prefix is an error, rather than one to ignore, as it may stand for one that busd knows. The
 /// attributes of an element need whitespace between them, as XML has it.

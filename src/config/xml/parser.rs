@@ -207,6 +207,12 @@ fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<PolicyElement> {
             _ => (),
         }
     }
+    if policy.at_console.is_some() {
+        // The bus doesn't support such a policy, and so ignores its rules, whatever they are.
+        skip(input, tag)?;
+
+        return Ok(policy);
+    }
     elements(input, tag, |input, tag| {
         policy.rules.push(rule(input, tag)?);
         Ok(())
