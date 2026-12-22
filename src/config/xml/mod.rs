@@ -309,7 +309,8 @@ impl RuleAttributes {
     fn into_rule(self, access: Access) -> Result<Option<Rule>, &'static str> {
         let eavesdrop = self.eavesdrop == Some(true);
         let operation = self.into_operation()?;
-        if access == Access::Deny && eavesdrop {
+        let of_messages = matches!(operation, Operation::Receive(_) | Operation::Send(_));
+        if access == Access::Deny && of_messages && eavesdrop {
             // Such a rule only concerns eavesdropping, which the bus does not do.
             return Ok(None);
         }

@@ -8,8 +8,8 @@ use anyhow::Result;
 
 use super::parser;
 use crate::config::{
-    Access, BusType, Config, MessageMatch, Name, NameOwnership, Operation, Policy,
-    ReceiveOperation, Rule, SendOperation,
+    Access, BusType, Config, ConnectOperation, MessageMatch, Name, NameOwnership, Operation,
+    Policy, ReceiveOperation, Rule, SendOperation,
 };
 
 /// What surrounds the root element is skipped, but for text before it other than whitespace. The
@@ -750,6 +750,34 @@ fn rules_with_conflicting_or_missing_attributes_are_ignored() {
                 },
             );
         }
+    }
+}
+
+/// A rule that denies messages to those who eavesdrop is left out, as the bus lets no one
+/// eavesdrop. One of owning a name or connecting counts, as `eavesdrop` says nothing about it,
+/// which it does for dbus-broker too. dbus-daemon rejects it.
+#[test]
+fn rules_that_deny_eavesdropping_are_left_out() {
+    let connect = Rule {
+        access: Access::Deny,
+        operation: Operation::Connect(ConnectOperation {
+            group: None,
+            user: Some("x".into()),
+        }),
+    };
+    for (attributes, expected) in [
+        (r#"eavesdrop="true""#, vec![]),
+        (r#"eavesdrop="true" send_type="signal""#, vec![]),
+        (r#"eavesdrop="true" receive_sender="x""#, vec![]),
+        (r#"eavesdrop="true" own="x""#, vec![own(Access::Deny, "x")]),
+        (r#"eavesdrop="true" user="x""#, vec![connect]),
+    ] {
+        let document = policy(&format!("<deny {attributes}/>"));
+        assert_eq!(
+            parse(&document).policies,
+            [Policy::DefaultContext(expected)],
+            "{attributes:?}"
+        );
     }
 }
 
