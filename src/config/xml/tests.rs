@@ -6,14 +6,14 @@
 
 use anyhow::Result;
 
-use super::parser;
+use super::{parser, Element, IncludeElement};
 use crate::config::{
     Access, BusType, Config, ConnectOperation, MessageMatch, Name, NameOwnership, Operation,
     Policy, ReceiveOperation, Rule, SendOperation,
 };
 
-/// What surrounds the root element is skipped, but for text before it other than whitespace. The
-/// root's attributes are parsed, and then ignored, and whatever follows it is left unchecked.
+/// What surrounds the root element is skipped, but for text before it other than whitespace, and
+/// whatever follows it is left unchecked.
 #[test]
 fn the_root_element_is_read_whatever_surrounds_it() {
     let fork = Config {
@@ -41,8 +41,6 @@ fn the_root_element_is_read_whatever_surrounds_it() {
         // The XML declaration is skipped unchecked, as any processing instruction is.
         r#"<?xml version="2.0"?><busconfig><fork/></busconfig>"#,
         "<busconfig><fork/></busconfig >",
-        // The attributes of the root element are ignored once parsed.
-        r#"<busconfig foo="bar"><fork/></busconfig>"#,
         // Whatever follows the root element is ignored.
         "<busconfig><fork/></busconfig><busconfig><syslog/></busconfig>",
         "<busconfig><fork/></busconfig>junk",
@@ -146,7 +144,6 @@ fn the_content_of_elements_that_take_none_is_ignored() {
         "<fork> \n<!-- c --><![CDATA[ ]]><?pi?></fork>",
         "<fork>&#10;</fork>",
         "<fork>\t&#x20;&#13; </fork>",
-        r#"<fork foo="bar"/>"#,
     ] {
         assert_eq!(parse(&busconfig(content)), fork, "{content:?}");
     }
@@ -156,13 +153,13 @@ fn the_content_of_elements_that_take_none_is_ignored() {
     }
 }
 
-/// busd makes no use of the mechanism of `<auth>` and the number of `<limit>`, and leaves them
-/// unread. dbus-daemon checks them.
+/// busd makes no use of the mechanism of `<auth>`, nor of the name and the number of `<limit>`, and
+/// leaves them unread. dbus-daemon checks them.
 #[test]
-fn the_content_of_auth_and_limit_is_skipped() {
+fn auth_and_limit_are_skipped() {
     for content in [
         "<auth>EXTERNAL</auth>",
-        "<auth><x/>a & b</auth>",
+        r#"<auth foo="bar"><x/>a & b</auth>"#,
         r#"<limit name="max_incoming_bytes">1000</limit>"#,
         r#"<limit>1</limit><limit name="x"/>"#,
     ] {
@@ -270,13 +267,6 @@ fn element_text_is_taken_as_it_stands() {
         assert_eq!(parse(&document).user.as_deref(), Some(expected), "{text:?}");
     }
     assert_eq!(parse(&busconfig("<user/>")).user.as_deref(), Some(""));
-    // The attributes of an element of text are ignored.
-    assert_eq!(
-        parse(&busconfig(r#"<user foo="bar">alice</user>"#))
-            .user
-            .as_deref(),
-        Some("alice"),
-    );
 }
 
 #[test]
@@ -472,36 +462,108 @@ fn attribute_values_are_unescaped_and_normalized() {
     }
 }
 
-/// Attributes that busd doesn't know are ignored, such as dbus-daemon's `log`, but as any other,
-/// each must have a name and a quoted value, whose references are valid, and be given once. busd
-/// knows no entity that a doctype declares, so a reference to one is an error there too, though
-/// dbus-daemon takes it.
+/// The attributes that an element doesn't take are ignored, as dbus-broker ignores them. Names are
+/// taken whole, so `x:own` isn't `own`. dbus-daemon rejects them.
 #[test]
 fn unknown_attributes_are_ignored() {
-    for attributes in [
-        r#"own="x" foo="y""#,
-        r#"own="x" log="true""#,
-        r#"OWN="y" own="x""#,
+    let fork = Config {
+        fork: true,
+        ..Default::default()
+    };
+    let own_x = Config {
+        policies: vec![allow_own(Name::Exact("x".into()))],
+        ..Default::default()
+    };
+    for (document, element, attribute, expected) in [
+        (
+            r#"<busconfig foo="bar"><fork/></busconfig>"#.into(),
+            "busconfig",
+            "foo",
+            &fork,
+        ),
+        (busconfig(r#"<fork foo="bar"/>"#), "fork", "foo", &fork),
+        (
+            busconfig(r#"<fork xmlns:x="urn:x"/>"#),
+            "fork",
+            "xmlns:x",
+            &fork,
+        ),
+        (
+            busconfig(r#"<user foo="bar">alice</user>"#),
+            "user",
+            "foo",
+            &Config {
+                user: Some("alice".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            busconfig(r#"<type foo="bar">system</type>"#),
+            "type",
+            "foo",
+            &Config {
+                r#type: Some(BusType::System),
+                ..Default::default()
+            },
+        ),
+        (
+            busconfig(r#"<include foo="bar">/nonexistent</include>"#),
+            "include",
+            "foo",
+            &Config::default(),
+        ),
+        (
+            busconfig(r#"<policy context="default" foo="bar"><allow own="x"/></policy>"#),
+            "policy",
+            "foo",
+            &own_x,
+        ),
+        (
+            policy(r#"<allow own="x" foo="bar"/>"#),
+            "allow",
+            "foo",
+            &own_x,
+        ),
+        (
+            policy(r#"<allow OWN="y" own="x"/>"#),
+            "allow",
+            "OWN",
+            &own_x,
+        ),
+        (
+            policy(r#"<allow own="x" x:own="y"/>"#),
+            "allow",
+            "x:own",
+            &own_x,
+        ),
     ] {
-        let document = policy(&format!("<allow {attributes}/>"));
-        assert_eq!(
-            parse(&document).policies,
-            [allow_own(Name::Exact("x".into()))],
-            "{attributes:?}"
+        let column = 2 + document.find(&format!(" {attribute}=")).unwrap();
+        assert_ignores(
+            &document,
+            &format!(
+                "unexpected attribute `{attribute}` on `<{element}>` ignored at line 1, column \
+                 {column}"
+            ),
+            expected.clone(),
         );
     }
-    let document = busconfig(r#"<policy context="default" foo="bar"><allow own="x"/></policy>"#);
-    assert_eq!(
-        parse(&document).policies,
-        [allow_own(Name::Exact("x".into()))]
-    );
+    // Of the attributes of a rule, `log` is one that dbus-daemon and dbus-broker know, and that the
+    // bus makes no use of.
+    assert_eq!(parse(&policy(r#"<allow own="x" log="true"/>"#)), own_x);
+}
 
+/// Each attribute must stand after whitespace, have a name and a quoted value, whose references are
+/// valid, and be given once, whether busd takes it or not. busd knows no entity that a doctype
+/// declares, so a reference to one is an error too, though dbus-daemon takes it.
+#[test]
+fn malformed_attributes_are_rejected() {
     for attributes in [
         r#"own="x" own="y""#,
         r#"own="a&foo;b""#,
         r#"own="a & b""#,
         r#"own="&#0;""#,
         r#"own="x" foo="a&foo;b""#,
+        r#"own="x"log="true""#,
         "own=x",
         "own",
         r#"own "x""#,
@@ -558,26 +620,76 @@ fn typed_attribute_values() {
         };
         assert_eq!(send.broadcast, Some(broadcast), "{attribute:?}");
     }
+}
 
-    for rule in [
-        r#"<allow receive_type="signal" max_fds="x"/>"#,
-        r#"<allow receive_type="signal" max_fds="-1"/>"#,
-        r#"<allow receive_type="signal" max_fds="18446744073709551616"/>"#,
-        r#"<allow receive_type="signal" min_fds=""/>"#,
-        r#"<allow send_broadcast="yes"/>"#,
-        r#"<allow send_broadcast="TRUE"/>"#,
-        r#"<allow send_broadcast="False"/>"#,
-        r#"<allow send_type=" signal "/>"#,
-        r#"<allow send_type="Signal"/>"#,
+/// An attribute whose value isn't one that it takes is ignored, as dbus-broker ignores it, so it
+/// doesn't narrow its rule. dbus-daemon rejects it.
+#[test]
+fn attributes_with_invalid_values_are_ignored() {
+    let number = "a number from 0 to 18446744073709551615";
+    let boolean = "`true`, `false`, `1` or `0`";
+    let message_type = "`method_call`, `method_return`, `signal`, `error` or `*`";
+    for (attribute, value, expected) in [
+        ("max_fds", "x", number),
+        // dbus-broker wraps negative numbers around, so this one is the largest number to it.
+        ("max_fds", "-1", number),
+        ("max_fds", "18446744073709551616", number),
+        ("min_fds", "", number),
+        ("send_broadcast", "yes", boolean),
+        ("send_broadcast", "TRUE", boolean),
+        ("send_requested_reply", "False", boolean),
+        ("eavesdrop", "", boolean),
+        ("send_type", " signal ", message_type),
+        ("send_type", "Signal", message_type),
     ] {
-        assert_fails(&policy(rule));
+        assert_ignores(
+            &policy(&format!(
+                r#"<allow send_interface="a.B" {attribute}="{value}"/>"#
+            )),
+            &format!(
+                "invalid value `{value}` of `{attribute}` on `<allow>` ignored: expected \
+                 {expected} at line 1, column 66"
+            ),
+            Config {
+                policies: vec![Policy::DefaultContext(vec![Rule {
+                    access: Access::Allow,
+                    operation: Operation::Send(SendOperation {
+                        destination: None,
+                        broadcast: None,
+                        message: MessageMatch {
+                            interface: Some("a.B".into()),
+                            ..Default::default()
+                        },
+                    }),
+                }])],
+                ..Default::default()
+            },
+        );
     }
-    for content in [
-        r#"<policy context=" default "><allow own="x"/></policy>"#,
-        r#"<include ignore_missing=" yes ">/nonexistent</include>"#,
-        r#"<include ignore_missing="maybe">/nonexistent</include>"#,
+
+    for (attribute, value) in [
+        ("ignore_missing", " yes "),
+        ("if_selinux_enabled", "true"),
+        ("selinux_root_relative", ""),
     ] {
-        assert_fails(&busconfig(content));
+        let document = busconfig(&format!(
+            r#"<include {attribute}="{value}">/nonexistent</include>"#
+        ));
+        let (document, warnings) = parser::parse(&document).unwrap();
+        assert_eq!(
+            document.busconfig,
+            [Element::Include(IncludeElement {
+                file_path: "/nonexistent".into(),
+                ..Default::default()
+            })],
+        );
+        assert_eq!(
+            warnings,
+            [format!(
+                "invalid value `{value}` of `{attribute}` on `<include>` ignored: expected `yes` \
+                 or `no` at line 1, column 21"
+            )],
+        );
     }
 }
 
@@ -697,9 +809,7 @@ fn policies_with_conflicting_or_missing_attributes() {
 
     for policy in [
         "<policy/>",
-        r#"<policy><allow own="x"/></policy>"#,
-        // Attributes that busd doesn't know.
-        r#"<policy foo="default" User="a"><allow own="x"/><allow/>&foo;</policy>"#,
+        r#"<policy><allow own="x"/><allow/>&foo;</policy>"#,
     ] {
         assert_ignores(
             &busconfig(policy),
@@ -707,6 +817,38 @@ fn policies_with_conflicting_or_missing_attributes() {
              or `at_console` at line 1, column 12",
             Config::default(),
         );
+    }
+
+    // An attribute that is ignored counts for nothing.
+    for (attributes, expected, ignored) in [
+        (
+            r#"user="a" context="x&#10;""#,
+            vec![Policy::User(own_x.clone(), "a".into())],
+            &[
+                "invalid value `x\\n` of `context` on `<policy>` ignored: expected `default` or \
+                 `mandatory` at line 1, column 29",
+            ][..],
+        ),
+        (
+            r#"context="Default" at_console="x" User="a""#,
+            vec![],
+            &[
+                "invalid value `Default` of `context` on `<policy>` ignored: expected `default` \
+                 or `mandatory` at line 1, column 20",
+                "invalid value `x` of `at_console` on `<policy>` ignored: expected `true`, \
+                 `false`, `1` or `0` at line 1, column 38",
+                "unexpected attribute `User` on `<policy>` ignored at line 1, column 53",
+                "malformed element `<policy>` ignored: missing attribute `context`, `user`, \
+                 `group` or `at_console` at line 1, column 12",
+            ],
+        ),
+    ] {
+        let document = busconfig(&format!(
+            r#"<policy {attributes}><allow own="x"/></policy>"#
+        ));
+        let (config, warnings) = parse_with_warnings(&document);
+        assert_eq!(config.policies, expected, "{attributes:?}");
+        assert_eq!(warnings, ignored, "{attributes:?}");
     }
 }
 
@@ -736,7 +878,7 @@ fn rules_with_conflicting_or_missing_attributes_are_ignored() {
         ("", missing),
         // Attributes that aren't enough to make a rule.
         (r#"min_fds="1" max_fds="2""#, missing),
-        (r#"OWN="x""#, missing),
+        (r#"log="true""#, missing),
     ] {
         for rule in ["allow", "deny"] {
             assert_ignores(
@@ -750,6 +892,29 @@ fn rules_with_conflicting_or_missing_attributes_are_ignored() {
                 },
             );
         }
+    }
+
+    // An attribute that is ignored counts for nothing.
+    for (attribute, ignored) in [
+        (
+            r#"OWN="x""#,
+            "unexpected attribute `OWN` on `<allow>` ignored",
+        ),
+        (
+            r#"send_broadcast="x""#,
+            "invalid value `x` of `send_broadcast` on `<allow>` ignored: expected `true`, \
+             `false`, `1` or `0`",
+        ),
+    ] {
+        let (config, warnings) = parse_with_warnings(&policy(&format!("<allow {attribute}/>")));
+        assert_eq!(config.policies, [Policy::DefaultContext(vec![])]);
+        assert_eq!(
+            warnings,
+            [
+                format!("{ignored} at line 1, column 45"),
+                format!("malformed element `<allow>` ignored: {missing} at line 1, column 38"),
+            ],
+        );
     }
 }
 
@@ -815,21 +980,6 @@ fn send_destination_replaces_its_prefix() {
                 ..Default::default()
             },
         );
-    }
-}
-
-/// Names are taken whole, prefixes included, as dbus-daemon takes them, and an attribute with a
-/// prefix is an error, rather than one to ignore, as it may stand for one that busd knows. The
-/// attributes of an element need whitespace between them, as XML has it.
-#[test]
-fn names_are_taken_whole_and_attributes_apart() {
-    for document in [
-        policy(r#"<allow send_destination="a" x:send_interface="b"/>"#),
-        policy(r#"<allow own="x" x:own="y"/>"#),
-        busconfig(r#"<fork xmlns:x="urn:x"/>"#),
-        policy(r#"<allow send_destination="x"send_type="signal"/>"#),
-    ] {
-        assert_fails(&document);
     }
 }
 
@@ -934,6 +1084,20 @@ fn warnings_say_where_they_are() {
                  column 11",
                 "attribute `send_destination_prefix` on `<allow>` ignored: `send_destination` \
                  replaces it at line 5, column 12",
+            ],
+        ),
+        (
+            r#"<busconfig>
+  <policy context="default">
+    <allow send_destination="a.B"
+           send_type="x"
+           foo="y"/>
+  </policy>
+</busconfig>"#,
+            &[
+                "invalid value `x` of `send_type` on `<allow>` ignored: expected `method_call`, \
+                 `method_return`, `signal`, `error` or `*` at line 4, column 12",
+                "unexpected attribute `foo` on `<allow>` ignored at line 5, column 12",
             ],
         ),
         // Each part that is ignored has a warning of its own.

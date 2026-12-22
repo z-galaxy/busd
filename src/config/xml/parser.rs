@@ -17,11 +17,12 @@
 //! a character reference may stand for no character that XML 1.0 leaves out, such as `&#1;`.
 //!
 //! As dbus-broker does, busd ignores what the configuration doesn't take, with a warning: unknown
-//! or misplaced elements, along with all that they hold, misplaced text, and policies and rules
-//! whose attributes don't say what they are about. The bus makes no use of `<auth>` and `<limit>`,
-//! so busd skips them without checking what they say. It still fails on invalid attributes, on an
-//! `<apparmor>` or a `<selinux>`, which it doesn't support, on a `<type>` that it doesn't know, and
-//! on an `<include>` that names no file.
+//! or misplaced elements, along with all that they hold, misplaced text, unknown or invalid
+//! attributes, and policies and rules whose attributes don't say what they are about. An attribute
+//! that is ignored doesn't narrow its rule, which then means more than it says. The bus makes no
+//! use of `<auth>`, `<limit>` and the `log` of a rule, so busd skips them without checking what
+//! they say. It still fails on an `<apparmor>` or a `<selinux>`, which it doesn't support, on a
+//! `<type>` that it doesn't know, and on an `<include>` that names no file.
 //!
 //! It is lenient about the XML too, where the configuration is unambiguous all the same: whatever
 //! follows the root element is ignored; the XML declaration is skipped unchecked, as any processing
@@ -107,6 +108,8 @@ fn busconfig(input: &mut Input<'_>) -> PResult<Vec<Element>> {
         return Ok(Vec::new());
     }
 
+    no_attributes(input, &root);
+
     elements(input, &root, element)
 }
 
@@ -151,6 +154,7 @@ fn element<'i>(
     tag: Tag<'i>,
 ) -> PResult<Option<Element>> {
     if let Some(element) = element_without_content(tag.name) {
+        no_attributes(input, &tag);
         no_content(input, &tag)?;
 
         return Ok(Some(element));
@@ -161,14 +165,16 @@ fn element<'i>(
         "auth" => skip(input, &tag).map(|_| Element::Auth),
         "limit" => skip(input, &tag).map(|_| Element::Limit),
         "include" => include(input, &tag).map(Element::Include),
-        "includedir" => text(input, &tag).map(|path| Element::Includedir(path.into())),
-        "listen" => text(input, &tag).map(Element::Listen),
-        "pidfile" => text(input, &tag).map(|path| Element::Pidfile(path.into())),
+        "includedir" => text_element(input, &tag).map(|path| Element::Includedir(path.into())),
+        "listen" => text_element(input, &tag).map(Element::Listen),
+        "pidfile" => text_element(input, &tag).map(|path| Element::Pidfile(path.into())),
         "policy" => return Ok(policy(input, &tag)?.map(Element::Policy)),
-        "servicedir" => text(input, &tag).map(|path| Element::Servicedir(path.into())),
-        "servicehelper" => text(input, &tag).map(|path| Element::Servicehelper(path.into())),
+        "servicedir" => text_element(input, &tag).map(|path| Element::Servicedir(path.into())),
+        "servicehelper" => {
+            text_element(input, &tag).map(|path| Element::Servicehelper(path.into()))
+        }
         "type" => bus_type(input, &tag).map(Element::Type),
-        "user" => text(input, &tag).map(Element::User),
+        "user" => text_element(input, &tag).map(Element::User),
         // A configuration with either of these counts on the bus to enforce it, which it can't.
         name @ ("apparmor" | "selinux") => Err(ParseError::new(
             format!("`<{name}>` is not supported"),
@@ -204,14 +210,18 @@ fn element_without_content(name: &str) -> Option<Element> {
 fn include<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<IncludeElement> {
     let mut include = IncludeElement::default();
     for attribute in &tag.attributes {
-        match attribute.name {
-            "ignore_missing" => include.ignore_missing = attribute.parse(include_option)?,
-            "if_selinux_enabled" => include.if_selinux_enable = attribute.parse(include_option)?,
-            "selinux_root_relative" => {
-                include.selinux_root_relative = attribute.parse(include_option)?
+        let option = match attribute.name {
+            "ignore_missing" => &mut include.ignore_missing,
+            "if_selinux_enabled" => &mut include.if_selinux_enable,
+            "selinux_root_relative" => &mut include.selinux_root_relative,
+            _ => {
+                unknown_attribute(input, tag, attribute);
+
+                continue;
             }
-            // Unknown attributes are ignored.
-            _ => (),
+        };
+        if let Some(value) = attribute.parse(input, tag, include_option) {
+            *option = value;
         }
     }
     let file_path = text(input, tag)?;
@@ -231,12 +241,20 @@ fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Option<Policy>> {
     let mut policy: Option<(&Attribute<'_>, Policy)> = None;
     for attribute in &tag.attributes {
         let new = match attribute.name {
-            "at_console" => Policy::Unsupported,
-            "context" => attribute.parse(policy_context)?,
-            "group" => Policy::Group(Vec::new(), attribute.value.to_string()),
-            "user" => Policy::User(Vec::new(), attribute.value.to_string()),
-            // Unknown attributes are ignored.
-            _ => continue,
+            "at_console" => attribute
+                .parse(input, tag, boolean)
+                .map(|_| Policy::Unsupported),
+            "context" => attribute.parse(input, tag, policy_context),
+            "group" => Some(Policy::Group(Vec::new(), attribute.value.to_string())),
+            "user" => Some(Policy::User(Vec::new(), attribute.value.to_string())),
+            _ => {
+                unknown_attribute(input, tag, attribute);
+
+                None
+            }
+        };
+        let Some(new) = new else {
+            continue;
         };
         // The last one counts, as it does for dbus-broker.
         if let Some((old, _)) = policy.replace((attribute, new)) {
@@ -284,15 +302,15 @@ fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Op
     for attribute in &tag.attributes {
         let text = || Some(attribute.value.to_string());
         match attribute.name {
-            "max_fds" => attributes.max_fds = Some(attribute.parse(number)?),
-            "min_fds" => attributes.min_fds = Some(attribute.parse(number)?),
+            "max_fds" => attributes.max_fds = attribute.parse(input, &tag, number),
+            "min_fds" => attributes.min_fds = attribute.parse(input, &tag, number),
             "receive_error" => attributes.receive_error = text(),
             "receive_interface" => attributes.receive_interface = text(),
             "receive_member" => attributes.receive_member = text(),
             "receive_path" => attributes.receive_path = text(),
             "receive_sender" => attributes.receive_sender = text(),
-            "receive_type" => attributes.receive_type = Some(attribute.parse(message_type)?),
-            "send_broadcast" => attributes.send_broadcast = Some(attribute.parse(boolean)?),
+            "receive_type" => attributes.receive_type = attribute.parse(input, &tag, message_type),
+            "send_broadcast" => attributes.send_broadcast = attribute.parse(input, &tag, boolean),
             "send_destination" => attributes.send_destination = text(),
             "send_destination_prefix" => {
                 attributes.send_destination_prefix = text();
@@ -302,20 +320,21 @@ fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Op
             "send_interface" => attributes.send_interface = text(),
             "send_member" => attributes.send_member = text(),
             "send_path" => attributes.send_path = text(),
-            "send_type" => attributes.send_type = Some(attribute.parse(message_type)?),
+            "send_type" => attributes.send_type = attribute.parse(input, &tag, message_type),
             "receive_requested_reply" => {
-                attributes.receive_requested_reply = Some(attribute.parse(boolean)?)
+                attributes.receive_requested_reply = attribute.parse(input, &tag, boolean)
             }
             "send_requested_reply" => {
-                attributes.send_requested_reply = Some(attribute.parse(boolean)?)
+                attributes.send_requested_reply = attribute.parse(input, &tag, boolean)
             }
-            "eavesdrop" => attributes.eavesdrop = Some(attribute.parse(boolean)?),
+            "eavesdrop" => attributes.eavesdrop = attribute.parse(input, &tag, boolean),
             "own" => attributes.own = text(),
             "own_prefix" => attributes.own_prefix = text(),
             "group" => attributes.group = text(),
             "user" => attributes.user = text(),
-            // Unknown attributes, such as dbus-daemon's `log`, are ignored.
-            _ => (),
+            // The bus makes no use of it, whatever its value.
+            "log" => (),
+            _ => unknown_attribute(input, &tag, attribute),
         }
     }
     if let (Some(_), Some(prefix)) = (&attributes.send_destination, destination_prefix) {
@@ -336,7 +355,7 @@ fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Op
 
 /// The bus type of the `<type>` whose start tag is `tag`, read through its end tag.
 fn bus_type<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<BusType> {
-    match text(input, tag)?.as_str() {
+    match text_element(input, tag)?.as_str() {
         "session" => Ok(BusType::Session),
         "system" => Ok(BusType::System),
         name => Err(ParseError::new(
@@ -344,6 +363,14 @@ fn bus_type<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<BusType> {
             tag.offset,
         )),
     }
+}
+
+/// The text of the element whose start tag is `tag`, which takes no attributes, read through its
+/// end tag.
+fn text_element<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<String> {
+    no_attributes(input, tag);
+
+    text(input, tag)
 }
 
 /// The text of the element whose start tag is `tag`, read through its end tag: its character data,
@@ -403,6 +430,22 @@ fn malformed<'i>(input: &mut Input<'i>, tag: &Tag<'i>, reason: &str) -> PResult<
     skip(input, tag)?;
 
     Ok(())
+}
+
+/// Ignores the attributes of the element whose start tag is `tag`, which takes none.
+fn no_attributes(input: &mut Input<'_>, tag: &Tag<'_>) {
+    for attribute in &tag.attributes {
+        unknown_attribute(input, tag, attribute);
+    }
+}
+
+/// Ignores `attribute`, which the element whose start tag is `tag` doesn't take.
+fn unknown_attribute(input: &mut Input<'_>, tag: &Tag<'_>, attribute: &Attribute<'_>) {
+    let message = format!(
+        "unexpected attribute `{}` on `<{}>` ignored",
+        attribute.name, tag.name,
+    );
+    warn(input, message, attribute.offset);
 }
 
 /// Ignores `attribute`, of the element whose start tag is `tag`, whose attribute `by` counts
@@ -601,21 +644,30 @@ struct Attribute<'i> {
 }
 
 impl Attribute<'_> {
-    /// The value, as `parse` reads it.
-    fn parse<T>(&self, parse: impl FnOnce(&str) -> Option<T>) -> PResult<T> {
-        parse(&self.value).ok_or_else(|| {
-            ParseError::new(
-                format!("invalid value of `{}`: `{}`", self.name, self.value),
-                self.offset,
-            )
-        })
+    /// The value, as `parse` reads it. If that fails, with what it expects, the attribute, of the
+    /// element whose start tag is `tag`, is ignored.
+    fn parse<T>(
+        &self,
+        input: &mut Input<'_>,
+        tag: &Tag<'_>,
+        parse: impl FnOnce(&str) -> Result<T, &'static str>,
+    ) -> Option<T> {
+        parse(&self.value)
+            .inspect_err(|expected| {
+                let message = format!(
+                    "invalid value `{}` of `{}` on `<{}>` ignored: expected {expected}",
+                    self.value.escape_debug(),
+                    self.name,
+                    tag.name,
+                );
+                warn(input, message, self.offset);
+            })
+            .ok()
     }
 }
 
-/// The attributes of a start tag, after its name: each after whitespace, as XML requires, none
-/// given twice, and none with a namespace prefix, such as `x:own`, which may stand for an attribute
-/// that the configuration takes: busd would ignore it as one that it doesn't know, and a rule would
-/// mean more than it says.
+/// The attributes of a start tag, after its name: each after whitespace, as XML requires, and none
+/// given twice.
 fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
     let mut attributes: Vec<Attribute<'i>> = Vec::new();
     while let Some((name, span)) =
@@ -634,12 +686,6 @@ fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
         if attributes.iter().any(|attribute| attribute.name == name) {
             return Err(ParseError::new(
                 format!("attribute `{name}` given twice"),
-                span.start,
-            ));
-        }
-        if name.contains(':') {
-            return Err(ParseError::new(
-                format!("attribute `{name}` has a namespace prefix"),
                 span.start,
             ));
         }
@@ -788,17 +834,21 @@ fn is_blank(text: &str) -> bool {
     text.chars().all(is_whitespace)
 }
 
-/// The number of `value`, which whitespace may surround.
-fn number(value: &str) -> Option<u64> {
-    value.trim_matches(is_whitespace).parse().ok()
+/// The number of `value`, which whitespace may surround. On failure, what it expects.
+fn number(value: &str) -> Result<u64, &'static str> {
+    value
+        .trim_matches(is_whitespace)
+        .parse()
+        .map_err(|_| "a number from 0 to 18446744073709551615")
 }
 
-/// The boolean of `value`, which whitespace may surround: `true` or `1`, or `false` or `0`.
-fn boolean(value: &str) -> Option<bool> {
+/// The boolean of `value`, which whitespace may surround: `true` or `1`, or `false` or `0`. On
+/// failure, what it expects.
+fn boolean(value: &str) -> Result<bool, &'static str> {
     match value.trim_matches(is_whitespace) {
-        "true" | "1" => Some(true),
-        "false" | "0" => Some(false),
-        _ => None,
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err("`true`, `false`, `1` or `0`"),
     }
 }
 
@@ -807,33 +857,33 @@ fn is_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
-/// The type of messages that `value` names: `*` for any.
-fn message_type(value: &str) -> Option<MessageType> {
+/// The type of messages that `value` names: `*` for any. On failure, what it expects.
+fn message_type(value: &str) -> Result<MessageType, &'static str> {
     match value {
-        "*" => Some(MessageType::Any),
-        "method_call" => Some(MessageType::MethodCall),
-        "method_return" => Some(MessageType::MethodReturn),
-        "signal" => Some(MessageType::Signal),
-        "error" => Some(MessageType::Error),
-        _ => None,
+        "*" => Ok(MessageType::Any),
+        "method_call" => Ok(MessageType::MethodCall),
+        "method_return" => Ok(MessageType::MethodReturn),
+        "signal" => Ok(MessageType::Signal),
+        "error" => Ok(MessageType::Error),
+        _ => Err("`method_call`, `method_return`, `signal`, `error` or `*`"),
     }
 }
 
-/// The policy, without its rules, of the context that `value` names.
-fn policy_context(value: &str) -> Option<Policy> {
+/// The policy, without its rules, of the context that `value` names. On failure, what it expects.
+fn policy_context(value: &str) -> Result<Policy, &'static str> {
     match value {
-        "default" => Some(Policy::DefaultContext(Vec::new())),
-        "mandatory" => Some(Policy::MandatoryContext(Vec::new())),
-        _ => None,
+        "default" => Ok(Policy::DefaultContext(Vec::new())),
+        "mandatory" => Ok(Policy::MandatoryContext(Vec::new())),
+        _ => Err("`default` or `mandatory`"),
     }
 }
 
-/// The option of an `<include>` that `value` gives.
-fn include_option(value: &str) -> Option<IncludeOption> {
+/// The option of an `<include>` that `value` gives. On failure, what it expects.
+fn include_option(value: &str) -> Result<IncludeOption, &'static str> {
     match value {
-        "yes" => Some(IncludeOption::Yes),
-        "no" => Some(IncludeOption::No),
-        _ => None,
+        "yes" => Ok(IncludeOption::Yes),
+        "no" => Ok(IncludeOption::No),
+        _ => Err("`yes` or `no`"),
     }
 }
 
