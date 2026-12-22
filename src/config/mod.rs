@@ -97,11 +97,7 @@ impl TryFrom<Document> for Config {
                     }
                 }
                 Element::Pidfile(p) => config.pidfile = Some(p),
-                Element::Policy(pe) => {
-                    if let Some(p) = pe.into_policy()? {
-                        config.policies.push(p);
-                    }
-                }
+                Element::Policy(policy) => config.policies.push(policy),
                 Element::Servicedir(p) => {
                     config.servicedirs.push(p);
                 }
@@ -152,12 +148,11 @@ impl TryFrom<Document> for Config {
 
 impl Config {
     pub fn parse(s: &str) -> Result<Self> {
-        // TODO: validate that our DOCTYPE and root element are correct
+        // TODO: validate that our DOCTYPE is correct
         Document::from_str(s)?.try_into()
     }
 
     pub fn read_file(file_path: impl AsRef<Path>) -> Result<Self> {
-        // TODO: error message should contain file path to missing `<include>`
         Document::read_file(&file_path)?.try_into()
     }
 }

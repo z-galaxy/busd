@@ -35,7 +35,8 @@
 //! of the user that the bus runs as may connect, and do everything, as under the stock
 //! configuration of a session bus. That of a system bus, with `<type>system</type>`, is the
 //! exception: without any `<policy>`, it has no rule that allows anything, so the bus denies
-//! everything but the connections of its own user.
+//! everything but the connections of its own user. A `<policy>` that doesn't say whom it applies
+//! to is ignored, with a warning, so a configuration that has only such ones has none.
 //!
 //! # Which rules apply to a peer
 //!
@@ -725,7 +726,7 @@ impl MessageRule {
         if message.error.is_some() {
             return None;
         }
-        let fds = |fds: Option<u32>| fds.map(|fds| usize::try_from(fds).unwrap_or(usize::MAX));
+        let fds = |fds: Option<u64>| fds.map(|fds| usize::try_from(fds).unwrap_or(usize::MAX));
 
         Some(Self {
             rank,

@@ -360,21 +360,6 @@ fn config_parse_with_policies_ok() {
     );
 }
 
-#[should_panic]
-#[test]
-fn config_parse_with_policies_with_group_and_user_error() {
-    let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
-        "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-        <busconfig>
-            <policy user="root">
-                <allow group="wheel" user="root" />
-            </policy>
-        </busconfig>
-        "#;
-
-    Config::parse(input).expect("should parse XML input");
-}
-
 #[test]
 fn config_parse_with_policies_with_ignored_rules_and_rule_attributes_ok() {
     let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
@@ -463,66 +448,6 @@ fn config_parse_with_policies_with_ignored_rules_and_rule_attributes_ok() {
             ..Default::default()
         }
     );
-}
-
-#[should_panic]
-#[test]
-fn config_parse_with_policies_with_own_and_own_prefix_error() {
-    let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
-        "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-        <busconfig>
-            <policy user="root">
-                <allow own="org.freedesktop.DBus" own_prefix="org.freedesktop" />
-            </policy>
-        </busconfig>
-        "#;
-
-    Config::parse(input).expect("should parse XML input");
-}
-
-#[should_panic]
-#[test]
-fn config_parse_with_policies_with_send_destination_and_send_destination_prefix_error() {
-    let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
-        "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-        <busconfig>
-            <policy user="root">
-                <allow send_destination="org.freedesktop.DBus" send_destination_prefix="org.freedesktop" />
-            </policy>
-        </busconfig>
-        "#;
-
-    Config::parse(input).expect("should parse XML input");
-}
-
-#[should_panic]
-#[test]
-fn config_parse_with_policies_with_send_and_receive_attributes_error() {
-    let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
-        "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-        <busconfig>
-            <policy user="root">
-                <allow send_destination="org.freedesktop.DBus" receive_sender="org.freedesktop.Avahi" />
-            </policy>
-        </busconfig>
-        "#;
-
-    Config::parse(input).expect("should parse XML input");
-}
-
-#[should_panic]
-#[test]
-fn config_parse_with_policies_without_attributes_error() {
-    let input = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
-        "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-        <busconfig>
-            <policy user="root">
-                <allow />
-            </policy>
-        </busconfig>
-        "#;
-
-    Config::parse(input).expect("should parse XML input");
 }
 
 #[test]

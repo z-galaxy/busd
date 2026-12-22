@@ -3,10 +3,15 @@ use zbus::names::OwnedWellKnownName;
 use super::*;
 
 /// Without any policy, everything is allowed, but only the clients of the bus's user may
-/// connect: for a configuration that says nothing of its bus, and for that of a session bus.
+/// connect: for a configuration that says nothing of its bus, for that of a session bus, and for
+/// one whose only policy is ignored, as it doesn't say whom it applies to.
 #[test]
 fn no_policy_is_open() {
-    for config in ["", "<type>session</type>"] {
+    for config in [
+        "",
+        "<type>session</type>",
+        r#"<policy><deny own="*"/></policy>"#,
+    ] {
         let policy = Policy::new(&parse(config), &ids(), BUS_UID);
 
         assert!(policy.may_connect(BUS_UID, &[]));

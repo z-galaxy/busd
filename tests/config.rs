@@ -441,11 +441,12 @@ fn config_parse_typical_prefixes_ok() {
     }
 }
 
-#[should_panic]
+/// A file that an `<include>` names must be there, and the error names it where it's not.
 #[test]
 fn config_read_file_with_missing_include_err() {
-    Config::read_file("./tests/data/missing_include.conf")
-        .expect("should read and parse XML input");
+    let error = Config::read_file("./tests/data/missing_include.conf").unwrap_err();
+
+    assert!(format!("{error:#}").contains("/missing.conf'"), "{error:#}");
 }
 
 #[should_panic]
@@ -453,6 +454,69 @@ fn config_read_file_with_missing_include_err() {
 fn config_read_file_with_transitive_missing_include_err() {
     Config::read_file("./tests/data/transitive_missing_include.conf")
         .expect("should read and parse XML input");
+}
+
+/// `ignore_missing` leaves out a file that is missing, but one that is there and fails to be
+/// parsed is an error, as it is to dbus-broker.
+#[test]
+fn config_read_file_with_ignore_missing_include_of_malformed_file_err() {
+    let error = Config::read_file("./tests/data/ignore_missing_malformed.conf").unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("/malformed.conf'"),
+        "{error:#}"
+    );
+}
+
+/// `ignore_missing` is of the `<include>` that it is on alone, as it is to dbus-broker: a file
+/// that it includes must include no file that is missing either, unless the `<include>` of that
+/// file has `ignore_missing` too.
+#[test]
+fn config_read_file_with_ignore_missing_include_of_transitive_missing_include_err() {
+    let error = Config::read_file("./tests/data/ignore_missing_transitive.conf").unwrap_err();
+
+    assert!(format!("{error:#}").contains("/missing.conf'"), "{error:#}");
+}
+
+/// An `<includedir>` that names a file is left out, as one that is missing is, as dbus-broker
+/// leaves them out.
+#[test]
+fn config_read_file_with_includedir_of_file_ok() {
+    let got = Config::read_file("./tests/data/includedir_of_file.conf")
+        .expect("should read and parse XML input");
+
+    assert_eq!(got, Config::default());
+}
+
+/// Whatever has a name that ends in `.conf` in an `<includedir>` is included, as it is by
+/// dbus-broker, so one that is a directory is an error.
+#[test]
+fn config_read_file_with_includedir_with_directory_err() {
+    let error = Config::read_file("./tests/data/includedir_with_directory.conf").unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("/directory.conf'"),
+        "{error:#}"
+    );
+}
+
+/// The files of an `<includedir>` are included in the order of their names, as dbus-broker
+/// includes them, whatever order the directory lists them in.
+#[test]
+fn config_read_file_with_includedir_in_order_of_names_ok() {
+    let got = Config::read_file("./tests/data/includedir_order.conf")
+        .expect("should read and parse XML input");
+
+    assert_eq!(
+        got,
+        Config {
+            policies: ["A", "B", "C", "D", "E"]
+                .iter()
+                .map(|name| allow_own(&format!("org.example.{name}")))
+                .collect(),
+            ..Default::default()
+        }
+    );
 }
 
 /// A file that includes itself is read once, and the include is ignored.

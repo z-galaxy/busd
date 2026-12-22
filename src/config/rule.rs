@@ -58,6 +58,6 @@ pub struct MessageMatch {
     pub path: Option<String>,
     pub interface: Option<String>,
     pub member: Option<String>,
-    pub min_fds: Option<u32>,
-    pub max_fds: Option<u32>,
+    pub min_fds: Option<u64>,
+    pub max_fds: Option<u64>,
 }
