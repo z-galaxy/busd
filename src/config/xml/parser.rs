@@ -32,16 +32,19 @@
 //! elements that are ignored or that take none is skipped, its text unchecked, and its elements
 //! checked no further than their tags, which must nest.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, iter};
 
 use anyhow::{Error, Result};
 use winnow::{
-    ascii::Caseless,
-    combinator::{alt, delimited, opt, preceded},
-    error::ParserError,
-    stream::{LocatingSlice, Location, Stateful, Stream},
-    token::{any, take_till, take_until, take_while},
-    Parser,
+    ascii::{digit1, hex_digit1, Caseless},
+    combinator::{
+        alt, backtrack_err, cond, cut_err, delimited, dispatch, eof, not, peek, preceded, repeat,
+        repeat_till, seq, terminated,
+    },
+    error::{AddContext, ErrMode, FromExternalError, ParserError},
+    stream::{AsChar, LocatingSlice, Location, Offset, Stateful, Stream},
+    token::{any, one_of, rest, take_till, take_while},
+    ModalResult, Parser,
 };
 
 use super::{Document, Element, IncludeElement, IncludeOption, RuleAttributes};
@@ -60,25 +63,47 @@ pub(super) fn parse(text: &str) -> Result<(Document, Vec<String>)> {
         Cow::Borrowed(text)
     };
     let mut input = Input {
-        input: LocatingSlice::new(&text),
-        state: Vec::new(),
+        input: LocatingSlice::new(text.as_bytes()),
+        state: State {
+            document: &text,
+            warnings: Vec::new(),
+        },
     };
-    let busconfig = busconfig(&mut input).map_err(|error| Error::msg(error.message_in(&text)))?;
+    let busconfig = match busconfig(&mut input) {
+        Ok(busconfig) => busconfig,
+        Err(ErrMode::Backtrack(error) | ErrMode::Cut(error)) => {
+            return Err(Error::msg(error.message_in(&text)));
+        }
+        Err(ErrMode::Incomplete(_)) => return Err(Error::msg("incomplete document")),
+    };
     let document = Document {
         busconfig,
         file_path: None,
     };
-    let warnings = input.state.iter().map(|warning| warning.message_in(&text));
+    let warnings = input.state.warnings.iter();
 
-    Ok((document, warnings.collect()))
+    Ok((
+        document,
+        warnings.map(|warning| warning.message_in(&text)).collect(),
+    ))
 }
 
-/// The text of a document, which knows the offset of each of its parts, for errors, and the
-/// warnings about what has been read of it.
-type Input<'i> = Stateful<LocatingSlice<&'i str>, Vec<ParseError>>;
+/// The bytes of a document, which know the offset of each of its parts, for errors, and what the
+/// parsers share.
+type Input<'i> = Stateful<LocatingSlice<&'i [u8]>, State<'i>>;
+
+/// What the parsers share.
+#[derive(Debug)]
+struct State<'i> {
+    /// The string whose bytes are the input: the document without a BOM, its line ends folded.
+    /// `text_of` slices names, values and text out of it by their offsets in the input.
+    document: &'i str,
+    /// The warnings about what has been read of it.
+    warnings: Vec<ParseError>,
+}
 
 /// The result of a parser, which fails with a [`ParseError`].
-type PResult<O> = Result<O, ParseError>;
+type PResult<O> = ModalResult<O, ParseError>;
 
 /// The elements of the `<busconfig>` of the document, its root element: all that the document
 /// holds, but for what may stand before it, which is skipped (the XML declaration, a doctype,
@@ -86,19 +111,11 @@ type PResult<O> = Result<O, ParseError>;
 /// for too), and whatever follows it, which is ignored. A root element of any other name is ignored
 /// too, with all that it holds.
 fn busconfig(input: &mut Input<'_>) -> PResult<Vec<Element>> {
-    let before_root = |offset| ParseError::new("content before the root element", offset);
-    let root = loop {
-        let offset = input.current_token_start();
-        match token(input)? {
-            Token::Text(text) | Token::Cdata(text) if is_blank(text) => (),
-            Token::Text(raw) if is_blank(&character_data(raw, offset)?) => (),
-            Token::Ignored => (),
-            Token::StartTag(root) => break root,
-            Token::Text(raw) => return Err(before_root(past_whitespace(raw, offset))),
-            Token::Cdata(_) | Token::EndTag(_) => return Err(before_root(offset)),
-            Token::End => return Err(ParseError::new("no root element", offset)),
-        }
-    };
+    let root = preceded(
+        (ignorable, not(eof).context("no root element")),
+        start_tag.context("content before the root element"),
+    )
+    .parse_next(input)?;
 
     if root.name != "busconfig" {
         let message = format!("unexpected root element `<{}>` ignored", root.name);
@@ -114,36 +131,43 @@ fn busconfig(input: &mut Input<'_>) -> PResult<Vec<Element>> {
 }
 
 /// The elements in the element whose start tag is `tag`, read through its end tag. `element` reads
-/// each from its start tag on, given `tag` too, and gives `None` for one that is ignored. Between
-/// them, whitespace may stand, which references and CDATA sections may stand for too. Comments and
-/// processing instructions are skipped, and other text is ignored.
+/// each from its start tag on, given `tag` too, and gives `None` for one that is ignored. Text
+/// between them is ignored.
 fn elements<'i, T>(
     input: &mut Input<'i>,
     tag: &Tag<'i>,
     element: impl Fn(&mut Input<'i>, &Tag<'i>, Tag<'i>) -> PResult<Option<T>>,
 ) -> PResult<Vec<T>> {
-    let mut elements = Vec::new();
-    if tag.self_closing {
-        return Ok(elements);
-    }
-    let ignored_text = || format!("unexpected text in `<{}>` ignored", tag.name);
-    loop {
-        let offset = input.current_token_start();
-        match token(input)? {
-            Token::Text(text) | Token::Cdata(text) if is_blank(text) => (),
-            Token::Text(raw) if is_blank(&character_data(raw, offset)?) => (),
-            Token::Ignored => (),
-            Token::StartTag(child) => elements.extend(element(input, tag, child)?),
-            Token::EndTag(name) => {
-                tag.end(name, offset)?;
+    let mut element = |input: &mut Input<'i>| {
+        let child = start_tag(input)?;
 
-                return Ok(elements);
-            }
-            Token::Text(raw) => warn(input, ignored_text(), past_whitespace(raw, offset)),
-            Token::Cdata(_) => warn(input, ignored_text(), offset),
-            Token::End => return Err(tag.unterminated(offset)),
-        }
-    }
+        element(input, tag, child)
+    };
+    let mut text = |input: &mut Input<'i>| ignored_text(input, tag).map(|()| None);
+    let part = dispatch! {ahead;
+        // A CDATA section.
+        [b'<', b'!', ..] => text,
+        [b'<', ..] => element,
+        _ => text,
+    };
+    let elements =
+        repeat(0.., terminated(part, ignorable)).fold(Vec::new, |mut elements, element| {
+            elements.extend(element);
+
+            elements
+        });
+
+    content(tag, preceded(ignorable, elements)).parse_next(input)
+}
+
+/// Skips text in the element whose start tag is `tag`, which takes none.
+fn ignored_text<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<()> {
+    let text = alt((character_data.void(), cdata.void()));
+    let span = text.span().parse_next(input)?;
+    let message = format!("unexpected text in `<{}>` ignored", tag.name);
+    warn(input, message, span.start);
+
+    Ok(())
 }
 
 /// The element whose start tag is `tag`, of the `<busconfig>` whose start tag is `busconfig`, read
@@ -162,8 +186,8 @@ fn element<'i>(
 
     let element = match tag.name {
         // The bus makes no use of these two, whatever they hold.
-        "auth" => skip(input, &tag).map(|_| Element::Auth),
-        "limit" => skip(input, &tag).map(|_| Element::Limit),
+        "auth" => skip(input, &tag).map(|()| Element::Auth),
+        "limit" => skip(input, &tag).map(|()| Element::Limit),
         "include" => include(input, &tag).map(Element::Include),
         "includedir" => text_element(input, &tag).map(|path| Element::Includedir(path.into())),
         "listen" => text_element(input, &tag).map(Element::Listen),
@@ -176,7 +200,7 @@ fn element<'i>(
         "type" => bus_type(input, &tag).map(Element::Type),
         "user" => text_element(input, &tag).map(Element::User),
         // A configuration with either of these counts on the bus to enforce it, which it can't.
-        name @ ("apparmor" | "selinux") => Err(ParseError::new(
+        name @ ("apparmor" | "selinux") => Err(ParseError::cut(
             format!("`<{name}>` is not supported"),
             tag.offset,
         )),
@@ -226,7 +250,7 @@ fn include<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<IncludeElement> 
     }
     let file_path = text(input, tag)?;
     if is_blank(&file_path) {
-        return Err(ParseError::new("`<include>` names no file", tag.offset));
+        return Err(ParseError::cut("`<include>` names no file", tag.offset));
     }
     include.file_path = file_path.into();
 
@@ -358,7 +382,7 @@ fn bus_type<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<BusType> {
     match text_element(input, tag)?.as_str() {
         "session" => Ok(BusType::Session),
         "system" => Ok(BusType::System),
-        name => Err(ParseError::new(
+        name => Err(ParseError::cut(
             format!("unknown type of bus `{name}`"),
             tag.offset,
         )),
@@ -377,36 +401,63 @@ fn text_element<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<String> {
 /// with its references resolved, and the content of its CDATA sections, as it stands. Comments and
 /// processing instructions are left out, and elements are ignored.
 fn text<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<String> {
-    let mut text = String::new();
-    if tag.self_closing {
-        return Ok(text);
-    }
-    loop {
-        let offset = input.current_token_start();
-        match token(input)? {
-            Token::Text(raw) => text.push_str(&character_data(raw, offset)?),
-            Token::Cdata(raw) => text.push_str(raw),
-            Token::Ignored => (),
-            Token::EndTag(name) => {
-                tag.end(name, offset)?;
+    let element = |input: &mut Input<'i>| {
+        let child = start_tag(input)?;
 
-                return Ok(text);
-            }
-            Token::StartTag(child) => ignore(input, tag, &child)?,
-            Token::End => return Err(tag.unterminated(offset)),
-        }
-    }
+        ignore(input, tag, &child)
+    };
+    let part = dispatch! {ahead;
+        [b'<', b'!' | b'?', ..] => alt((
+            cdata.map(Cow::Borrowed),
+            alt((comment, processing_instruction, doctype)).default_value(),
+        )),
+        [b'<', ..] => element.default_value(),
+        _ => character_data,
+    };
+
+    content(tag, repeat(0.., part)).parse_next(input)
 }
 
 /// Reads the element whose start tag is `tag`, which takes no content, through its end tag. What it
 /// holds all the same is ignored.
 fn no_content<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<()> {
-    if skip(input, tag)? {
+    let ignored = |input: &mut Input<'i>| {
         let message = format!("unexpected content of `<{}>` ignored", tag.name);
         warn(input, message, tag.offset);
-    }
 
-    Ok(())
+        skip(input, tag)
+    };
+
+    alt((backtrack_err(content(tag, ignorable)), ignored)).parse_next(input)
+}
+
+/// Runs `content` on what the element whose start tag is `tag` holds, and then reads the end tag.
+/// A self-closing tag is followed by neither, and gives the default value.
+fn content<'i, O: Default>(
+    tag: &Tag<'i>,
+    content: impl Parser<Input<'i>, O, ErrMode<ParseError>>,
+) -> impl Parser<Input<'i>, O, ErrMode<ParseError>> {
+    let content = terminated(content, cut_err(end_tag(tag.name)));
+
+    cond(!tag.self_closing, content).map(Option::unwrap_or_default)
+}
+
+/// Skips what may stand before the root element, and between elements: whitespace, which references
+/// and CDATA sections may stand for too, comments, processing instructions, such as the XML
+/// declaration, and a doctype.
+fn ignorable(input: &mut Input<'_>) -> PResult<()> {
+    let part = dispatch! {ahead;
+        [b'<', b'!' | b'?', ..] => alt((
+            comment,
+            processing_instruction,
+            doctype,
+            cdata.verify(|text: &str| is_blank(text)).void(),
+        )),
+        [b'&', ..] => reference.verify(|c| is_whitespace(*c)).void(),
+        _ => whitespace1,
+    };
+
+    repeat(0.., part).parse_next(input)
 }
 
 /// Ignores the element whose start tag is `tag`, which the element whose start tag is `parent`
@@ -417,9 +468,8 @@ fn ignore<'i>(input: &mut Input<'i>, parent: &Tag<'i>, tag: &Tag<'i>) -> PResult
         tag.name, parent.name,
     );
     warn(input, message, tag.offset);
-    skip(input, tag)?;
 
-    Ok(())
+    skip(input, tag)
 }
 
 /// Ignores the element whose start tag is `tag`, whose attributes don't make sense, as `reason`
@@ -427,9 +477,8 @@ fn ignore<'i>(input: &mut Input<'i>, parent: &Tag<'i>, tag: &Tag<'i>) -> PResult
 fn malformed<'i>(input: &mut Input<'i>, tag: &Tag<'i>, reason: &str) -> PResult<()> {
     let message = format!("malformed element `<{}>` ignored: {reason}", tag.name);
     warn(input, message, tag.offset);
-    skip(input, tag)?;
 
-    Ok(())
+    skip(input, tag)
 }
 
 /// Ignores the attributes of the element whose start tag is `tag`, which takes none.
@@ -459,126 +508,108 @@ fn replaced(input: &mut Input<'_>, tag: &Tag<'_>, attribute: &Attribute<'_>, by:
 }
 
 /// Skips the content of the element whose start tag is `tag`, through its end tag, whatever it
-/// holds. Returns whether that is more than comments, processing instructions and whitespace, which
-/// references and CDATA sections may stand for too.
-fn skip<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<bool> {
-    if tag.self_closing {
-        return Ok(false);
-    }
-    let mut has_content = false;
+/// holds.
+fn skip<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<()> {
     // The elements that are open, the innermost last, in a vector rather than on the stack, so that
     // no document nests them too deep.
-    let mut open = vec![tag.name];
-    while let Some(&name) = open.last() {
-        let offset = input.current_token_start();
-        match token(input)? {
-            Token::Text(raw) => has_content |= past_whitespace(raw, 0) < raw.len(),
-            Token::Cdata(text) => has_content |= !is_blank(text),
-            Token::Ignored => (),
-            Token::StartTag(child) => {
-                has_content = true;
-                if !child.self_closing {
-                    open.push(child.name);
-                }
-            }
-            Token::EndTag(end) => {
-                if end != name {
-                    return Err(mismatched_end_tag(end, name, offset));
-                }
-                open.pop();
-            }
-            Token::End => return Err(unterminated_element(name, offset)),
+    let mut open = Vec::from_iter(tag.opens());
+    while let Some(name) = open.last() {
+        let tag = alt((start_tag.map(Some), end_tag(name).map(|()| None)));
+        match preceded(anything_but_tags, cut_err(tag)).parse_next(input)? {
+            Some(child) => open.extend(child.opens()),
+            None => _ = open.pop(),
         }
     }
 
-    Ok(has_content)
+    Ok(())
 }
 
-/// A piece of a document.
-enum Token<'i> {
-    /// Character data, as it stands.
-    Text(&'i str),
-    /// The content of a CDATA section.
-    Cdata(&'i str),
-    /// A comment, a processing instruction or a doctype: nothing that the configuration takes
-    /// from.
-    Ignored,
-    StartTag(Tag<'i>),
-    /// An end tag, of the element of this name.
-    EndTag(&'i str),
-    /// The end of the document.
-    End,
+/// Skips what stands before the next tag, whatever it is.
+fn anything_but_tags(input: &mut Input<'_>) -> PResult<()> {
+    let part = dispatch! {ahead;
+        [b'<', b'!' | b'?', ..] => alt((comment, processing_instruction, doctype, cdata.void())),
+        _ => take_till(1.., b'<').void(),
+    };
+
+    repeat(0.., part).parse_next(input)
 }
 
-/// The next token of `input`.
-fn token<'i>(input: &mut Input<'i>) -> PResult<Token<'i>> {
-    if input.is_empty() {
-        Ok(Token::End)
-    } else if !input.starts_with('<') {
-        take_till(1.., '<').map(Token::Text).parse_next(input)
-    } else if input.starts_with("</") {
-        end_tag(input).map(Token::EndTag)
-    } else if input.starts_with("<!--") {
-        enclosed(input, "<!--", "-->", "comment").map(|_| Token::Ignored)
-    } else if input.starts_with("<![CDATA[") {
-        enclosed(input, "<![CDATA[", "]]>", "CDATA section").map(Token::Cdata)
-    } else if input.starts_with("<?") {
-        enclosed(input, "<?", "?>", "processing instruction").map(|_| Token::Ignored)
-    } else if input.starts_with("<!") {
-        doctype(input).map(|()| Token::Ignored)
-    } else {
-        start_tag(input).map(Token::StartTag)
-    }
+/// What is left of the document.
+fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
+    peek(rest).parse_next(input)
 }
 
-/// A document type declaration, such as `<!DOCTYPE busconfig PUBLIC "…" "…">`, from its `<!` on.
-/// It ends at the first `>` that stands outside of its quoted literals and of its internal subset,
-/// `[…]`, which holds declarations, comments and processing instructions of its own.
+/// A document type declaration, such as `<!DOCTYPE busconfig PUBLIC "…" "…">`. It ends at the first
+/// `>` that stands outside of its quoted literals and of its internal subset.
 fn doctype(input: &mut Input<'_>) -> PResult<()> {
-    let offset = input.current_token_start();
-    Caseless("<!DOCTYPE")
-        .parse_next(input)
-        .map_err(|_: ParseError| ParseError::new("malformed markup", offset))?;
-    let unterminated = |_: ParseError| ParseError::new("unterminated doctype", offset);
-    let mut in_subset = false;
-    loop {
-        if in_subset && input.starts_with("<!--") {
-            enclosed(input, "<!--", "-->", "comment")?;
-        } else if in_subset && input.starts_with("<?") {
-            enclosed(input, "<?", "?>", "processing instruction")?;
-        } else {
-            match any.parse_next(input).map_err(unterminated)? {
-                quote @ ('"' | '\'') => {
-                    (take_until(0.., quote), any)
-                        .parse_next(input)
-                        .map_err(unterminated)?;
-                }
-                '[' => in_subset = true,
-                ']' => in_subset = false,
-                '>' if !in_subset => return Ok(()),
-                _ => (),
-            }
-        }
-    }
+    let part = alt((
+        take_till(1.., (b'"', b'\'', b'[', b'>')).void(),
+        quoted,
+        internal_subset,
+    ));
+
+    delimited(
+        Caseless("<!DOCTYPE"),
+        cut_err(repeat(0.., part)),
+        cut_err(b'>'),
+    )
+    .context("malformed doctype")
+    .parse_next(input)
 }
 
-/// Reads `what`, a comment, a CDATA section or a processing instruction, which `input` starts
-/// with, from its `open` through the first `close`, and returns what stands between the two.
+/// The internal subset of a doctype, `[…]`, which holds declarations, comments and processing
+/// instructions of its own.
+fn internal_subset(input: &mut Input<'_>) -> PResult<()> {
+    let part = dispatch! {peek(any);
+        b'"' | b'\'' => quoted,
+        b'<' => alt((comment, processing_instruction, b'<'.void())),
+        _ => take_till(1.., (b'"', b'\'', b']', b'<')).void(),
+    };
+
+    delimited(b'[', repeat(0.., part), b']').parse_next(input)
+}
+
+/// A quoted literal of a doctype.
+fn quoted(input: &mut Input<'_>) -> PResult<()> {
+    alt((enclosed("\"", "\""), enclosed("'", "'")))
+        .void()
+        .parse_next(input)
+}
+
+/// A comment.
+fn comment(input: &mut Input<'_>) -> PResult<()> {
+    enclosed("<!--", "-->")
+        .void()
+        .context("unterminated comment")
+        .parse_next(input)
+}
+
+/// The content of a CDATA section.
+fn cdata<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
+    enclosed("<![CDATA[", "]]>")
+        .context("unterminated CDATA section")
+        .parse_next(input)
+}
+
+/// A processing instruction, or the XML declaration.
+fn processing_instruction(input: &mut Input<'_>) -> PResult<()> {
+    enclosed("<?", "?>")
+        .void()
+        .context("unterminated processing instruction")
+        .parse_next(input)
+}
+
+/// What stands between `open` and the first `close` after it.
 fn enclosed<'i>(
-    input: &mut Input<'i>,
     open: &'static str,
     close: &'static str,
-    what: &str,
-) -> PResult<&'i str> {
-    // `str::find` skips ahead to `close`, where `take_until` would compare it with what stands at
-    // every offset, which makes long comments slow to read.
-    let Some(len) = input[open.len()..].find(close) else {
-        let offset = input.current_token_start();
-        return Err(ParseError::new(format!("unterminated {what}"), offset));
-    };
-    let enclosed = input.next_slice(open.len() + len + close.len());
+) -> impl Parser<Input<'i>, &'i str, ErrMode<ParseError>> {
+    // This goes from one first byte of `close` to the next, where `take_until` would compare
+    // `close` with what stands at every offset, which makes long comments slow to read.
+    let step = (any, take_till(0.., close.as_bytes()[0]));
+    let enclosed = repeat_till(0.., step, peek(close)).map(|((), _)| ());
 
-    Ok(&enclosed[open.len()..open.len() + len])
+    delimited(open, cut_err(text_of(enclosed)), close)
 }
 
 /// The start tag of an element, such as `<allow own="org.example">`, or `<allow … />` for an
@@ -591,47 +622,33 @@ struct Tag<'i> {
     offset: usize,
 }
 
-impl Tag<'_> {
-    /// Checks that `name`, of an end tag at `offset`, is the name of this element.
-    fn end(&self, name: &str, offset: usize) -> PResult<()> {
-        if name != self.name {
-            return Err(mismatched_end_tag(name, self.name, offset));
-        }
-
-        Ok(())
-    }
-
-    /// The error of a document that ends at `offset`, within this element.
-    fn unterminated(&self, offset: usize) -> ParseError {
-        unterminated_element(self.name, offset)
+impl<'i> Tag<'i> {
+    /// The name of the element that this opens, if an end tag is to close it.
+    fn opens(&self) -> Option<&'i str> {
+        (!self.self_closing).then_some(self.name)
     }
 }
 
 /// A start tag, from its `<` on.
 fn start_tag<'i>(input: &mut Input<'i>) -> PResult<Tag<'i>> {
-    let offset = input.current_token_start();
-    let name = preceded('<', xml_name).parse_next(input)?;
-    let attributes = attributes(input)?;
-    let self_closing = preceded(whitespace, alt(("/>".value(true), '>'.value(false))))
-        .parse_next(input)
-        .map_err(|_| {
-            ParseError::new(
-                format!("malformed start tag of `<{name}>`"),
-                input.current_token_start(),
-            )
-        })?;
-
-    Ok(Tag {
-        name,
-        attributes,
-        self_closing,
-        offset,
-    })
+    seq! {Tag {
+        offset: offset,
+        // An end tag, a comment and the like start with a `<` too.
+        _: (b'<', not(one_of((b'/', b'!', b'?')))),
+        name: cut_err(xml_name.context("malformed start tag")),
+        attributes: cut_err(attributes),
+        _: whitespace,
+        self_closing: cut_err(alt(("/>".value(true), b'>'.value(false))))
+            .context("malformed start tag"),
+    }}
+    .parse_next(input)
 }
 
-/// An end tag, such as `</policy>`, from its `<` on: the name of its element.
-fn end_tag<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    delimited("</", xml_name, (whitespace, '>')).parse_next(input)
+/// The end tag of the element `name`, such as `</policy>`.
+fn end_tag<'i>(name: &'i str) -> impl Parser<Input<'i>, (), ErrMode<ParseError>> {
+    ("</", name, whitespace, b'>')
+        .void()
+        .context_with(move || iter::once(format!("expected `</{name}>`")))
 }
 
 /// An attribute of a start tag.
@@ -669,155 +686,132 @@ impl Attribute<'_> {
 /// The attributes of a start tag, after its name: each after whitespace, as XML requires, and none
 /// given twice.
 fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
-    let mut attributes: Vec<Attribute<'i>> = Vec::new();
-    while let Some((name, span)) =
-        opt(preceded(whitespace1, xml_name.with_span())).parse_next(input)?
-    {
-        let malformed = |_| ParseError::new(format!("malformed attribute `{name}`"), span.start);
-        (whitespace, '=', whitespace)
-            .parse_next(input)
-            .map_err(malformed)?;
-        let (raw, value_span) = alt((
-            delimited('"', take_until(0.., '"').with_span(), '"'),
-            delimited('\'', take_until(0.., '\'').with_span(), '\''),
-        ))
-        .parse_next(input)
-        .map_err(malformed)?;
-        if attributes.iter().any(|attribute| attribute.name == name) {
-            return Err(ParseError::new(
-                format!("attribute `{name}` given twice"),
-                span.start,
-            ));
-        }
-        let value = attribute_value(raw)
-            .map_err(|(message, at)| ParseError::new(message, value_span.start + at))?;
-        attributes.push(Attribute {
-            name,
-            value,
-            offset: span.start,
-        });
-    }
+    repeat(0.., preceded(whitespace1, attribute))
+        .try_fold(Vec::new, |mut attributes: Vec<Attribute<'i>>, attribute| {
+            if attributes.iter().any(|other| other.name == attribute.name) {
+                let message = format!("attribute `{}` given twice", attribute.name);
 
-    Ok(attributes)
+                return Err(ParseError::new(message, attribute.offset));
+            }
+            attributes.push(attribute);
+
+            Ok(attributes)
+        })
+        .parse_next(input)
+}
+
+/// An attribute, such as `own="org.example"`.
+fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
+    seq! {Attribute {
+        offset: offset,
+        name: xml_name,
+        _: cut_err((whitespace, b'=', whitespace)),
+        value: cut_err(attribute_value),
+    }}
+    .context("malformed attribute")
+    .parse_next(input)
+}
+
+/// The offset in the document of what comes next.
+fn offset(input: &mut Input<'_>) -> PResult<usize> {
+    Ok(input.current_token_start())
 }
 
 /// The name of an element or an attribute: all that stands up to a delimiter. Names are only ever
 /// compared with those of the configuration, so they aren't checked against the grammar of XML.
 fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., |c| {
-        !is_whitespace(c) && !matches!(c, '=' | '/' | '>' | '<')
-    })
+    text_of(take_while(1.., |b| {
+        !is_whitespace(b) && !matches!(b, b'=' | b'/' | b'>' | b'<')
+    }))
     .parse_next(input)
 }
 
+/// Whitespace, of one character at least.
+fn whitespace1(input: &mut Input<'_>) -> PResult<()> {
+    // This is faster than `take_while(1.., is_whitespace)`, which the compiler doesn't inline.
+    (one_of(is_whitespace), whitespace).void().parse_next(input)
+}
+
 /// Whitespace, if any.
-fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
+fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(0.., is_whitespace).parse_next(input)
 }
 
-/// Whitespace, of one character at least.
-fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., is_whitespace).parse_next(input)
+/// The value of an attribute, in quotes, with its references resolved and each of its whitespace
+/// characters a space, as XML has it, but for those of references.
+fn attribute_value<'i>(input: &mut Input<'i>) -> PResult<Cow<'i, str>> {
+    one_of((b'"', b'\'')).flat_map(value_in).parse_next(input)
 }
 
-/// `raw`, an attribute value as it stands between its quotes, with its references resolved and
-/// each of its whitespace characters a space, as XML has it, but for those of references. On
-/// failure, the error, and the offset in `raw` of the reference that it is about.
-fn attribute_value(raw: &str) -> Result<Cow<'_, str>, (String, usize)> {
-    if !raw.contains(['&', '\t', '\n']) {
-        return Ok(Cow::Borrowed(raw));
-    }
-
-    let mut value = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(i) = rest.find(['&', '\t', '\n']) {
-        value.push_str(&rest[..i]);
-        let (c, len) = if rest.as_bytes()[i] == b'&' {
-            reference(&rest[i..]).map_err(|e| (e, raw.len() - rest.len() + i))?
-        } else {
-            (' ', 1)
-        };
-        value.push(c);
-        rest = &rest[i + len..];
-    }
-    value.push_str(rest);
-
-    Ok(Cow::Owned(value))
-}
-
-/// `raw`, character data as it stands at `offset` in the document, with its references resolved.
-fn character_data(raw: &str, offset: usize) -> PResult<Cow<'_, str>> {
-    if !raw.contains('&') {
-        return Ok(Cow::Borrowed(raw));
-    }
-
-    let mut text = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(i) = rest.find('&') {
-        text.push_str(&rest[..i]);
-        let (c, len) = reference(&rest[i..])
-            .map_err(|e| ParseError::new(e, offset + raw.len() - rest.len() + i))?;
-        text.push(c);
-        rest = &rest[i + len..];
-    }
-    text.push_str(rest);
-
-    Ok(Cow::Owned(text))
-}
-
-/// The offset of what stands in `raw`, text at `offset`, past the whitespace that it starts with,
-/// which references may stand for too.
-fn past_whitespace(raw: &str, offset: usize) -> usize {
-    let mut rest = raw;
-    loop {
-        rest = rest.trim_start_matches(is_whitespace);
-        match rest.starts_with('&').then(|| reference(rest)) {
-            Some(Ok((c, len))) if is_whitespace(c) => rest = &rest[len..],
-            _ => return offset + raw.len() - rest.len(),
-        }
-    }
-}
-
-/// The character of the reference that `rest` starts with, and the length of the reference: one of
-/// the five entities of XML, such as `&amp;`, or a character reference, such as `&#65;` or
-/// `&#x41;`.
-fn reference(rest: &str) -> Result<(char, usize), String> {
-    let len = rest[1..]
-        .find(|c| matches!(c, ';' | '&' | '<') || is_whitespace(c))
-        .unwrap_or(rest.len() - 1);
-    let name = &rest[1..1 + len];
-    if !rest[1 + len..].starts_with(';') {
-        return Err(format!("unterminated reference `&{name}`"));
-    }
-    let c = match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        _ => {
-            let code = if let Some(hex) = name.strip_prefix("#x") {
-                hex.bytes()
-                    .all(|b| b.is_ascii_hexdigit())
-                    .then(|| u32::from_str_radix(hex, 16).ok())
-                    .flatten()
-            } else if let Some(decimal) = name.strip_prefix('#') {
-                decimal
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| decimal.parse().ok())
-                    .flatten()
-            } else {
-                return Err(format!("unknown entity `&{name};`"));
-            };
-            let Some(c) = code.and_then(char::from_u32).filter(|c| is_char(*c)) else {
-                return Err(format!("invalid character reference `&{name};`"));
-            };
-            c
-        }
+/// An attribute value in quotes of this kind, past the first of them.
+fn value_in<'i>(quote: u8) -> impl Parser<Input<'i>, Cow<'i, str>, ErrMode<ParseError>> {
+    let special = move |b| b == quote || matches!(b, b'&' | b'\t' | b'\n');
+    let part = dispatch! {peek(any);
+        b'&' => reference.map(|c| Cow::Owned(c.into())),
+        b'\t' | b'\n' => any.value(Cow::Borrowed(" ")),
+        _ => text_of(take_till(1.., special)).map(Cow::Borrowed),
     };
 
-    Ok((c, len + 2))
+    repeat_till(0.., part, quote).map(|(value, _)| value)
+}
+
+/// Character data, up to the next tag, with its references resolved.
+fn character_data<'i>(input: &mut Input<'i>) -> PResult<Cow<'i, str>> {
+    let part = dispatch! {peek(any);
+        b'&' => reference.map(|c| Cow::Owned(c.into())),
+        _ => text_of(take_till(1.., (b'<', b'&'))).map(Cow::Borrowed),
+    };
+
+    repeat(1.., part).parse_next(input)
+}
+
+/// A reference, such as `&amp;`, `&#65;` or `&#x41;`: the character that it stands for.
+fn reference(input: &mut Input<'_>) -> PResult<char> {
+    let character = delimited("&#", cut_err(character_number), cut_err(b';'))
+        .context("invalid character reference");
+    let entity =
+        delimited(b'&', cut_err(entity), cut_err(b';')).context("invalid entity reference");
+
+    alt((character, entity)).parse_next(input)
+}
+
+/// The name of an entity that XML predefines, such as `amp`: the character that it stands for.
+fn entity(input: &mut Input<'_>) -> PResult<char> {
+    alt((
+        "amp".value('&'),
+        "lt".value('<'),
+        "gt".value('>'),
+        "quot".value('"'),
+        "apos".value('\''),
+    ))
+    .parse_next(input)
+}
+
+/// The number of a character reference, such as `65` or, in hexadecimal, `x41`: the character that
+/// it stands for.
+fn character_number(input: &mut Input<'_>) -> PResult<char> {
+    let hexadecimal = text_of(hex_digit1).verify_map(|n| u32::from_str_radix(n, 16).ok());
+
+    alt((preceded(b'x', hexadecimal), digit1.parse_to()))
+        .verify_map(char::from_u32)
+        .verify(|c| is_char(*c))
+        .parse_next(input)
+}
+
+/// The part of the document that `parser` reads, as text.
+///
+/// Both of its ends must be character boundaries, as those next to ASCII characters are, or this
+/// panics.
+fn text_of<'i, O>(
+    parser: impl Parser<Input<'i>, O, ErrMode<ParseError>>,
+) -> impl Parser<Input<'i>, &'i str, ErrMode<ParseError>> {
+    let mut parser = parser.span();
+
+    move |input: &mut Input<'i>| {
+        let span = parser.parse_next(input)?;
+
+        Ok(&input.state.document[span])
+    }
 }
 
 /// Whether `c` is a character that an XML 1.0 document may hold.
@@ -852,8 +846,8 @@ fn boolean(value: &str) -> Result<bool, &'static str> {
 }
 
 /// Whether `c` is whitespace, as XML has it.
-fn is_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+fn is_whitespace(c: impl AsChar) -> bool {
+    matches!(c.as_char(), ' ' | '\t' | '\n' | '\r')
 }
 
 /// The type of messages that `value` names: `*` for any. On failure, what it expects.
@@ -886,25 +880,16 @@ fn include_option(value: &str) -> Result<IncludeOption, &'static str> {
     }
 }
 
-/// The error of an end tag of `name`, at `offset`, where that of `open` is expected.
-fn mismatched_end_tag(name: &str, open: &str, offset: usize) -> ParseError {
-    ParseError::new(format!("expected `</{open}>`, found `</{name}>`"), offset)
-}
-
-/// The error of a document that ends at `offset`, within the element `name`.
-fn unterminated_element(name: &str, offset: usize) -> ParseError {
-    ParseError::new(format!("`<{name}>` has no end tag"), offset)
-}
-
 /// Adds `message`, about what stands at `offset` in the document, to the warnings of `input`.
 fn warn(input: &mut Input<'_>, message: impl Into<Cow<'static, str>>, offset: usize) {
-    input.state.push(ParseError::new(message, offset));
+    input.state.warnings.push(ParseError::new(message, offset));
 }
 
 /// What a document has wrong, and where.
 #[derive(Debug)]
 struct ParseError {
-    message: Cow<'static, str>,
+    /// What is wrong, unless no parser has said it yet.
+    message: Option<Cow<'static, str>>,
     /// The offset in the document of what is wrong.
     offset: usize,
 }
@@ -912,9 +897,14 @@ struct ParseError {
 impl ParseError {
     fn new(message: impl Into<Cow<'static, str>>, offset: usize) -> Self {
         Self {
-            message: message.into(),
+            message: Some(message.into()),
             offset,
         }
+    }
+
+    /// The same, as an error that ends the parsing.
+    fn cut(message: impl Into<Cow<'static, str>>, offset: usize) -> ErrMode<Self> {
+        ErrMode::Cut(Self::new(message, offset))
     }
 
     /// The message, which says where in `text`, the document, it is about: on which line, and in
@@ -924,7 +914,9 @@ impl ParseError {
         let line = before.matches('\n').count() + 1;
         let column = before.rsplit('\n').next().unwrap_or(before).chars().count() + 1;
 
-        format!("{} at line {line}, column {column}", self.message)
+        let message = self.message.as_deref().unwrap_or("malformed markup");
+
+        format!("{message} at line {line}, column {column}")
     }
 }
 
@@ -932,10 +924,41 @@ impl<'i> ParserError<Input<'i>> for ParseError {
     type Inner = Self;
 
     fn from_input(input: &Input<'i>) -> Self {
-        Self::new("malformed markup", input.current_token_start())
+        Self {
+            message: None,
+            offset: input.current_token_start(),
+        }
     }
 
     fn into_inner(self) -> Result<Self::Inner, Self> {
         Ok(self)
+    }
+}
+
+impl<'i, C> AddContext<Input<'i>, C> for ParseError
+where
+    C: Into<Cow<'static, str>>,
+{
+    /// Keeps the message and the offset that a parser of a part has given, if any. Otherwise, the
+    /// message is `context`, and the offset that of `start`.
+    fn add_context(
+        self,
+        input: &Input<'i>,
+        start: &<Input<'i> as Stream>::Checkpoint,
+        context: C,
+    ) -> Self {
+        match self.message {
+            Some(_) => self,
+            None => Self::new(
+                context,
+                input.current_token_start() - input.offset_from(start),
+            ),
+        }
+    }
+}
+
+impl<'i> FromExternalError<Input<'i>, Self> for ParseError {
+    fn from_external_error(_: &Input<'i>, error: Self) -> Self {
+        error
     }
 }
