@@ -441,11 +441,12 @@ fn config_parse_typical_prefixes_ok() {
     }
 }
 
-#[should_panic]
+/// A file that an `<include>` names must be there, and the error names it where it's not.
 #[test]
 fn config_read_file_with_missing_include_err() {
-    Config::read_file("./tests/data/missing_include.conf")
-        .expect("should read and parse XML input");
+    let error = Config::read_file("./tests/data/missing_include.conf").unwrap_err();
+
+    assert!(format!("{error:#}").contains("/missing.conf'"), "{error:#}");
 }
 
 #[should_panic]

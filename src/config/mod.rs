@@ -157,7 +157,6 @@ impl Config {
     }
 
     pub fn read_file(file_path: impl AsRef<Path>) -> Result<Self> {
-        // TODO: error message should contain file path to missing `<include>`
         Document::read_file(&file_path)?.try_into()
     }
 }

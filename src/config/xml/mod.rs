@@ -7,8 +7,8 @@ use std::{
     str::FromStr,
 };
 
-use crate::{debug, error, warn};
-use anyhow::{Error, Result};
+use crate::{debug, warn};
+use anyhow::{Context, Error, Result};
 
 use super::{
     rule::{
@@ -48,9 +48,11 @@ impl Document {
     /// The document of the file at `file_path`, which the files of `ancestors` led to: each of them
     /// includes the next, and the last one includes this file. They go by their canonical paths.
     fn read_included(file_path: &Path, ancestors: &mut Vec<PathBuf>) -> Result<Document> {
-        let text = read_to_string(file_path)?;
+        let text = read_to_string(file_path)
+            .with_context(|| format!("cannot read '{}'", file_path.display()))?;
 
-        let mut doc = Document::from_str(&text)?;
+        let mut doc = Document::from_str(&text)
+            .with_context(|| format!("cannot parse '{}'", file_path.display()))?;
         doc.file_path = Some(file_path.to_path_buf());
         let doc = doc.resolve_includedirs()?;
         let Ok(canonical) = file_path.canonicalize() else {
@@ -180,8 +182,8 @@ impl Document {
                                 warn!("{message}");
                                 continue;
                             }
-                            error!("{message}");
-                            return Err(Error::msg(err));
+                            let context = format!("cannot read '{}'", file_path.display());
+                            return Err(Error::new(err).context(context));
                         }
                     };
                     if ancestors.contains(&file_path) {
@@ -199,7 +201,6 @@ impl Document {
                                 warn!("'{}' should contain valid XML", include.file_path.display());
                                 continue;
                             }
-                            error!("'{}' should contain valid XML", include.file_path.display());
                             return Err(err);
                         }
                     };
