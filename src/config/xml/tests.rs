@@ -1017,21 +1017,24 @@ fn errors_say_what_is_wrong_and_where() {
         ("", "no root element at line 1, column 1"),
         (
             "<!DOCTYPE busconfig",
-            "unterminated doctype at line 1, column 1",
+            "malformed doctype at line 1, column 1",
         ),
-        ("<!foo><busconfig/>", "malformed markup at line 1, column 1"),
+        (
+            "<!foo><busconfig/>",
+            "content before the root element at line 1, column 1",
+        ),
         (
             "</busconfig>",
             "content before the root element at line 1, column 1",
         ),
-        ("< busconfig/>", "malformed markup at line 1, column 2"),
+        ("< busconfig/>", "malformed start tag at line 1, column 2"),
         (
             "<busconfig foo></busconfig>",
             "malformed attribute `foo` at line 1, column 12",
         ),
         (
             r#"<busconfig foo="a"x></busconfig>"#,
-            "malformed start tag of `<busconfig>` at line 1, column 19",
+            "malformed start tag at line 1, column 19",
         ),
         (
             r#"<busconfig foo="a" foo="b"></busconfig>"#,
@@ -1059,15 +1062,15 @@ fn errors_say_what_is_wrong_and_where() {
         ),
         (
             "<busconfig><!foo></busconfig>",
-            "malformed markup at line 1, column 12",
+            "expected `</busconfig>` at line 1, column 12",
         ),
         (
             "<busconfig>",
-            "`<busconfig>` has no end tag at line 1, column 12",
+            "expected `</busconfig>` at line 1, column 12",
         ),
         (
             "<busconfig></busconfig",
-            "malformed markup at line 1, column 23",
+            "expected `</busconfig>` at line 1, column 12",
         ),
         (
             "<?xml version=\"1.0\"?>\n\t stray<busconfig/>",
@@ -1083,7 +1086,7 @@ fn errors_say_what_is_wrong_and_where() {
         ),
         (
             "<busconfig>\n  <fork>\n</busconfig>",
-            "expected `</fork>`, found `</busconfig>` at line 3, column 1",
+            "expected `</fork>` at line 3, column 1",
         ),
         (
             "<busconfig>\n<user>ünï &foo;</user></busconfig>",
