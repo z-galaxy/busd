@@ -42,16 +42,18 @@ impl FromStr for Document {
 
 impl Document {
     pub fn read_file(file_path: impl AsRef<Path>) -> Result<Document> {
-        Document::read_included(file_path.as_ref(), &mut Vec::new())
-    }
-
-    /// The document of the file at `file_path`, which the files of `ancestors` led to: each of them
-    /// includes the next, and the last one includes this file. They go by their canonical paths.
-    fn read_included(file_path: &Path, ancestors: &mut Vec<PathBuf>) -> Result<Document> {
+        let file_path = file_path.as_ref();
         let text = read_to_string(file_path)
             .with_context(|| format!("cannot read '{}'", file_path.display()))?;
 
-        let mut doc = Document::from_str(&text)
+        Document::parse_file(&text, file_path, &mut Vec::new())
+    }
+
+    /// The document of `text`, that of the file at `file_path`, which the files of `ancestors` led
+    /// to: each of them includes the next, and the last one includes this file. They go by their
+    /// canonical paths.
+    fn parse_file(text: &str, file_path: &Path, ancestors: &mut Vec<PathBuf>) -> Result<Document> {
+        let mut doc = Document::from_str(text)
             .with_context(|| format!("cannot parse '{}'", file_path.display()))?;
         doc.file_path = Some(file_path.to_path_buf());
         let doc = doc.resolve_includedirs()?;
@@ -82,47 +84,37 @@ impl Document {
             match el {
                 Element::Includedir(dir_path) => {
                     let dir_path = resolve_include_path(&base_path, &dir_path);
-                    let dir_path = match dir_path.canonicalize() {
-                        Ok(ok) => ok,
-                        // we treat `<includedir>` as though it has `ignore_missing="yes"`
-                        Err(err) => {
-                            let message = format!(
-                                "cannot resolve '<includedir>{}</includedir>' to an absolute path: {}",
-                                dir_path.display(),
-                                err
+                    // The entries go by the canonical path of the directory, which is absolute,
+                    // as the path of an `<include>` that is relative is taken for one relative to
+                    // the file that holds it.
+                    let entries = match dir_path.canonicalize().and_then(read_dir) {
+                        Ok(entries) => entries,
+                        // The configuration of the reference implementation names directories
+                        // that many systems lack. As dbus-broker does, busd leaves out one that is
+                        // missing or that names a file, but no other that fails to be read.
+                        Err(err) if is_missing(&err) => {
+                            debug!(
+                                "ignoring '<includedir>{}</includedir>': {err}",
+                                dir_path.display()
                             );
-                            // The configuration of the reference implementation names
-                            // directories that many systems lack.
-                            if err.kind() == io::ErrorKind::NotFound {
-                                debug!("{message}");
-                            } else {
-                                warn!("{message}");
-                            }
                             continue;
+                        }
+                        Err(err) => {
+                            return Err(Error::new(err).context(format!(
+                                "cannot read '<includedir>{}</includedir>'",
+                                dir_path.display()
+                            )));
                         }
                     };
-                    match read_dir(&dir_path) {
-                        Ok(ok) => {
-                            for entry in ok {
-                                let path = entry?.path();
-                                if path.extension() == Some(&OsString::from("conf"))
-                                    && path.is_file()
-                                {
-                                    doc.busconfig.push(Element::Include(IncludeElement {
-                                        file_path: path,
-                                        ..Default::default()
-                                    }));
-                                }
-                            }
-                        }
-                        // we treat `<includedir>` as though it has `ignore_missing="yes"`
-                        Err(err) => {
-                            warn!(
-                                "cannot read '<includedir>{}</includedir>': {}",
-                                &dir_path.display(),
-                                err
-                            );
-                            continue;
+                    for entry in entries {
+                        let path = entry?.path();
+                        // Whatever has a name that ends in `.conf` is included, as dbus-broker
+                        // includes it, so one that is a directory is an error.
+                        if path.extension() == Some(&OsString::from("conf")) {
+                            doc.busconfig.push(Element::Include(IncludeElement {
+                                file_path: path,
+                                ..Default::default()
+                            }));
                         }
                     }
                 }
@@ -164,46 +156,28 @@ impl Document {
 
                     let ignore_missing = include.ignore_missing == IncludeOption::Yes;
                     let file_path = resolve_include_path(&base_path, &include.file_path);
-                    let file_path = match file_path.canonicalize() {
-                        Ok(ok) => ok,
-                        Err(err) => {
-                            let message = format!(
-                                "cannot resolve '<include>{}</include>' to an absolute path: {}",
-                                file_path.display(),
-                                err
+                    let (file_path, text) = match read_include(&file_path, ancestors) {
+                        Ok(Some(read)) => read,
+                        Ok(None) => continue,
+                        // The configuration of the reference implementation names files that it
+                        // does without, and that many systems lack. As dbus-broker does, busd
+                        // leaves out such a file only where it is missing.
+                        Err(err) if ignore_missing && is_missing(&err) => {
+                            debug!(
+                                "ignoring '<include>{}</include>': {err}",
+                                file_path.display()
                             );
-                            // The configuration of the reference implementation names files
-                            // that it does without, and that many systems lack.
-                            if ignore_missing && err.kind() == io::ErrorKind::NotFound {
-                                debug!("{message}");
-                                continue;
-                            }
-                            if ignore_missing {
-                                warn!("{message}");
-                                continue;
-                            }
+                            continue;
+                        }
+                        Err(err) => {
                             let context = format!("cannot read '{}'", file_path.display());
                             return Err(Error::new(err).context(context));
                         }
                     };
-                    if ancestors.contains(&file_path) {
-                        warn!(
-                            "ignoring '<include>{}</include>': the file is being read already, \
-                             so including it again would never end",
-                            file_path.display()
-                        );
-                        continue;
-                    }
-                    let mut included = match Document::read_included(&file_path, ancestors) {
-                        Ok(ok) => ok,
-                        Err(err) => {
-                            if ignore_missing {
-                                warn!("'{}' should contain valid XML", include.file_path.display());
-                                continue;
-                            }
-                            return Err(err);
-                        }
-                    };
+                    // A file that is there and fails to be parsed is an error, and so is a file
+                    // that it includes that is missing, `ignore_missing` or not, as they are to
+                    // dbus-broker.
+                    let mut included = Document::parse_file(&text, &file_path, ancestors)?;
                     doc.busconfig.append(&mut included.busconfig);
                 }
                 _ => doc.busconfig.push(el),
@@ -584,6 +558,36 @@ fn rules_of(elements: Vec<RuleElement>) -> Result<Vec<Rule>> {
         .into_iter()
         .filter_map(|element| element.into_rule().transpose())
         .collect()
+}
+
+/// The canonical path and the text of the file at `file_path`, which an `<include>` names, or
+/// `None`, with a warning, if it is one of `ancestors`, the files that are being read on the way to
+/// the `<include>`.
+fn read_include(file_path: &Path, ancestors: &[PathBuf]) -> io::Result<Option<(PathBuf, String)>> {
+    let file_path = file_path.canonicalize()?;
+    if ancestors.contains(&file_path) {
+        warn!(
+            "ignoring '<include>{}</include>': the file is being read already, so including it \
+             again would never end",
+            file_path.display()
+        );
+
+        return Ok(None);
+    }
+    // The file may go away once its path is resolved, so this may find it missing as well.
+    let text = read_to_string(&file_path)?;
+
+    Ok(Some((file_path, text)))
+}
+
+/// Whether `error`, that of a file or a directory that fails to be read, says that it is missing,
+/// as dbus-broker has it: that it isn't there, or a directory on its path isn't, or that a file is
+/// where a directory should be.
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 fn resolve_include_path(base_path: impl AsRef<Path>, include_path: impl AsRef<Path>) -> PathBuf {
