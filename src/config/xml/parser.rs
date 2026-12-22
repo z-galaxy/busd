@@ -454,7 +454,7 @@ fn ignorable(input: &mut Input<'_>) -> PResult<()> {
             cdata.verify(|text: &str| is_blank(text)).void(),
         )),
         [b'&', ..] => reference.verify(|c| is_whitespace(*c)).void(),
-        _ => whitespace1.void(),
+        _ => whitespace1,
     };
 
     repeat(0.., part).parse_next(input)
@@ -726,14 +726,15 @@ fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
     .parse_next(input)
 }
 
+/// Whitespace, of one character at least.
+fn whitespace1(input: &mut Input<'_>) -> PResult<()> {
+    // This is faster than `take_while(1.., is_whitespace)`, which the compiler doesn't inline.
+    (one_of(is_whitespace), whitespace).void().parse_next(input)
+}
+
 /// Whitespace, if any.
 fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(0.., is_whitespace).parse_next(input)
-}
-
-/// Whitespace, of one character at least.
-fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
-    take_while(1.., is_whitespace).parse_next(input)
 }
 
 /// The value of an attribute, in quotes, with its references resolved and each of its whitespace
