@@ -39,7 +39,7 @@ use winnow::{
     ascii::Caseless,
     combinator::{alt, delimited, opt, preceded},
     error::ParserError,
-    stream::{LocatingSlice, Location, Stateful, Stream},
+    stream::{AsChar, LocatingSlice, Location, Stateful, Stream},
     token::{any, take_till, take_until, take_while},
     Parser,
 };
@@ -60,22 +60,38 @@ pub(super) fn parse(text: &str) -> Result<(Document, Vec<String>)> {
         Cow::Borrowed(text)
     };
     let mut input = Input {
-        input: LocatingSlice::new(&text),
-        state: Vec::new(),
+        input: LocatingSlice::new(text.as_bytes()),
+        state: State {
+            document: &text,
+            warnings: Vec::new(),
+        },
     };
     let busconfig = busconfig(&mut input).map_err(|error| Error::msg(error.message_in(&text)))?;
     let document = Document {
         busconfig,
         file_path: None,
     };
-    let warnings = input.state.iter().map(|warning| warning.message_in(&text));
+    let warnings = input.state.warnings.iter();
 
-    Ok((document, warnings.collect()))
+    Ok((
+        document,
+        warnings.map(|warning| warning.message_in(&text)).collect(),
+    ))
 }
 
-/// The text of a document, which knows the offset of each of its parts, for errors, and the
-/// warnings about what has been read of it.
-type Input<'i> = Stateful<LocatingSlice<&'i str>, Vec<ParseError>>;
+/// The bytes of a document, which know the offset of each of its parts, for errors, and what the
+/// parsers share.
+type Input<'i> = Stateful<LocatingSlice<&'i [u8]>, State<'i>>;
+
+/// What the parsers share.
+#[derive(Debug)]
+struct State<'i> {
+    /// The string whose bytes are the input: the document without a BOM, its line ends folded.
+    /// `text_of` slices names, values and text out of it by their offsets in the input.
+    document: &'i str,
+    /// The warnings about what has been read of it.
+    warnings: Vec<ParseError>,
+}
 
 /// The result of a parser, which fails with a [`ParseError`].
 type PResult<O> = Result<O, ParseError>;
@@ -514,17 +530,19 @@ enum Token<'i> {
 fn token<'i>(input: &mut Input<'i>) -> PResult<Token<'i>> {
     if input.is_empty() {
         Ok(Token::End)
-    } else if !input.starts_with('<') {
-        take_till(1.., '<').map(Token::Text).parse_next(input)
-    } else if input.starts_with("</") {
+    } else if !input.starts_with(b"<") {
+        text_of(take_till(1.., b'<'))
+            .map(Token::Text)
+            .parse_next(input)
+    } else if input.starts_with(b"</") {
         end_tag(input).map(Token::EndTag)
-    } else if input.starts_with("<!--") {
+    } else if input.starts_with(b"<!--") {
         enclosed(input, "<!--", "-->", "comment").map(|_| Token::Ignored)
-    } else if input.starts_with("<![CDATA[") {
+    } else if input.starts_with(b"<![CDATA[") {
         enclosed(input, "<![CDATA[", "]]>", "CDATA section").map(Token::Cdata)
-    } else if input.starts_with("<?") {
+    } else if input.starts_with(b"<?") {
         enclosed(input, "<?", "?>", "processing instruction").map(|_| Token::Ignored)
-    } else if input.starts_with("<!") {
+    } else if input.starts_with(b"<!") {
         doctype(input).map(|()| Token::Ignored)
     } else {
         start_tag(input).map(Token::StartTag)
@@ -542,20 +560,20 @@ fn doctype(input: &mut Input<'_>) -> PResult<()> {
     let unterminated = |_: ParseError| ParseError::new("unterminated doctype", offset);
     let mut in_subset = false;
     loop {
-        if in_subset && input.starts_with("<!--") {
+        if in_subset && input.starts_with(b"<!--") {
             enclosed(input, "<!--", "-->", "comment")?;
-        } else if in_subset && input.starts_with("<?") {
+        } else if in_subset && input.starts_with(b"<?") {
             enclosed(input, "<?", "?>", "processing instruction")?;
         } else {
             match any.parse_next(input).map_err(unterminated)? {
-                quote @ ('"' | '\'') => {
+                quote @ (b'"' | b'\'') => {
                     (take_until(0.., quote), any)
                         .parse_next(input)
                         .map_err(unterminated)?;
                 }
-                '[' => in_subset = true,
-                ']' => in_subset = false,
-                '>' if !in_subset => return Ok(()),
+                b'[' => in_subset = true,
+                b']' => in_subset = false,
+                b'>' if !in_subset => return Ok(()),
                 _ => (),
             }
         }
@@ -570,15 +588,16 @@ fn enclosed<'i>(
     close: &'static str,
     what: &str,
 ) -> PResult<&'i str> {
+    let offset = input.current_token_start();
+    let rest = &input.state.document[offset + open.len()..];
     // `str::find` skips ahead to `close`, where `take_until` would compare it with what stands at
     // every offset, which makes long comments slow to read.
-    let Some(len) = input[open.len()..].find(close) else {
-        let offset = input.current_token_start();
+    let Some(len) = rest.find(close) else {
         return Err(ParseError::new(format!("unterminated {what}"), offset));
     };
-    let enclosed = input.next_slice(open.len() + len + close.len());
+    input.next_slice(open.len() + len + close.len());
 
-    Ok(&enclosed[open.len()..open.len() + len])
+    Ok(&rest[..len])
 }
 
 /// The start tag of an element, such as `<allow own="org.example">`, or `<allow … />` for an
@@ -610,11 +629,11 @@ impl Tag<'_> {
 /// A start tag, from its `<` on.
 fn start_tag<'i>(input: &mut Input<'i>) -> PResult<Tag<'i>> {
     let offset = input.current_token_start();
-    let name = preceded('<', xml_name).parse_next(input)?;
+    let name = preceded(b'<', xml_name).parse_next(input)?;
     let attributes = attributes(input)?;
-    let self_closing = preceded(whitespace, alt(("/>".value(true), '>'.value(false))))
+    let self_closing = preceded(whitespace, alt(("/>".value(true), b'>'.value(false))))
         .parse_next(input)
-        .map_err(|_| {
+        .map_err(|_: ParseError| {
             ParseError::new(
                 format!("malformed start tag of `<{name}>`"),
                 input.current_token_start(),
@@ -631,7 +650,7 @@ fn start_tag<'i>(input: &mut Input<'i>) -> PResult<Tag<'i>> {
 
 /// An end tag, such as `</policy>`, from its `<` on: the name of its element.
 fn end_tag<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    delimited("</", xml_name, (whitespace, '>')).parse_next(input)
+    delimited("</", xml_name, (whitespace, b'>')).parse_next(input)
 }
 
 /// An attribute of a start tag.
@@ -673,13 +692,14 @@ fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
     while let Some((name, span)) =
         opt(preceded(whitespace1, xml_name.with_span())).parse_next(input)?
     {
-        let malformed = |_| ParseError::new(format!("malformed attribute `{name}`"), span.start);
-        (whitespace, '=', whitespace)
+        let malformed =
+            |_: ParseError| ParseError::new(format!("malformed attribute `{name}`"), span.start);
+        (whitespace, b'=', whitespace)
             .parse_next(input)
             .map_err(malformed)?;
         let (raw, value_span) = alt((
-            delimited('"', take_until(0.., '"').with_span(), '"'),
-            delimited('\'', take_until(0.., '\'').with_span(), '\''),
+            delimited(b'"', text_of(take_until(0.., b'"')).with_span(), b'"'),
+            delimited(b'\'', text_of(take_until(0.., b'\'')).with_span(), b'\''),
         ))
         .parse_next(input)
         .map_err(malformed)?;
@@ -704,19 +724,19 @@ fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
 /// The name of an element or an attribute: all that stands up to a delimiter. Names are only ever
 /// compared with those of the configuration, so they aren't checked against the grammar of XML.
 fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., |c| {
-        !is_whitespace(c) && !matches!(c, '=' | '/' | '>' | '<')
-    })
+    text_of(take_while(1.., |b| {
+        !is_whitespace(b) && !matches!(b, b'=' | b'/' | b'>' | b'<')
+    }))
     .parse_next(input)
 }
 
 /// Whitespace, if any.
-fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
+fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(0.., is_whitespace).parse_next(input)
 }
 
 /// Whitespace, of one character at least.
-fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
+fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(1.., is_whitespace).parse_next(input)
 }
 
@@ -820,6 +840,22 @@ fn reference(rest: &str) -> Result<(char, usize), String> {
     Ok((c, len + 2))
 }
 
+/// The part of the document that `parser` reads, as text.
+///
+/// Both of its ends must be character boundaries, as those next to ASCII characters are, or this
+/// panics.
+fn text_of<'i, O>(
+    parser: impl Parser<Input<'i>, O, ParseError>,
+) -> impl Parser<Input<'i>, &'i str, ParseError> {
+    let mut parser = parser.span();
+
+    move |input: &mut Input<'i>| {
+        let span = parser.parse_next(input)?;
+
+        Ok(&input.state.document[span])
+    }
+}
+
 /// Whether `c` is a character that an XML 1.0 document may hold.
 fn is_char(c: char) -> bool {
     matches!(
@@ -852,8 +888,8 @@ fn boolean(value: &str) -> Result<bool, &'static str> {
 }
 
 /// Whether `c` is whitespace, as XML has it.
-fn is_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+fn is_whitespace(c: impl AsChar) -> bool {
+    matches!(c.as_char(), ' ' | '\t' | '\n' | '\r')
 }
 
 /// The type of messages that `value` names: `*` for any. On failure, what it expects.
@@ -898,7 +934,7 @@ fn unterminated_element(name: &str, offset: usize) -> ParseError {
 
 /// Adds `message`, about what stands at `offset` in the document, to the warnings of `input`.
 fn warn(input: &mut Input<'_>, message: impl Into<Cow<'static, str>>, offset: usize) {
-    input.state.push(ParseError::new(message, offset));
+    input.state.warnings.push(ParseError::new(message, offset));
 }
 
 /// What a document has wrong, and where.
