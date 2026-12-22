@@ -12,8 +12,7 @@ use crate::config::{
 };
 
 /// What surrounds the root element is skipped, but for text before it other than whitespace. The
-/// root's attributes are parsed, and then ignored, and its name and whatever follows it are left
-/// unchecked.
+/// root's attributes are parsed, and then ignored, and whatever follows it is left unchecked.
 #[test]
 fn the_root_element_is_read_whatever_surrounds_it() {
     let fork = Config {
@@ -41,10 +40,7 @@ fn the_root_element_is_read_whatever_surrounds_it() {
         // The XML declaration is skipped unchecked, as any processing instruction is.
         r#"<?xml version="2.0"?><busconfig><fork/></busconfig>"#,
         "<busconfig><fork/></busconfig >",
-        // The name of the root element is not checked, and its attributes are ignored once
-        // parsed. dbus-daemon requires `<busconfig>`.
-        "<foo><fork/></foo>",
-        "<bus'config><fork/></bus'config>",
+        // The attributes of the root element are ignored once parsed.
         r#"<busconfig foo="bar"><fork/></busconfig>"#,
         // Whatever follows the root element is ignored.
         "<busconfig><fork/></busconfig><busconfig><syslog/></busconfig>",
@@ -54,6 +50,26 @@ fn the_root_element_is_read_whatever_surrounds_it() {
         assert_eq!(parse(document), fork, "{document:?}");
     }
     assert_eq!(parse("<busconfig/>"), Config::default());
+}
+
+/// A root element other than `<busconfig>` is ignored with all that it holds, as dbus-broker
+/// ignores it, though its tags must still nest. dbus-daemon rejects it.
+#[test]
+fn a_root_element_of_another_name_is_ignored() {
+    for (document, name) in [
+        ("<foo><fork/></foo>", "foo"),
+        ("<foo><busconfig><fork/></busconfig></foo>", "foo"),
+        ("<BusConfig>a & b</BusConfig>", "BusConfig"),
+        ("<x:busconfig/>", "x:busconfig"),
+        ("<bus'config/>", "bus'config"),
+    ] {
+        assert_ignores(
+            document,
+            &format!("unexpected root element `<{name}>` ignored at line 1, column 1"),
+            Config::default(),
+        );
+    }
+    assert_fails("<foo><fork></foo>");
 }
 
 #[test]
@@ -74,90 +90,110 @@ fn a_document_without_a_well_formed_root_element_is_rejected() {
     }
 }
 
-/// Elements that busd takes no value from have their content ignored, whatever it is. dbus-daemon
-/// reads the mechanism of `<auth>` and the number of `<limit>`, which must have a name, rejects
-/// text in the elements that hold nothing, such as `<fork/>` and `<allow_anonymous/>`, and rejects
-/// child elements in any of them.
+/// Elements that take no content have what they hold ignored, whatever it is, with one warning, and
+/// so does a rule. dbus-daemon rejects it.
 #[test]
-fn the_content_of_elements_without_values_is_ignored() {
-    for (content, expected) in [
-        (
-            "<allow_anonymous>yes</allow_anonymous><auth>EXTERNAL</auth>",
-            Config::default(),
-        ),
-        ("<auth><x/></auth>", Config::default()),
-        (
-            r#"<limit name="max_incoming_bytes">1000</limit><limit>1</limit><limit name="x"/>"#,
-            Config::default(),
-        ),
-        (
-            "<fork>yes</fork>",
-            Config {
-                fork: true,
-                ..Default::default()
-            },
-        ),
-        // Its text is left unchecked, references included.
-        (
-            "<fork>a & b &foo;</fork>",
-            Config {
-                fork: true,
-                ..Default::default()
-            },
-        ),
-        (
-            r#"<keep_umask foo="bar"/>"#,
-            Config {
-                keep_umask: true,
-                ..Default::default()
-            },
-        ),
-        // The `<keep_umask/>` inside `<syslog>` is no element of `<busconfig>`.
-        (
-            "<syslog><keep_umask/></syslog>",
-            Config {
-                syslog: true,
-                ..Default::default()
-            },
-        ),
-    ] {
-        assert_eq!(parse(&busconfig(content)), expected, "{content:?}");
-    }
+fn the_content_of_elements_that_take_none_is_ignored() {
+    let fork = Config {
+        fork: true,
+        ..Default::default()
+    };
+    let syslog = Config {
+        syslog: true,
+        ..Default::default()
+    };
     let deep = format!(
         "<syslog>{}{}</syslog>",
         "<a>".repeat(2000),
         "</a>".repeat(2000)
     );
-    assert_eq!(
-        parse(&busconfig(&deep)),
-        Config {
-            syslog: true,
-            ..Default::default()
-        }
-    );
+    for (content, name, expected) in [
+        ("<fork>yes</fork>", "fork", &fork),
+        // Its text is left unchecked, references included.
+        ("<fork>a & b<!-- c -->&foo;</fork>", "fork", &fork),
+        ("<fork><![CDATA[yes]]></fork>", "fork", &fork),
+        // A CDATA section holds no references.
+        ("<fork><![CDATA[&#10;]]></fork>", "fork", &fork),
+        // The `<keep_umask/>` inside `<syslog>` is no element of `<busconfig>`.
+        ("<syslog>a<keep_umask/>b</syslog>", "syslog", &syslog),
+        (&deep, "syslog", &syslog),
+        (
+            "<allow_anonymous>yes</allow_anonymous>",
+            "allow_anonymous",
+            &Config::default(),
+        ),
+        (
+            r#"<policy context="default"><allow own="x">yes</allow></policy>"#,
+            "allow",
+            &Config {
+                policies: vec![allow_own(Name::Exact("x".into()))],
+                ..Default::default()
+            },
+        ),
+    ] {
+        let document = busconfig(content);
+        let column = 1 + document.find(&format!("<{name}")).unwrap();
+        assert_ignores(
+            &document,
+            &format!("unexpected content of `<{name}>` ignored at line 1, column {column}"),
+            expected.clone(),
+        );
+    }
+    for content in [
+        "<fork/>",
+        "<fork></fork>",
+        "<fork> \n<!-- c --><![CDATA[ ]]><?pi?></fork>",
+        "<fork>&#10;</fork>",
+        "<fork>\t&#x20;&#13; </fork>",
+        r#"<fork foo="bar"/>"#,
+    ] {
+        assert_eq!(parse(&busconfig(content)), fork, "{content:?}");
+    }
+
     for content in ["<fork><a></b></fork>", "<fork><a>", "<fork><!-- c </fork>"] {
         assert_fails(&busconfig(content));
     }
 }
 
+/// busd makes no use of the mechanism of `<auth>` and the number of `<limit>`, and leaves them
+/// unread. dbus-daemon checks them.
 #[test]
-fn unknown_elements_and_text_in_busconfig_are_rejected() {
+fn the_content_of_auth_and_limit_is_skipped() {
     for content in [
-        "<foo/>",
-        "<Fork/>",
-        "<keep-umask/>",
-        // dbus-daemon supports these.
-        r#"<apparmor mode="enabled"/>"#,
-        r#"<selinux><associate own="org.example" context="c"/></selinux>"#,
-        "hello",
-        "<![CDATA[hello]]>",
-        "&#65;",
-        // Malformed markup, rather than a comment, a CDATA section or a declaration.
-        "<!- c -->",
-        "<![CDATA [x]]>",
-        "<!ELEMENT fork ANY>",
+        "<auth>EXTERNAL</auth>",
+        "<auth><x/>a & b</auth>",
+        r#"<limit name="max_incoming_bytes">1000</limit>"#,
+        r#"<limit>1</limit><limit name="x"/>"#,
     ] {
-        assert_fails(&busconfig(content));
+        assert_eq!(parse(&busconfig(content)), Config::default(), "{content:?}");
+    }
+}
+
+/// What `<busconfig>` doesn't take is ignored, elements with all that they hold, as dbus-broker
+/// ignores it. dbus-daemon rejects it.
+#[test]
+fn unknown_elements_and_text_in_busconfig_are_ignored() {
+    for (content, warning) in [
+        ("<foo/>", "element `<foo>`"),
+        ("<foo><syslog/>a & b</foo>", "element `<foo>`"),
+        ("<Syslog/>", "element `<Syslog>`"),
+        ("<keep-umask/>", "element `<keep-umask>`"),
+        ("<x:syslog/>", "element `<x:syslog>`"),
+        // Known ones, where they don't belong.
+        ("<busconfig><syslog/></busconfig>", "element `<busconfig>`"),
+        (r#"<allow own="x"/>"#, "element `<allow>`"),
+        ("hello", "text"),
+        ("<![CDATA[hello]]>", "text"),
+        ("&#65;", "text"),
+    ] {
+        assert_ignores(
+            &busconfig(&format!("{content}<fork/>")),
+            &format!("unexpected {warning} in `<busconfig>` ignored at line 1, column 12"),
+            Config {
+                fork: true,
+                ..Default::default()
+            },
+        );
     }
     for content in [
         " \n\t",
@@ -167,6 +203,37 @@ fn unknown_elements_and_text_in_busconfig_are_rejected() {
         "<?pi x?>",
     ] {
         assert_eq!(parse(&busconfig(content)), Config::default(), "{content:?}");
+    }
+
+    for content in [
+        "a & b",
+        "&foo;",
+        // Malformed markup, rather than a comment, a CDATA section or a declaration.
+        "<!- c -->",
+        "<![CDATA [x]]>",
+        "<!ELEMENT fork ANY>",
+        "<foo><a></foo>",
+    ] {
+        assert_fails(&busconfig(content));
+    }
+}
+
+/// The security modules of the kernel that dbus-daemon and dbus-broker let the configuration set
+/// up, which busd doesn't support: rather than ignore that, it fails.
+#[test]
+fn apparmor_and_selinux_are_rejected() {
+    for (content, name) in [
+        (r#"<apparmor mode="enabled"/>"#, "apparmor"),
+        (
+            r#"<selinux><associate own="org.example" context="c"/></selinux>"#,
+            "selinux",
+        ),
+    ] {
+        let error = Config::parse(&busconfig(content)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("`<{name}>` is not supported at line 1, column 12"),
+        );
     }
 }
 
@@ -223,9 +290,28 @@ fn malformed_element_text_is_rejected() {
         "&#x110000;",
         "&#+65;",
         "&#X41;",
-        "a<b/>c",
     ] {
         assert_fails(&busconfig(&format!("<user>{text}</user>")));
+    }
+}
+
+/// An element in the text of another one is ignored, with all that it holds, and leaves the text
+/// around it as it is.
+#[test]
+fn elements_in_text_are_ignored() {
+    for (text, expected) in [
+        ("a<b/>c", "ac"),
+        ("a<b>x</b>c", "ac"),
+        ("a<b><user>x</user></b>", "a"),
+    ] {
+        assert_ignores(
+            &busconfig(&format!("<user>{text}</user>")),
+            "unexpected element `<b>` in `<user>` ignored at line 1, column 19",
+            Config {
+                user: Some(expected.into()),
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -249,9 +335,17 @@ fn documents_are_read_as_xml_1_0_whatever_version_they_name() {
         .policies,
         [allow_own(Name::Exact("a\u{2028}b".into()))],
     );
-    for content in ["\u{2028}<fork/>", "<fork/>\u{85}", "<user>&#1;</user>"] {
-        assert_fails(&xml_1_1(content));
+    for content in ["\u{2028}<fork/>", "\u{85}<fork/>"] {
+        assert_ignores(
+            &xml_1_1(content),
+            "unexpected text in `<busconfig>` ignored at line 1, column 33",
+            Config {
+                fork: true,
+                ..Default::default()
+            },
+        );
     }
+    assert_fails(&xml_1_1("<user>&#1;</user>"));
 }
 
 /// Each element of text gives its value as it stands, empty if it has none, but for `<type>`,
@@ -337,7 +431,6 @@ fn elements_of_text_take_their_text() {
         // An address is never empty, and has no spaces. dbus-daemon doesn't trim either.
         "<listen/>",
         "<listen>  unix:path=/tmp/x  </listen>",
-        "<listen><a/>unix:path=/tmp/x</listen>",
         "<type/>",
         "<type> system </type>",
         "<type>System</type>",
@@ -489,7 +582,8 @@ fn typed_attribute_values() {
     }
 }
 
-/// A policy holds `<allow>` and `<deny>` rules alone, whose own content is ignored.
+/// A policy holds `<allow>` and `<deny>` rules alone. Anything else in it is ignored, as
+/// dbus-broker ignores it. dbus-daemon rejects it.
 #[test]
 fn policies_hold_rules_alone() {
     for (rules, expected) in [
@@ -497,14 +591,6 @@ fn policies_hold_rules_alone() {
         (" \n<!-- c --><![CDATA[ ]]><?pi?>&#32;", vec![]),
         (
             r#"<!-- c --><allow own="x"/><!-- c -->"#,
-            vec![own(Access::Allow, "x")],
-        ),
-        (
-            r#"<allow own="x">text</allow>"#,
-            vec![own(Access::Allow, "x")],
-        ),
-        (
-            r#"<allow own="x"><deny own="y"/></allow>"#,
             vec![own(Access::Allow, "x")],
         ),
         (
@@ -523,15 +609,27 @@ fn policies_hold_rules_alone() {
         [Policy::DefaultContext(vec![])]
     );
 
-    for rules in [
-        "hello",
-        "&#65;",
-        "<![CDATA[x]]>",
-        "<foo/>",
-        r#"<policy user="x"/>"#,
-        r#"<Allow own="x"/>"#,
+    for (content, warning) in [
+        ("hello", "text"),
+        ("&#65;", "text"),
+        ("<![CDATA[x]]>", "text"),
+        ("<foo/>", "element `<foo>`"),
+        (
+            r#"<policy user="x"><allow own="y"/></policy>"#,
+            "element `<policy>`",
+        ),
+        (r#"<Allow own="x"/>"#, "element `<Allow>`"),
+        // Only an error as an element of `<busconfig>`, where it means something.
+        ("<selinux/>", "element `<selinux>`"),
     ] {
-        assert_fails(&policy(rules));
+        assert_ignores(
+            &policy(&format!(r#"{content}<allow own="x"/>"#)),
+            &format!("unexpected {warning} in `<policy>` ignored at line 1, column 38"),
+            Config {
+                policies: vec![allow_own(Name::Exact("x".into()))],
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -564,8 +662,6 @@ fn the_content_of_at_console_policies_is_skipped() {
 #[test]
 fn names_are_taken_whole_and_attributes_apart() {
     for document in [
-        // `x:fork` is no element of `<busconfig>`.
-        busconfig("<x:fork/>"),
         policy(r#"<allow send_destination="a" x:send_interface="b"/>"#),
         policy(r#"<allow own="x" x:own="y"/>"#),
         busconfig(r#"<fork xmlns:x="urn:x"/>"#),
@@ -595,20 +691,16 @@ fn the_start_tags_of_ignored_elements_are_checked() {
         r#"<keep_umask foo"bar"/>"#,
         r#"<user foo="&#0;">alice</user>"#,
         r#"<policy context="default"><allow own="x"><foo a="&b;"/></allow></policy>"#,
+        r#"<foo a="b" a="c"/>"#,
     ] {
         assert_fails(&busconfig(content));
     }
 }
 
-/// XML parsing errors give a line and a column, counted once line ends are folded. For text where
-/// only whitespace may stand, they point at its first character that isn't whitespace.
+/// Errors give a line and a column, counted once line ends are folded.
 #[test]
 fn errors_say_where_they_are() {
     for (document, expected) in [
-        (
-            "<busconfig>\n  stray</busconfig>",
-            "text in `<busconfig>` at line 2, column 3",
-        ),
         (
             "<?xml version=\"1.0\"?>\n\t stray<busconfig/>",
             "content before the root element at line 2, column 3",
@@ -618,16 +710,8 @@ fn errors_say_where_they_are() {
             "content before the root element at line 2, column 7",
         ),
         (
-            "<busconfig>&#32;stray&#32;</busconfig>",
-            "text in `<busconfig>` at line 1, column 17",
-        ),
-        (
-            "<busconfig>\r\n<policy context=\"default\">\r\n  stray</policy>\r\n</busconfig>",
-            "text in `<policy>` at line 3, column 3",
-        ),
-        (
-            "<busconfig>\n  <![CDATA[stray]]></busconfig>",
-            "text in `<busconfig>` at line 2, column 3",
+            "<busconfig>\r\n<policy context=\"default\">\r\n  &foo;</policy>\r\n</busconfig>",
+            "unknown entity `&foo;` at line 3, column 3",
         ),
         (
             "<busconfig>\n  <fork>\n</busconfig>",
@@ -656,6 +740,51 @@ fn errors_say_where_they_are() {
             panic!("{document:?} should fail to parse");
         };
         assert_eq!(error.to_string(), expected, "{document:?}");
+    }
+}
+
+/// Warnings give a line and a column, as errors do. For text where only whitespace may stand, they
+/// point past the whitespace that it starts with.
+#[test]
+fn warnings_say_where_they_are() {
+    for (document, expected) in [
+        (
+            "<busconfig>\n  stray</busconfig>",
+            &["unexpected text in `<busconfig>` ignored at line 2, column 3"][..],
+        ),
+        (
+            "<busconfig>\r\n<policy context=\"default\">\r\n  stray</policy>\r\n</busconfig>",
+            &["unexpected text in `<policy>` ignored at line 3, column 3"],
+        ),
+        (
+            "<busconfig>&#32;stray&#32;</busconfig>",
+            &["unexpected text in `<busconfig>` ignored at line 1, column 17"],
+        ),
+        (
+            "<busconfig>\n  <![CDATA[stray]]></busconfig>",
+            &["unexpected text in `<busconfig>` ignored at line 2, column 3"],
+        ),
+        (
+            "<busconfig>\n<user>ünï <foo/></user></busconfig>",
+            &["unexpected element `<foo>` in `<user>` ignored at line 2, column 11"],
+        ),
+        (
+            "<busconfig>\n\t<fork>\nyes</fork></busconfig>",
+            &["unexpected content of `<fork>` ignored at line 2, column 2"],
+        ),
+        // Each part that is ignored has a warning of its own.
+        (
+            "<busconfig>a<foo/>\n<fork>b</fork>c</busconfig>",
+            &[
+                "unexpected text in `<busconfig>` ignored at line 1, column 12",
+                "unexpected element `<foo>` in `<busconfig>` ignored at line 1, column 13",
+                "unexpected content of `<fork>` ignored at line 2, column 1",
+                "unexpected text in `<busconfig>` ignored at line 2, column 15",
+            ],
+        ),
+    ] {
+        let (_, warnings) = parse_with_warnings(document);
+        assert_eq!(warnings, expected, "{document:?}");
     }
 }
 

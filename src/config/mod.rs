@@ -148,7 +148,7 @@ impl TryFrom<Document> for Config {
 
 impl Config {
     pub fn parse(s: &str) -> Result<Self> {
-        // TODO: validate that our DOCTYPE and root element are correct
+        // TODO: validate that our DOCTYPE is correct
         Document::from_str(s)?.try_into()
     }
 

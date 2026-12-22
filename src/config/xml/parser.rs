@@ -16,13 +16,19 @@
 //! NEL (U+0085) and U+2028, which XML 1.1 takes for line ends, are characters like any other, and
 //! a character reference may stand for no character that XML 1.0 leaves out, such as `&#1;`.
 //!
-//! It is lenient where the configuration is unambiguous all the same: the root element may have
-//! any name, and whatever follows it is ignored; the XML declaration is skipped unchecked, as any
-//! processing instruction is; names are read up to the next delimiter, unchecked against the
-//! grammar of XML; characters that XML leaves out, such as U+0001, are taken as they stand, as only
-//! those that references stand for are checked; an attribute value may hold a `<`; and the content
-//! of the elements that the configuration takes no value from is skipped, its text unchecked, and
-//! its elements checked no further than their tags, which must nest.
+//! As dbus-broker does, busd ignores what the configuration doesn't take, with a warning: unknown
+//! or misplaced elements, along with all that they hold, and misplaced text. The bus makes no use
+//! of `<auth>` and `<limit>`, so busd skips them without checking what they say. It still fails on
+//! invalid or conflicting attributes, on an `<apparmor>` or a `<selinux>`, which it doesn't
+//! support, on a `<type>` that it doesn't know, and on an `<include>` that names no file.
+//!
+//! It is lenient about the XML too, where the configuration is unambiguous all the same: whatever
+//! follows the root element is ignored; the XML declaration is skipped unchecked, as any processing
+//! instruction is; names are read up to the next delimiter, unchecked against the grammar of XML;
+//! characters that XML leaves out, such as U+0001, are taken as they stand, as only those that
+//! references stand for are checked; an attribute value may hold a `<`; and the content of the
+//! elements that are ignored or that take none is skipped, its text unchecked, and its elements
+//! checked no further than their tags, which must nest.
 
 use std::borrow::Cow;
 
@@ -72,10 +78,11 @@ type Input<'i> = Stateful<LocatingSlice<&'i str>, Vec<ParseError>>;
 /// The result of a parser, which fails with a [`ParseError`].
 type PResult<O> = Result<O, ParseError>;
 
-/// The elements of the root element of the document, whatever its name: all that the document
+/// The elements of the `<busconfig>` of the document, its root element: all that the document
 /// holds, but for what may stand before it, which is skipped (the XML declaration, a doctype,
 /// comments, processing instructions and whitespace, which references and CDATA sections may stand
-/// for too), and whatever follows it, which is ignored.
+/// for too), and whatever follows it, which is ignored. A root element of any other name is ignored
+/// too, with all that it holds.
 fn busconfig(input: &mut Input<'_>) -> PResult<Vec<Element>> {
     let before_root = |offset| ParseError::new("content before the root element", offset);
     let root = loop {
@@ -91,51 +98,67 @@ fn busconfig(input: &mut Input<'_>) -> PResult<Vec<Element>> {
         }
     };
 
-    elements(input, &root, |input, tag| element(input, tag).map(Some))
+    if root.name != "busconfig" {
+        let message = format!("unexpected root element `<{}>` ignored", root.name);
+        warn(input, message, root.offset);
+        skip(input, &root)?;
+
+        return Ok(Vec::new());
+    }
+
+    elements(input, &root, element)
 }
 
 /// The elements in the element whose start tag is `tag`, read through its end tag. `element` reads
-/// each from its start tag on, and gives `None` for one to leave out. Between them, whitespace may
-/// stand, which references and CDATA sections may stand for too. Comments and processing
-/// instructions are skipped, and other text is an error.
+/// each from its start tag on, given `tag` too, and gives `None` for one that is ignored. Between
+/// them, whitespace may stand, which references and CDATA sections may stand for too. Comments and
+/// processing instructions are skipped, and other text is ignored.
 fn elements<'i, T>(
     input: &mut Input<'i>,
     tag: &Tag<'i>,
-    mut element: impl FnMut(&mut Input<'i>, Tag<'i>) -> PResult<Option<T>>,
+    element: impl Fn(&mut Input<'i>, &Tag<'i>, Tag<'i>) -> PResult<Option<T>>,
 ) -> PResult<Vec<T>> {
     let mut elements = Vec::new();
     if tag.self_closing {
         return Ok(elements);
     }
-    let text_in_element = |offset| ParseError::new(format!("text in `<{}>`", tag.name), offset);
+    let ignored_text = || format!("unexpected text in `<{}>` ignored", tag.name);
     loop {
         let offset = input.current_token_start();
         match token(input)? {
             Token::Text(text) | Token::Cdata(text) if is_blank(text) => (),
             Token::Text(raw) if is_blank(&character_data(raw, offset)?) => (),
             Token::Ignored => (),
-            Token::StartTag(child) => elements.extend(element(input, child)?),
+            Token::StartTag(child) => elements.extend(element(input, tag, child)?),
             Token::EndTag(name) => {
                 tag.end(name, offset)?;
 
                 return Ok(elements);
             }
-            Token::Text(raw) => return Err(text_in_element(past_whitespace(raw, offset))),
-            Token::Cdata(_) => return Err(text_in_element(offset)),
+            Token::Text(raw) => warn(input, ignored_text(), past_whitespace(raw, offset)),
+            Token::Cdata(_) => warn(input, ignored_text(), offset),
             Token::End => return Err(tag.unterminated(offset)),
         }
     }
 }
 
-/// The element of `<busconfig>` whose start tag is `tag`, read through its end tag.
-fn element<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<Element> {
-    if let Some(element) = element_without_value(tag.name) {
-        skip(input, &tag)?;
+/// The element whose start tag is `tag`, of the `<busconfig>` whose start tag is `busconfig`, read
+/// through its end tag, or `None` if it is ignored.
+fn element<'i>(
+    input: &mut Input<'i>,
+    busconfig: &Tag<'i>,
+    tag: Tag<'i>,
+) -> PResult<Option<Element>> {
+    if let Some(element) = element_without_content(tag.name) {
+        no_content(input, &tag)?;
 
-        return Ok(element);
+        return Ok(Some(element));
     }
 
-    match tag.name {
+    let element = match tag.name {
+        // The bus makes no use of these two, whatever they hold.
+        "auth" => skip(input, &tag).map(|_| Element::Auth),
+        "limit" => skip(input, &tag).map(|_| Element::Limit),
         "include" => include(input, &tag).map(Element::Include),
         "includedir" => text(input, &tag).map(|path| Element::Includedir(path.into())),
         "listen" => text(input, &tag).map(Element::Listen),
@@ -145,22 +168,27 @@ fn element<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<Element> {
         "servicehelper" => text(input, &tag).map(|path| Element::Servicehelper(path.into())),
         "type" => bus_type(input, &tag).map(Element::Type),
         "user" => text(input, &tag).map(Element::User),
-        name => Err(ParseError::new(
-            format!("unknown element `<{name}>` in `<busconfig>`"),
+        // A configuration with either of these counts on the bus to enforce it, which it can't.
+        name @ ("apparmor" | "selinux") => Err(ParseError::new(
+            format!("`<{name}>` is not supported"),
             tag.offset,
         )),
-    }
+        _ => {
+            ignore(input, busconfig, &tag)?;
+
+            return Ok(None);
+        }
+    };
+
+    element.map(Some)
 }
 
-/// The element of `<busconfig>` named `name`, if it is one that takes nothing from its attributes
-/// or its content.
-fn element_without_value(name: &str) -> Option<Element> {
+/// The element of `<busconfig>` named `name`, if it is one that takes no content.
+fn element_without_content(name: &str) -> Option<Element> {
     let element = match name {
         "allow_anonymous" => Element::AllowAnonymous,
-        "auth" => Element::Auth,
         "fork" => Element::Fork,
         "keep_umask" => Element::KeepUmask,
-        "limit" => Element::Limit,
         "standard_session_servicedirs" => Element::StandardSessionServicedirs,
         "standard_system_servicedirs" => Element::StandardSystemServicedirs,
         "syslog" => Element::Syslog,
@@ -239,17 +267,16 @@ fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Policy> {
     Ok(policy)
 }
 
-/// The rule of a `<policy>`, an `<allow>` or a `<deny>`, whose start tag is `tag`, read through its
-/// end tag, or `None` if the rule is left out. Its content is skipped.
-fn rule<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<Option<Rule>> {
+/// The rule, an `<allow>` or a `<deny>`, whose start tag is `tag`, of the `<policy>` whose start
+/// tag is `policy`, read through its end tag, or `None` if it is ignored.
+fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Option<Rule>> {
     let access = match tag.name {
         "allow" => Access::Allow,
         "deny" => Access::Deny,
-        name => {
-            return Err(ParseError::new(
-                format!("unknown element `<{name}>` in `<policy>`"),
-                tag.offset,
-            ));
+        _ => {
+            ignore(input, policy, &tag)?;
+
+            return Ok(None);
         }
     };
     let mut attributes = RuleAttributes::default();
@@ -287,7 +314,7 @@ fn rule<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<Option<Rule>> {
             _ => (),
         }
     }
-    skip(input, &tag)?;
+    no_content(input, &tag)?;
 
     attributes
         .into_rule(access)
@@ -308,7 +335,7 @@ fn bus_type<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<BusType> {
 
 /// The text of the element whose start tag is `tag`, read through its end tag: its character data,
 /// with its references resolved, and the content of its CDATA sections, as it stands. Comments and
-/// processing instructions are left out, and elements are an error.
+/// processing instructions are left out, and elements are ignored.
 fn text<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<String> {
     let mut text = String::new();
     if tag.self_closing {
@@ -325,31 +352,55 @@ fn text<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<String> {
 
                 return Ok(text);
             }
-            Token::StartTag(child) => {
-                return Err(ParseError::new(
-                    format!("element `<{}>` in the text of `<{}>`", child.name, tag.name),
-                    offset,
-                ));
-            }
+            Token::StartTag(child) => ignore(input, tag, &child)?,
             Token::End => return Err(tag.unterminated(offset)),
         }
     }
 }
 
-/// Skips the content of the element whose start tag is `tag`, through its end tag, whatever it
-/// holds.
-fn skip<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<()> {
-    if tag.self_closing {
-        return Ok(());
+/// Reads the element whose start tag is `tag`, which takes no content, through its end tag. What it
+/// holds all the same is ignored.
+fn no_content<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<()> {
+    if skip(input, tag)? {
+        let message = format!("unexpected content of `<{}>` ignored", tag.name);
+        warn(input, message, tag.offset);
     }
+
+    Ok(())
+}
+
+/// Ignores the element whose start tag is `tag`, which the element whose start tag is `parent`
+/// doesn't take: skips it through its end tag.
+fn ignore<'i>(input: &mut Input<'i>, parent: &Tag<'i>, tag: &Tag<'i>) -> PResult<()> {
+    let message = format!(
+        "unexpected element `<{}>` in `<{}>` ignored",
+        tag.name, parent.name,
+    );
+    warn(input, message, tag.offset);
+    skip(input, tag)?;
+
+    Ok(())
+}
+
+/// Skips the content of the element whose start tag is `tag`, through its end tag, whatever it
+/// holds. Returns whether that is more than comments, processing instructions and whitespace, which
+/// references and CDATA sections may stand for too.
+fn skip<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<bool> {
+    if tag.self_closing {
+        return Ok(false);
+    }
+    let mut has_content = false;
     // The elements that are open, the innermost last, in a vector rather than on the stack, so that
     // no document nests them too deep.
     let mut open = vec![tag.name];
     while let Some(&name) = open.last() {
         let offset = input.current_token_start();
         match token(input)? {
-            Token::Text(_) | Token::Cdata(_) | Token::Ignored => (),
+            Token::Text(raw) => has_content |= past_whitespace(raw, 0) < raw.len(),
+            Token::Cdata(text) => has_content |= !is_blank(text),
+            Token::Ignored => (),
             Token::StartTag(child) => {
+                has_content = true;
                 if !child.self_closing {
                     open.push(child.name);
                 }
@@ -364,7 +415,7 @@ fn skip<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<()> {
         }
     }
 
-    Ok(())
+    Ok(has_content)
 }
 
 /// A piece of a document.
