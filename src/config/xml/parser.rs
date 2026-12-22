@@ -842,13 +842,12 @@ fn number(value: &str) -> Result<u64, &'static str> {
         .map_err(|_| "a number from 0 to 18446744073709551615")
 }
 
-/// The boolean of `value`, which whitespace may surround: `true` or `1`, or `false` or `0`. On
-/// failure, what it expects.
+/// The boolean of `value`. On failure, what it expects.
 fn boolean(value: &str) -> Result<bool, &'static str> {
-    match value.trim_matches(is_whitespace) {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err("`true`, `false`, `1` or `0`"),
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err("`true` or `false`"),
     }
 }
 

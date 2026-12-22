@@ -577,8 +577,7 @@ fn malformed_attributes_are_rejected() {
     ));
 }
 
-/// Numbers are trimmed, and booleans take `1` and `0` too, as XML Schema's do, but the other
-/// values are taken exactly. dbus-daemon takes `true` and `false` alone.
+/// Numbers are trimmed, but the other values are taken exactly.
 #[test]
 fn typed_attribute_values() {
     for (attributes, max_fds) in [
@@ -602,10 +601,7 @@ fn typed_attribute_values() {
     }
     for (attribute, broadcast) in [
         (r#"send_broadcast="true""#, true),
-        (r#"send_broadcast=" true ""#, true),
-        (r#"send_broadcast="1""#, true),
         (r#"send_broadcast="false""#, false),
-        (r#"send_broadcast="0""#, false),
     ] {
         let document = policy(&format!("<allow {attribute}/>"));
         let [Policy::DefaultContext(rules)] = &parse(&document).policies[..] else {
@@ -627,7 +623,7 @@ fn typed_attribute_values() {
 #[test]
 fn attributes_with_invalid_values_are_ignored() {
     let number = "a number from 0 to 18446744073709551615";
-    let boolean = "`true`, `false`, `1` or `0`";
+    let boolean = "`true` or `false`";
     let message_type = "`method_call`, `method_return`, `signal`, `error` or `*`";
     for (attribute, value, expected) in [
         ("max_fds", "x", number),
@@ -637,6 +633,9 @@ fn attributes_with_invalid_values_are_ignored() {
         ("min_fds", "", number),
         ("send_broadcast", "yes", boolean),
         ("send_broadcast", "TRUE", boolean),
+        ("send_broadcast", "1", boolean),
+        ("send_broadcast", "0", boolean),
+        ("send_broadcast", " true ", boolean),
         ("send_requested_reply", "False", boolean),
         ("eavesdrop", "", boolean),
         ("send_type", " signal ", message_type),
@@ -835,8 +834,8 @@ fn policies_with_conflicting_or_missing_attributes() {
             &[
                 "invalid value `Default` of `context` on `<policy>` ignored: expected `default` \
                  or `mandatory` at line 1, column 20",
-                "invalid value `x` of `at_console` on `<policy>` ignored: expected `true`, \
-                 `false`, `1` or `0` at line 1, column 38",
+                "invalid value `x` of `at_console` on `<policy>` ignored: expected `true` or \
+                 `false` at line 1, column 38",
                 "unexpected attribute `User` on `<policy>` ignored at line 1, column 53",
                 "malformed element `<policy>` ignored: missing attribute `context`, `user`, \
                  `group` or `at_console` at line 1, column 12",
@@ -902,8 +901,8 @@ fn rules_with_conflicting_or_missing_attributes_are_ignored() {
         ),
         (
             r#"send_broadcast="x""#,
-            "invalid value `x` of `send_broadcast` on `<allow>` ignored: expected `true`, \
-             `false`, `1` or `0`",
+            "invalid value `x` of `send_broadcast` on `<allow>` ignored: expected `true` or \
+             `false`",
         ),
     ] {
         let (config, warnings) = parse_with_warnings(&policy(&format!("<allow {attribute}/>")));
