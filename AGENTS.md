@@ -22,6 +22,10 @@ more — follow the guidelines in [`CONTRIBUTING.md`](CONTRIBUTING.md).
   z-galaxy project, such as zbus or zoter, through `[patch.crates-io]`, until a release of that
   project has what busd needs. Only a release of busd waits for theirs, as `cargo package`
   drops the patch.
+- **Bus behaviour**: where dbus-broker and dbus-daemon differ, such as in what they make of a
+  configuration file, follow dbus-broker's example rather than dbus-daemon's, as a general practice
+  for feature parity, as the plan in the README has it where the specification leaves the
+  behaviour of a bus open.
 
 ## Project Overview
 
