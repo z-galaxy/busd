@@ -36,11 +36,11 @@ use winnow::{
     Parser,
 };
 
-use super::{
-    Document, Element, IncludeElement, IncludeOption, PolicyContext, PolicyElement, RuleAttributes,
-    RuleElement,
+use super::{Document, Element, IncludeElement, IncludeOption, RuleAttributes};
+use crate::{
+    config::{Access, BusType, MessageType, Policy, Rule},
+    warn,
 };
-use crate::config::{BusType, MessageType};
 
 /// The document of `text`, the XML of a configuration file.
 pub(super) fn parse(text: &str) -> Result<Document> {
@@ -89,26 +89,21 @@ fn busconfig(input: &mut Input<'_>) -> PResult<Vec<Element>> {
         }
     };
 
-    let mut busconfig = Vec::new();
-    elements(input, &root, |input, tag| {
-        busconfig.push(element(input, tag)?);
-        Ok(())
-    })?;
-
-    Ok(busconfig)
+    elements(input, &root, |input, tag| element(input, tag).map(Some))
 }
 
-/// Reads the content of the element whose start tag is `tag`, through its end tag: elements alone,
-/// which `element` reads from their start tags on, and whitespace, which references and CDATA
-/// sections may stand for too. Comments and processing instructions are skipped, and other text is
-/// an error.
-fn elements<'i>(
+/// The elements in the element whose start tag is `tag`, read through its end tag. `element` reads
+/// each from its start tag on, and gives `None` for one to leave out. Between them, whitespace may
+/// stand, which references and CDATA sections may stand for too. Comments and processing
+/// instructions are skipped, and other text is an error.
+fn elements<'i, T>(
     input: &mut Input<'i>,
     tag: &Tag<'i>,
-    mut element: impl FnMut(&mut Input<'i>, Tag<'i>) -> PResult<()>,
-) -> PResult<()> {
+    mut element: impl FnMut(&mut Input<'i>, Tag<'i>) -> PResult<Option<T>>,
+) -> PResult<Vec<T>> {
+    let mut elements = Vec::new();
     if tag.self_closing {
-        return Ok(());
+        return Ok(elements);
     }
     let text_in_element = |offset| ParseError::new(format!("text in `<{}>`", tag.name), offset);
     loop {
@@ -117,8 +112,12 @@ fn elements<'i>(
             Token::Text(text) | Token::Cdata(text) if is_blank(text) => (),
             Token::Text(raw) if is_blank(&character_data(raw, offset)?) => (),
             Token::Ignored => (),
-            Token::StartTag(child) => element(input, child)?,
-            Token::EndTag(name) => return tag.end(name, offset),
+            Token::StartTag(child) => elements.extend(element(input, child)?),
+            Token::EndTag(name) => {
+                tag.end(name, offset)?;
+
+                return Ok(elements);
+            }
             Token::Text(raw) => return Err(text_in_element(past_whitespace(raw, offset))),
             Token::Cdata(_) => return Err(text_in_element(offset)),
             Token::End => return Err(tag.unterminated(offset)),
@@ -195,38 +194,54 @@ fn include<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<IncludeElement> 
 
 /// The `<policy>` whose start tag is `tag`, read through its end tag: whom it applies to, and its
 /// rules.
-fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<PolicyElement> {
-    let mut policy = PolicyElement::default();
+fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Policy> {
+    // The policy that an attribute makes has no rules yet: they are the content of the element.
+    let mut policy = None;
     for attribute in &tag.attributes {
-        match attribute.name {
-            "at_console" => policy.at_console = Some(attribute.value.to_string()),
-            "context" => policy.context = Some(attribute.parse(policy_context)?),
-            "group" => policy.group = Some(attribute.value.to_string()),
-            "user" => policy.user = Some(attribute.value.to_string()),
+        let new = match attribute.name {
+            "at_console" => Policy::Unsupported,
+            "context" => attribute.parse(policy_context)?,
+            "group" => Policy::Group(Vec::new(), attribute.value.to_string()),
+            "user" => Policy::User(Vec::new(), attribute.value.to_string()),
             // Unknown attributes are ignored.
-            _ => (),
+            _ => continue,
+        };
+        if policy.replace(new).is_some() {
+            return Err(ParseError::new(
+                "`<policy>` has conflicting attributes",
+                tag.offset,
+            ));
         }
     }
-    if policy.at_console.is_some() {
-        // The bus doesn't support such a policy, and so ignores its rules, whatever they are.
-        skip(input, tag)?;
-
-        return Ok(policy);
+    let Some(mut policy) = policy else {
+        return Err(ParseError::new(
+            "`<policy>` has no attribute that says whom it applies to",
+            tag.offset,
+        ));
+    };
+    match &mut policy {
+        Policy::DefaultContext(rules)
+        | Policy::Group(rules, _)
+        | Policy::MandatoryContext(rules)
+        | Policy::User(rules, _) => *rules = elements(input, tag, rule)?,
+        // Ignore the rules of the unsupported `at_console` context, but keep a placeholder for
+        // the policy. Otherwise, a configuration of a bus other than a system bus that has only
+        // such policies would fall back to the open policy.
+        Policy::Unsupported => {
+            warn!("Ignoring the rules of an `at_console` policy, which the bus doesn't support");
+            skip(input, tag)?;
+        }
     }
-    elements(input, tag, |input, tag| {
-        policy.rules.push(rule(input, tag)?);
-        Ok(())
-    })?;
 
     Ok(policy)
 }
 
 /// The rule of a `<policy>`, an `<allow>` or a `<deny>`, whose start tag is `tag`, read through its
-/// end tag. Its content is skipped.
-fn rule<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<RuleElement> {
-    let rule = match tag.name {
-        "allow" => RuleElement::Allow,
-        "deny" => RuleElement::Deny,
+/// end tag, or `None` if the rule is left out. Its content is skipped.
+fn rule<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<Option<Rule>> {
+    let access = match tag.name {
+        "allow" => Access::Allow,
+        "deny" => Access::Deny,
         name => {
             return Err(ParseError::new(
                 format!("unknown element `<{name}>` in `<policy>`"),
@@ -271,7 +286,9 @@ fn rule<'i>(input: &mut Input<'i>, tag: Tag<'i>) -> PResult<RuleElement> {
     }
     skip(input, &tag)?;
 
-    Ok(rule(attributes))
+    attributes
+        .into_rule(access)
+        .map_err(|message| ParseError::new(message, tag.offset))
 }
 
 /// The bus type of the `<type>` whose start tag is `tag`, read through its end tag.
@@ -715,11 +732,11 @@ fn message_type(value: &str) -> Option<MessageType> {
     }
 }
 
-/// The context of a policy that `value` names.
-fn policy_context(value: &str) -> Option<PolicyContext> {
+/// The policy, without its rules, of the context that `value` names.
+fn policy_context(value: &str) -> Option<Policy> {
     match value {
-        "default" => Some(PolicyContext::Default),
-        "mandatory" => Some(PolicyContext::Mandatory),
+        "default" => Some(Policy::DefaultContext(Vec::new())),
+        "mandatory" => Some(Policy::MandatoryContext(Vec::new())),
         _ => None,
     }
 }

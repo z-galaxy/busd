@@ -97,11 +97,7 @@ impl TryFrom<Document> for Config {
                     }
                 }
                 Element::Pidfile(p) => config.pidfile = Some(p),
-                Element::Policy(pe) => {
-                    if let Some(p) = pe.into_policy()? {
-                        config.policies.push(p);
-                    }
-                }
+                Element::Policy(policy) => config.policies.push(policy),
                 Element::Servicedir(p) => {
                     config.servicedirs.push(p);
                 }

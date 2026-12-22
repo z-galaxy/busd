@@ -225,7 +225,7 @@ pub enum Element {
     Listen(String),
     Limit,
     Pidfile(PathBuf),
-    Policy(PolicyElement),
+    Policy(Policy),
     Servicedir(PathBuf),
     Servicehelper(PathBuf),
     /// Requests a standard set of session service directories.
@@ -256,72 +256,6 @@ pub enum IncludeOption {
     #[default]
     No,
     Yes,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum PolicyContext {
-    Default,
-    Mandatory,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PolicyElement {
-    pub at_console: Option<String>,
-    pub context: Option<PolicyContext>,
-    pub group: Option<String>,
-    pub rules: Vec<RuleElement>,
-    pub user: Option<String>,
-}
-
-impl PolicyElement {
-    /// The policy that the element represents, or `None` if the policy is left out.
-    pub(super) fn into_policy(self) -> Result<Option<Policy>> {
-        match self {
-            // Ignore the rules of the unsupported `at_console` context, but keep a placeholder for
-            // the policy. Otherwise, a configuration of a bus other than a system bus that has
-            // only such policies would fall back to the open policy.
-            PolicyElement {
-                at_console: Some(_),
-                context: None,
-                group: None,
-                user: None,
-                ..
-            } => {
-                warn!(
-                    "Ignoring the rules of an `at_console` policy, which the bus doesn't support"
-                );
-
-                Ok(Some(Policy::Unsupported))
-            }
-            PolicyElement {
-                at_console: None,
-                context: Some(c),
-                group: None,
-                rules,
-                user: None,
-            } => Ok(Some(match c {
-                PolicyContext::Default => Policy::DefaultContext(rules_of(rules)?),
-                PolicyContext::Mandatory => Policy::MandatoryContext(rules_of(rules)?),
-            })),
-            PolicyElement {
-                at_console: None,
-                context: None,
-                group: Some(group),
-                rules,
-                user: None,
-            } => Ok(Some(Policy::Group(rules_of(rules)?, group))),
-            PolicyElement {
-                at_console: None,
-                context: None,
-                group: None,
-                rules,
-                user: Some(user),
-            } => Ok(Some(Policy::User(rules_of(rules)?, user))),
-            _ => Err(Error::msg(format!(
-                "policy contains conflicting attributes: {self:?}"
-            ))),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -361,74 +295,35 @@ pub struct RuleAttributes {
     pub user: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum RuleElement {
-    Allow(RuleAttributes),
-    Deny(RuleAttributes),
-}
-
-impl RuleElement {
-    /// The rule that the element represents, or `None` if the rule is left out.
-    pub(super) fn into_rule(self) -> Result<Option<Rule>> {
-        match self {
-            RuleElement::Allow(RuleAttributes {
-                group: Some(_),
-                user: Some(_),
-                ..
-            })
-            | RuleElement::Deny(RuleAttributes {
-                group: Some(_),
-                user: Some(_),
-                ..
-            }) => Err(Error::msg(format!(
-                "`group` cannot be combined with `user` in the same rule: {self:?}"
-            ))),
-            RuleElement::Allow(RuleAttributes {
-                own: Some(_),
-                own_prefix: Some(_),
-                ..
-            })
-            | RuleElement::Deny(RuleAttributes {
-                own: Some(_),
-                own_prefix: Some(_),
-                ..
-            }) => Err(Error::msg(format!(
-                "`own_prefix` cannot be combined with `own` in the same rule: {self:?}"
-            ))),
-            RuleElement::Allow(RuleAttributes {
-                send_destination: Some(_),
-                send_destination_prefix: Some(_),
-                ..
-            })
-            | RuleElement::Deny(RuleAttributes {
-                send_destination: Some(_),
-                send_destination_prefix: Some(_),
-                ..
-            }) => Err(Error::msg(format!(
-                "`send_destination_prefix` cannot be combined with `send_destination` in the same rule: {self:?}"
-            ))),
-            RuleElement::Allow(attrs) => Ok(attrs.into_operation()?.map(|operation| Rule {
-                access: Access::Allow,
-                operation,
-            })),
-            RuleElement::Deny(RuleAttributes {
-                eavesdrop: Some(true),
-                ..
-            }) => {
-                // Such a rule only concerns eavesdropping, which the bus does not do.
-                Ok(None)
-            }
-            RuleElement::Deny(attrs) => Ok(attrs.into_operation()?.map(|operation| Rule {
-                access: Access::Deny,
-                operation,
-            })),
-        }
-    }
-}
-
 impl RuleAttributes {
-    /// The operation that the attributes represent, or `None` if the rule is left out.
-    fn into_operation(self) -> Result<Option<Operation>> {
+    /// The rule of `access` that the attributes make, or `None` if the rule is left out. It fails
+    /// where they make none, with the reason.
+    fn into_rule(self, access: Access) -> Result<Option<Rule>, &'static str> {
+        if self.group.is_some() && self.user.is_some() {
+            return Err("`group` cannot be combined with `user` in the same rule");
+        }
+        if self.own.is_some() && self.own_prefix.is_some() {
+            return Err("`own_prefix` cannot be combined with `own` in the same rule");
+        }
+        if self.send_destination.is_some() && self.send_destination_prefix.is_some() {
+            return Err(
+                "`send_destination_prefix` cannot be combined with `send_destination` in the same \
+                 rule",
+            );
+        }
+        if access == Access::Deny && self.eavesdrop == Some(true) {
+            // Such a rule only concerns eavesdropping, which the bus does not do.
+            return Ok(None);
+        }
+
+        let operation = self.into_operation()?;
+
+        Ok(Some(Rule { access, operation }))
+    }
+
+    /// The operation that the attributes represent. It fails where they represent none, with the
+    /// reason.
+    fn into_operation(self) -> Result<Operation, &'static str> {
         let has_connect = self.group.is_some() || self.user.is_some();
         let has_own = self.own.is_some() || self.own_prefix.is_some();
         // The `*_requested_reply` attributes make a send or receive rule, but are ignored
@@ -456,24 +351,30 @@ impl RuleAttributes {
             .sum();
 
         if operations_count > 1 {
-            return Err(Error::msg(format!("do not mix rule attributes for connect, own, receive, and/or send attributes in the same rule: {self:?}")));
+            return Err(
+                "do not mix rule attributes for connect, own, receive, and/or send attributes in \
+                 the same rule",
+            );
         }
 
         if has_connect {
-            Ok(Some(Operation::Connect(self.into_connect())))
+            Ok(Operation::Connect(self.into_connect()))
         } else if has_own {
-            Ok(Some(Operation::Own(self.into_own())))
+            Ok(Operation::Own(self.into_own()))
         } else if has_receive {
-            Ok(Some(Operation::Receive(self.into_receive())))
+            Ok(Operation::Receive(self.into_receive()))
         } else if has_send {
-            Ok(Some(Operation::Send(self.into_send())))
+            Ok(Operation::Send(self.into_send()))
         } else if self.eavesdrop.is_some() {
             // `eavesdrop` is ignored, so a rule that has nothing else is a receive rule for every
             // message: `<allow eavesdrop="true"/>` is how the stock session.conf lets everyone
             // receive everything.
-            Ok(Some(Operation::Receive(self.into_receive())))
+            Ok(Operation::Receive(self.into_receive()))
         } else {
-            Err(Error::msg(format!("rule must specify supported attributes for connect, own, receive, or send operations: {self:?}")))
+            Err(
+                "rule must specify supported attributes for connect, own, receive, or send \
+                 operations",
+            )
         }
     }
 
@@ -558,14 +459,6 @@ impl RuleAttributes {
             },
         }
     }
-}
-
-/// The rules of `elements`, without those that are left out.
-fn rules_of(elements: Vec<RuleElement>) -> Result<Vec<Rule>> {
-    elements
-        .into_iter()
-        .filter_map(|element| element.into_rule().transpose())
-        .collect()
 }
 
 /// The canonical path and the text of the file at `file_path`, which an `<include>` names, or

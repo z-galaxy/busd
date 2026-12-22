@@ -632,6 +632,20 @@ fn errors_say_where_they_are() {
             "<busconfig>\n<user>ünï &foo;</user></busconfig>",
             "unknown entity `&foo;` at line 2, column 11",
         ),
+        // The attributes of a rule or a policy that say more than one thing, or nothing.
+        (
+            "<busconfig>\n<policy user=\"a\">\n  <allow own=\"x\" own_prefix=\"y\"/></policy>\
+             </busconfig>",
+            "`own_prefix` cannot be combined with `own` in the same rule at line 3, column 3",
+        ),
+        (
+            "<busconfig>\n <policy user=\"a\" group=\"b\"/></busconfig>",
+            "`<policy>` has conflicting attributes at line 2, column 2",
+        ),
+        (
+            "<busconfig>\n <policy/></busconfig>",
+            "`<policy>` has no attribute that says whom it applies to at line 2, column 2",
+        ),
     ] {
         let Err(error) = Config::parse(document) else {
             panic!("{document:?} should fail to parse");
