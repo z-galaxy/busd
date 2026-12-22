@@ -500,6 +500,25 @@ fn config_read_file_with_includedir_with_directory_err() {
     );
 }
 
+/// The files of an `<includedir>` are included in the order of their names, as dbus-broker
+/// includes them, whatever order the directory lists them in.
+#[test]
+fn config_read_file_with_includedir_in_order_of_names_ok() {
+    let got = Config::read_file("./tests/data/includedir_order.conf")
+        .expect("should read and parse XML input");
+
+    assert_eq!(
+        got,
+        Config {
+            policies: ["A", "B", "C", "D", "E"]
+                .iter()
+                .map(|name| allow_own(&format!("org.example.{name}")))
+                .collect(),
+            ..Default::default()
+        }
+    );
+}
+
 /// A file that includes itself is read once, and the include is ignored.
 #[test]
 fn config_read_file_with_self_include_ok() {

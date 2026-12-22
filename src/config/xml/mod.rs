@@ -106,16 +106,24 @@ impl Document {
                             )));
                         }
                     };
+                    let mut files = Vec::new();
                     for entry in entries {
                         let path = entry?.path();
                         // Whatever has a name that ends in `.conf` is included, as dbus-broker
                         // includes it, so one that is a directory is an error.
                         if path.extension() == Some(&OsString::from("conf")) {
-                            doc.busconfig.push(Element::Include(IncludeElement {
-                                file_path: path,
-                                ..Default::default()
-                            }));
+                            files.push(path);
                         }
+                    }
+                    // The order that a directory lists its entries in depends on the file system.
+                    // Within a policy context, later rules take precedence, so the files are
+                    // included in the order of their names, as dbus-broker includes them.
+                    files.sort();
+                    for file_path in files {
+                        doc.busconfig.push(Element::Include(IncludeElement {
+                            file_path,
+                            ..Default::default()
+                        }));
                     }
                 }
                 _ => doc.busconfig.push(el),
@@ -210,7 +218,7 @@ pub enum Element {
     /// Include a file at this point. If the filename is relative, it is located relative to the
     /// configuration file doing the including.
     Include(IncludeElement),
-    /// Files in the directory are included in undefined order.
+    /// Files in the directory are included in the order of their names.
     /// Only files ending in ".conf" are included.
     Includedir(PathBuf),
     KeepUmask,
