@@ -726,7 +726,7 @@ impl MessageRule {
         if message.error.is_some() {
             return None;
         }
-        let fds = |fds: Option<u32>| fds.map(|fds| usize::try_from(fds).unwrap_or(usize::MAX));
+        let fds = |fds: Option<u64>| fds.map(|fds| usize::try_from(fds).unwrap_or(usize::MAX));
 
         Some(Self {
             rank,

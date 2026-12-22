@@ -523,7 +523,7 @@ fn typed_attribute_values() {
         (r#"max_fds="12""#, 12),
         (r#"max_fds=" 12 ""#, 12),
         (r#"max_fds="+12""#, 12),
-        (r#"max_fds="4294967295""#, u32::MAX),
+        (r#"max_fds="18446744073709551615""#, u64::MAX),
     ] {
         let document = policy(&format!(r#"<allow receive_type="signal" {attributes}/>"#));
         let [Policy::DefaultContext(rules)] = &parse(&document).policies[..] else {
@@ -562,7 +562,7 @@ fn typed_attribute_values() {
     for rule in [
         r#"<allow receive_type="signal" max_fds="x"/>"#,
         r#"<allow receive_type="signal" max_fds="-1"/>"#,
-        r#"<allow receive_type="signal" max_fds="4294967296"/>"#,
+        r#"<allow receive_type="signal" max_fds="18446744073709551616"/>"#,
         r#"<allow receive_type="signal" min_fds=""/>"#,
         r#"<allow send_broadcast="yes"/>"#,
         r#"<allow send_broadcast="TRUE"/>"#,

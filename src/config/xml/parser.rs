@@ -789,7 +789,7 @@ fn is_blank(text: &str) -> bool {
 }
 
 /// The number of `value`, which whitespace may surround.
-fn number(value: &str) -> Option<u32> {
+fn number(value: &str) -> Option<u64> {
     value.trim_matches(is_whitespace).parse().ok()
 }
 

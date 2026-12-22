@@ -268,8 +268,8 @@ pub enum IncludeOption {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RuleAttributes {
-    pub max_fds: Option<u32>,
-    pub min_fds: Option<u32>,
+    pub max_fds: Option<u64>,
+    pub min_fds: Option<u64>,
 
     pub receive_error: Option<String>,
     pub receive_interface: Option<String>,
