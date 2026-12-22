@@ -1010,10 +1010,65 @@ fn the_start_tags_of_ignored_elements_are_checked() {
     }
 }
 
-/// Errors give a line and a column, counted once line ends are folded.
+/// Errors say what is wrong and where, by a line and a column, counted once line ends are folded.
 #[test]
-fn errors_say_where_they_are() {
+fn errors_say_what_is_wrong_and_where() {
     for (document, expected) in [
+        ("", "no root element at line 1, column 1"),
+        (
+            "<!DOCTYPE busconfig",
+            "unterminated doctype at line 1, column 1",
+        ),
+        ("<!foo><busconfig/>", "malformed markup at line 1, column 1"),
+        (
+            "</busconfig>",
+            "content before the root element at line 1, column 1",
+        ),
+        ("< busconfig/>", "malformed markup at line 1, column 2"),
+        (
+            "<busconfig foo></busconfig>",
+            "malformed attribute `foo` at line 1, column 12",
+        ),
+        (
+            r#"<busconfig foo="a"x></busconfig>"#,
+            "malformed start tag of `<busconfig>` at line 1, column 19",
+        ),
+        (
+            r#"<busconfig foo="a" foo="b"></busconfig>"#,
+            "attribute `foo` given twice at line 1, column 20",
+        ),
+        (
+            "<busconfig><user>&#0;</user></busconfig>",
+            "invalid character reference `&#0;` at line 1, column 18",
+        ),
+        (
+            "<busconfig><user>&amp</user></busconfig>",
+            "unterminated reference `&amp` at line 1, column 18",
+        ),
+        (
+            "<busconfig><!-- x</busconfig>",
+            "unterminated comment at line 1, column 12",
+        ),
+        (
+            "<busconfig><![CDATA[x</busconfig>",
+            "unterminated CDATA section at line 1, column 12",
+        ),
+        (
+            "<busconfig><?x</busconfig>",
+            "unterminated processing instruction at line 1, column 12",
+        ),
+        (
+            "<busconfig><!foo></busconfig>",
+            "malformed markup at line 1, column 12",
+        ),
+        (
+            "<busconfig>",
+            "`<busconfig>` has no end tag at line 1, column 12",
+        ),
+        (
+            "<busconfig></busconfig",
+            "malformed markup at line 1, column 23",
+        ),
         (
             "<?xml version=\"1.0\"?>\n\t stray<busconfig/>",
             "content before the root element at line 2, column 3",
