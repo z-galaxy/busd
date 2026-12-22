@@ -577,12 +577,12 @@ fn malformed_attributes_are_rejected() {
     ));
 }
 
-/// Numbers are trimmed, but the other values are taken exactly.
+/// Whitespace may precede a number, as it may for dbus-broker. Other values are taken exactly.
 #[test]
 fn typed_attribute_values() {
     for (attributes, max_fds) in [
         (r#"max_fds="12""#, 12),
-        (r#"max_fds=" 12 ""#, 12),
+        (r#"max_fds=" 12""#, 12),
         (r#"max_fds="+12""#, 12),
         (r#"max_fds="18446744073709551615""#, u64::MAX),
     ] {
@@ -627,6 +627,8 @@ fn attributes_with_invalid_values_are_ignored() {
     let message_type = "`method_call`, `method_return`, `signal`, `error` or `*`";
     for (attribute, value, expected) in [
         ("max_fds", "x", number),
+        // dbus-daemon takes this one, as it ignores whatever follows a number.
+        ("max_fds", "12 ", number),
         // dbus-broker wraps negative numbers around, so this one is the largest number to it.
         ("max_fds", "-1", number),
         ("max_fds", "18446744073709551616", number),

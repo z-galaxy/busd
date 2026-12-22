@@ -834,10 +834,10 @@ fn is_blank(text: &str) -> bool {
     text.chars().all(is_whitespace)
 }
 
-/// The number of `value`, which whitespace may surround. On failure, what it expects.
+/// The number of `value`, which whitespace may precede. On failure, what it expects.
 fn number(value: &str) -> Result<u64, &'static str> {
     value
-        .trim_matches(is_whitespace)
+        .trim_start_matches(is_whitespace)
         .parse()
         .map_err(|_| "a number from 0 to 18446744073709551615")
 }
