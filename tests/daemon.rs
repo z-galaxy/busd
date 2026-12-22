@@ -128,6 +128,43 @@ fn logs_plainly_by_default() {
     assert!(!logs.contains('\x1b'), "{logs:?}");
 }
 
+/// Without being asked to, busd logs a warning about what it ignores of its configuration, which
+/// says where that is, and in which file, one that the configuration file includes here.
+#[cfg(feature = "tracing-subscriber")]
+#[test]
+#[timeout(30000)]
+fn warns_about_what_it_ignores_of_its_configuration() {
+    let name = Alphanumeric.sample_string(&mut rng(), 10);
+    let config = temp_dir().join(format!("{name}.conf"));
+    let included = temp_dir().join(format!("{name}-included.conf"));
+    let include = format!("<include>{name}-included.conf</include>");
+    fs::write(&config, format!("<busconfig>{include}</busconfig>")).unwrap();
+    let policy = r#"<policy at_console="true"/>"#;
+    fs::write(&included, format!("<busconfig>\n  {policy}\n</busconfig>")).unwrap();
+    let mut command = Busd::command_with(
+        config.to_str().unwrap(),
+        Some(&address_of(&socket_path())),
+        None,
+    );
+    command.stderr(Stdio::piped());
+    let mut busd = Busd::start(command);
+    busd.address();
+
+    let status = busd.stop(libc::SIGTERM);
+    assert!(status.success(), "busd exited with {status}");
+    let mut logs = String::new();
+    let mut stderr = busd.child.stderr.take().unwrap();
+    stderr.read_to_string(&mut logs).unwrap();
+    let warning = format!(
+        "in '{}': unsupported rules of an `at_console` policy ignored at line 2, column 3",
+        included.canonicalize().unwrap().display(),
+    );
+    assert!(logs.contains(&warning), "{logs}");
+    for file in [&config, &included] {
+        fs::remove_file(file).unwrap();
+    }
+}
+
 /// Under a unit that systemd takes notifications from, but keeps no file descriptor store for,
 /// busd fails to start, as it tells systemd that it has started through the store: it says which
 /// setting the unit lacks.

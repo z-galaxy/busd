@@ -1,9 +1,12 @@
 //! The XML syntax of the configuration files, as [`Config::parse`] reads it.
 //!
 //! Each test is a table of documents and what they parse into: the parts of the [`Config`] that
-//! they set, or an error. dbus-daemon is stricter in places, which the comments say where it
-//! matters.
+//! they set, with any warnings about what is ignored of them, or an error. dbus-daemon is stricter
+//! in places, which the comments say where it matters.
 
+use anyhow::Result;
+
+use super::parser;
 use crate::config::{
     Access, BusType, Config, Name, NameOwnership, Operation, Policy, ReceiveOperation, Rule,
 };
@@ -532,8 +535,8 @@ fn policies_hold_rules_alone() {
     }
 }
 
-/// The bus doesn't support `at_console` policies: it skips their content, whatever that is, but
-/// keeps the policies, without rules.
+/// The bus doesn't support `at_console` policies: it skips their content, whatever that is, with a
+/// warning, but keeps the policies, without rules.
 #[test]
 fn the_content_of_at_console_policies_is_skipped() {
     for (at_console, content) in [
@@ -542,13 +545,15 @@ fn the_content_of_at_console_policies_is_skipped() {
         ("true", r#"<allow own="x" own_prefix="y"/>"#),
         ("true", "a & b<foo><allow/></foo>"),
     ] {
-        let document = busconfig(&format!(
-            r#"<policy at_console="{at_console}">{content}</policy>"#
-        ));
-        assert_eq!(
-            parse(&document).policies,
-            [Policy::Unsupported],
-            "{document:?}"
+        assert_ignores(
+            &busconfig(&format!(
+                r#"<policy at_console="{at_console}">{content}</policy>"#
+            )),
+            "unsupported rules of an `at_console` policy ignored at line 1, column 12",
+            Config {
+                policies: vec![Policy::Unsupported],
+                ..Default::default()
+            },
         );
     }
 }
@@ -654,9 +659,30 @@ fn errors_say_where_they_are() {
     }
 }
 
-/// The configuration that `document` parses into.
+/// The configuration that `document` parses into, with no warning about it.
 fn parse(document: &str) -> Config {
-    Config::parse(document).unwrap_or_else(|e| panic!("{document:?} should parse: {e:#}"))
+    let (config, warnings) = parse_with_warnings(document);
+    assert!(warnings.is_empty(), "{document:?}: {warnings:?}");
+
+    config
+}
+
+/// Checks that `document` parses into `expected`, with a `warning` about what is ignored of it.
+fn assert_ignores(document: &str, warning: &str, expected: Config) {
+    let (config, warnings) = parse_with_warnings(document);
+    assert_eq!(config, expected, "{document:?}");
+    assert_eq!(warnings, [warning], "{document:?}");
+}
+
+/// The configuration that `document` parses into, and the warnings about what is ignored of it.
+fn parse_with_warnings(document: &str) -> (Config, Vec<String>) {
+    let parse = || -> Result<_> {
+        let (document, warnings) = parser::parse(document)?;
+
+        Ok((document.try_into()?, warnings))
+    };
+
+    parse().unwrap_or_else(|e| panic!("{document:?} should parse: {e:#}"))
 }
 
 fn assert_fails(document: &str) {

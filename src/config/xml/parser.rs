@@ -31,19 +31,17 @@ use winnow::{
     ascii::Caseless,
     combinator::{alt, delimited, opt, preceded},
     error::ParserError,
-    stream::{LocatingSlice, Location, Stream},
+    stream::{LocatingSlice, Location, Stateful, Stream},
     token::{any, take_till, take_until, take_while},
     Parser,
 };
 
 use super::{Document, Element, IncludeElement, IncludeOption, RuleAttributes};
-use crate::{
-    config::{Access, BusType, MessageType, Policy, Rule},
-    warn,
-};
+use crate::config::{Access, BusType, MessageType, Policy, Rule};
 
-/// The document of `text`, the XML of a configuration file.
-pub(super) fn parse(text: &str) -> Result<Document> {
+/// The document of `text`, the XML of a configuration file, and a warning about each part of it
+/// that is ignored and shouldn't go unnoticed.
+pub(super) fn parse(text: &str) -> Result<(Document, Vec<String>)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // XML 1.0 folds the line ends of a document, `\r\n` or `\r`, to `\n` before anything else. The
     // document is read as XML 1.0 whatever version it names, so the line ends that only XML 1.1
@@ -53,19 +51,23 @@ pub(super) fn parse(text: &str) -> Result<Document> {
     } else {
         Cow::Borrowed(text)
     };
-    let mut input = Input::new(&text);
+    let mut input = Input {
+        input: LocatingSlice::new(&text),
+        state: Vec::new(),
+    };
+    let busconfig = busconfig(&mut input).map_err(|error| Error::msg(error.message_in(&text)))?;
+    let document = Document {
+        busconfig,
+        file_path: None,
+    };
+    let warnings = input.state.iter().map(|warning| warning.message_in(&text));
 
-    match busconfig(&mut input) {
-        Ok(busconfig) => Ok(Document {
-            busconfig,
-            file_path: None,
-        }),
-        Err(error) => Err(error.into_error(&text)),
-    }
+    Ok((document, warnings.collect()))
 }
 
-/// The text of a document, which knows the offset of each of its parts, for errors.
-type Input<'i> = LocatingSlice<&'i str>;
+/// The text of a document, which knows the offset of each of its parts, for errors, and the
+/// warnings about what has been read of it.
+type Input<'i> = Stateful<LocatingSlice<&'i str>, Vec<ParseError>>;
 
 /// The result of a parser, which fails with a [`ParseError`].
 type PResult<O> = Result<O, ParseError>;
@@ -228,7 +230,8 @@ fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Policy> {
         // the policy. Otherwise, a configuration of a bus other than a system bus that has only
         // such policies would fall back to the open policy.
         Policy::Unsupported => {
-            warn!("Ignoring the rules of an `at_console` policy, which the bus doesn't support");
+            let message = "unsupported rules of an `at_console` policy ignored";
+            warn(input, message, tag.offset);
             skip(input, tag)?;
         }
     }
@@ -760,6 +763,11 @@ fn unterminated_element(name: &str, offset: usize) -> ParseError {
     ParseError::new(format!("`<{name}>` has no end tag"), offset)
 }
 
+/// Adds `message`, about what stands at `offset` in the document, to the warnings of `input`.
+fn warn(input: &mut Input<'_>, message: impl Into<Cow<'static, str>>, offset: usize) {
+    input.state.push(ParseError::new(message, offset));
+}
+
 /// What a document has wrong, and where.
 #[derive(Debug)]
 struct ParseError {
@@ -776,14 +784,14 @@ impl ParseError {
         }
     }
 
-    /// The error, which says where it is in `text`, the document: on which line, and in which
-    /// column.
-    fn into_error(self, text: &str) -> Error {
+    /// The message, which says where in `text`, the document, it is about: on which line, and in
+    /// which column.
+    fn message_in(&self, text: &str) -> String {
         let before = text.get(..self.offset).unwrap_or(text);
         let line = before.matches('\n').count() + 1;
         let column = before.rsplit('\n').next().unwrap_or(before).chars().count() + 1;
 
-        Error::msg(format!("{} at line {line}, column {column}", self.message))
+        format!("{} at line {line}, column {column}", self.message)
     }
 }
 

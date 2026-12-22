@@ -36,7 +36,12 @@ impl FromStr for Document {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parser::parse(s)
+        let (document, warnings) = parser::parse(s)?;
+        for warning in warnings {
+            warn!("{warning}");
+        }
+
+        Ok(document)
     }
 }
 
@@ -53,8 +58,11 @@ impl Document {
     /// to: each of them includes the next, and the last one includes this file. They go by their
     /// canonical paths.
     fn parse_file(text: &str, file_path: &Path, ancestors: &mut Vec<PathBuf>) -> Result<Document> {
-        let mut doc = Document::from_str(text)
+        let (mut doc, warnings) = parser::parse(text)
             .with_context(|| format!("cannot parse '{}'", file_path.display()))?;
+        for warning in warnings {
+            warn!("in '{}': {warning}", file_path.display());
+        }
         doc.file_path = Some(file_path.to_path_buf());
         let doc = doc.resolve_includedirs()?;
         let Ok(canonical) = file_path.canonicalize() else {
