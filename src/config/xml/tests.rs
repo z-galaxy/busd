@@ -1030,7 +1030,7 @@ fn errors_say_what_is_wrong_and_where() {
         ("< busconfig/>", "malformed start tag at line 1, column 2"),
         (
             "<busconfig foo></busconfig>",
-            "malformed attribute `foo` at line 1, column 12",
+            "malformed attribute at line 1, column 12",
         ),
         (
             r#"<busconfig foo="a"x></busconfig>"#,
@@ -1042,11 +1042,11 @@ fn errors_say_what_is_wrong_and_where() {
         ),
         (
             "<busconfig><user>&#0;</user></busconfig>",
-            "invalid character reference `&#0;` at line 1, column 18",
+            "invalid character reference at line 1, column 18",
         ),
         (
             "<busconfig><user>&amp</user></busconfig>",
-            "unterminated reference `&amp` at line 1, column 18",
+            "invalid entity reference at line 1, column 18",
         ),
         (
             "<busconfig><!-- x</busconfig>",
@@ -1082,7 +1082,7 @@ fn errors_say_what_is_wrong_and_where() {
         ),
         (
             "<busconfig>\r\n<policy context=\"default\">\r\n  &foo;</policy>\r\n</busconfig>",
-            "unknown entity `&foo;` at line 3, column 3",
+            "invalid entity reference at line 3, column 3",
         ),
         (
             "<busconfig>\n  <fork>\n</busconfig>",
@@ -1090,7 +1090,7 @@ fn errors_say_what_is_wrong_and_where() {
         ),
         (
             "<busconfig>\n<user>ünï &foo;</user></busconfig>",
-            "unknown entity `&foo;` at line 2, column 11",
+            "invalid entity reference at line 2, column 11",
         ),
     ] {
         let Err(error) = Config::parse(document) else {

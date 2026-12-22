@@ -36,14 +36,14 @@ use std::{borrow::Cow, iter};
 
 use anyhow::{Error, Result};
 use winnow::{
-    ascii::Caseless,
+    ascii::{digit1, hex_digit1, Caseless},
     combinator::{
-        alt, backtrack_err, cond, cut_err, delimited, dispatch, eof, not, opt, peek, preceded,
-        repeat, repeat_till, seq, terminated,
+        alt, backtrack_err, cond, cut_err, delimited, dispatch, eof, not, peek, preceded, repeat,
+        repeat_till, seq, terminated,
     },
-    error::{AddContext, ErrMode, ParserError},
+    error::{AddContext, ErrMode, FromExternalError, ParserError},
     stream::{AsChar, LocatingSlice, Location, Offset, Stateful, Stream},
-    token::{any, one_of, rest, take_till, take_until, take_while},
+    token::{any, one_of, rest, take_till, take_while},
     ModalResult, Parser,
 };
 
@@ -636,7 +636,7 @@ fn start_tag<'i>(input: &mut Input<'i>) -> PResult<Tag<'i>> {
         // An end tag, a comment and the like start with a `<` too.
         _: (b'<', not(one_of((b'/', b'!', b'?')))),
         name: cut_err(xml_name.context("malformed start tag")),
-        attributes: attributes,
+        attributes: cut_err(attributes),
         _: whitespace,
         self_closing: cut_err(alt(("/>".value(true), b'>'.value(false))))
             .context("malformed start tag"),
@@ -686,38 +686,30 @@ impl Attribute<'_> {
 /// The attributes of a start tag, after its name: each after whitespace, as XML requires, and none
 /// given twice.
 fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
-    let mut attributes: Vec<Attribute<'i>> = Vec::new();
-    while let Some((name, span)) =
-        opt(preceded(whitespace1, xml_name.with_span())).parse_next(input)?
-    {
-        let malformed = |_: ErrMode<ParseError>| {
-            ParseError::cut(format!("malformed attribute `{name}`"), span.start)
-        };
-        (whitespace, b'=', whitespace)
-            .parse_next(input)
-            .map_err(malformed)?;
-        let (raw, value_span) = alt((
-            delimited(b'"', text_of(take_until(0.., b'"')).with_span(), b'"'),
-            delimited(b'\'', text_of(take_until(0.., b'\'')).with_span(), b'\''),
-        ))
-        .parse_next(input)
-        .map_err(malformed)?;
-        if attributes.iter().any(|attribute| attribute.name == name) {
-            return Err(ParseError::cut(
-                format!("attribute `{name}` given twice"),
-                span.start,
-            ));
-        }
-        let value = attribute_value(raw)
-            .map_err(|(message, at)| ParseError::cut(message, value_span.start + at))?;
-        attributes.push(Attribute {
-            name,
-            value,
-            offset: span.start,
-        });
-    }
+    repeat(0.., preceded(whitespace1, attribute))
+        .try_fold(Vec::new, |mut attributes: Vec<Attribute<'i>>, attribute| {
+            if attributes.iter().any(|other| other.name == attribute.name) {
+                let message = format!("attribute `{}` given twice", attribute.name);
 
-    Ok(attributes)
+                return Err(ParseError::new(message, attribute.offset));
+            }
+            attributes.push(attribute);
+
+            Ok(attributes)
+        })
+        .parse_next(input)
+}
+
+/// An attribute, such as `own="org.example"`.
+fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
+    seq! {Attribute {
+        offset: offset,
+        name: xml_name,
+        _: cut_err((whitespace, b'=', whitespace)),
+        value: cut_err(attribute_value),
+    }}
+    .context("malformed attribute")
+    .parse_next(input)
 }
 
 /// The offset in the document of what comes next.
@@ -744,29 +736,22 @@ fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(1.., is_whitespace).parse_next(input)
 }
 
-/// `raw`, an attribute value as it stands between its quotes, with its references resolved and
-/// each of its whitespace characters a space, as XML has it, but for those of references. On
-/// failure, the error, and the offset in `raw` of the reference that it is about.
-fn attribute_value(raw: &str) -> Result<Cow<'_, str>, (String, usize)> {
-    if !raw.contains(['&', '\t', '\n']) {
-        return Ok(Cow::Borrowed(raw));
-    }
+/// The value of an attribute, in quotes, with its references resolved and each of its whitespace
+/// characters a space, as XML has it, but for those of references.
+fn attribute_value<'i>(input: &mut Input<'i>) -> PResult<Cow<'i, str>> {
+    one_of((b'"', b'\'')).flat_map(value_in).parse_next(input)
+}
 
-    let mut value = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(i) = rest.find(['&', '\t', '\n']) {
-        value.push_str(&rest[..i]);
-        let (c, len) = if rest.as_bytes()[i] == b'&' {
-            resolve(&rest[i..]).map_err(|e| (e, raw.len() - rest.len() + i))?
-        } else {
-            (' ', 1)
-        };
-        value.push(c);
-        rest = &rest[i + len..];
-    }
-    value.push_str(rest);
+/// An attribute value in quotes of this kind, past the first of them.
+fn value_in<'i>(quote: u8) -> impl Parser<Input<'i>, Cow<'i, str>, ErrMode<ParseError>> {
+    let special = move |b| b == quote || matches!(b, b'&' | b'\t' | b'\n');
+    let part = dispatch! {peek(any);
+        b'&' => reference.map(|c| Cow::Owned(c.into())),
+        b'\t' | b'\n' => any.value(Cow::Borrowed(" ")),
+        _ => text_of(take_till(1.., special)).map(Cow::Borrowed),
+    };
 
-    Ok(Cow::Owned(value))
+    repeat_till(0.., part, quote).map(|(value, _)| value)
 }
 
 /// Character data, up to the next tag, with its references resolved.
@@ -781,54 +766,35 @@ fn character_data<'i>(input: &mut Input<'i>) -> PResult<Cow<'i, str>> {
 
 /// A reference, such as `&amp;`, `&#65;` or `&#x41;`: the character that it stands for.
 fn reference(input: &mut Input<'_>) -> PResult<char> {
-    let offset = peek(b'&').span().parse_next(input)?.start;
-    let (c, len) = resolve(&input.state.document[offset..])
-        .map_err(|message| ParseError::cut(message, offset))?;
-    input.next_slice(len);
+    let character = delimited("&#", cut_err(character_number), cut_err(b';'))
+        .context("invalid character reference");
+    let entity =
+        delimited(b'&', cut_err(entity), cut_err(b';')).context("invalid entity reference");
 
-    Ok(c)
+    alt((character, entity)).parse_next(input)
 }
 
-/// The character of the reference that `rest` starts with, and the length of the reference: one of
-/// the five entities of XML, such as `&amp;`, or a character reference, such as `&#65;` or
-/// `&#x41;`.
-fn resolve(rest: &str) -> Result<(char, usize), String> {
-    let len = rest[1..]
-        .find(|c| matches!(c, ';' | '&' | '<') || is_whitespace(c))
-        .unwrap_or(rest.len() - 1);
-    let name = &rest[1..1 + len];
-    if !rest[1 + len..].starts_with(';') {
-        return Err(format!("unterminated reference `&{name}`"));
-    }
-    let c = match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        _ => {
-            let code = if let Some(hex) = name.strip_prefix("#x") {
-                hex.bytes()
-                    .all(|b| b.is_ascii_hexdigit())
-                    .then(|| u32::from_str_radix(hex, 16).ok())
-                    .flatten()
-            } else if let Some(decimal) = name.strip_prefix('#') {
-                decimal
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| decimal.parse().ok())
-                    .flatten()
-            } else {
-                return Err(format!("unknown entity `&{name};`"));
-            };
-            let Some(c) = code.and_then(char::from_u32).filter(|c| is_char(*c)) else {
-                return Err(format!("invalid character reference `&{name};`"));
-            };
-            c
-        }
-    };
+/// The name of an entity that XML predefines, such as `amp`: the character that it stands for.
+fn entity(input: &mut Input<'_>) -> PResult<char> {
+    alt((
+        "amp".value('&'),
+        "lt".value('<'),
+        "gt".value('>'),
+        "quot".value('"'),
+        "apos".value('\''),
+    ))
+    .parse_next(input)
+}
 
-    Ok((c, len + 2))
+/// The number of a character reference, such as `65` or, in hexadecimal, `x41`: the character that
+/// it stands for.
+fn character_number(input: &mut Input<'_>) -> PResult<char> {
+    let hexadecimal = text_of(hex_digit1).verify_map(|n| u32::from_str_radix(n, 16).ok());
+
+    alt((preceded(b'x', hexadecimal), digit1.parse_to()))
+        .verify_map(char::from_u32)
+        .verify(|c| is_char(*c))
+        .parse_next(input)
 }
 
 /// The part of the document that `parser` reads, as text.
@@ -987,5 +953,11 @@ where
                 input.current_token_start() - input.offset_from(start),
             ),
         }
+    }
+}
+
+impl<'i> FromExternalError<Input<'i>, Self> for ParseError {
+    fn from_external_error(_: &Input<'i>, error: Self) -> Self {
+        error
     }
 }
