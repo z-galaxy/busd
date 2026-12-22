@@ -588,6 +588,14 @@ fn errors_say_where_they_are() {
             "content before the root element at line 2, column 3",
         ),
         (
+            "&#32;\n &#x9;stray<busconfig/>",
+            "content before the root element at line 2, column 7",
+        ),
+        (
+            "<busconfig>&#32;stray&#32;</busconfig>",
+            "text in `<busconfig>` at line 1, column 17",
+        ),
+        (
             "<busconfig>\r\n<policy context=\"default\">\r\n  stray</policy>\r\n</busconfig>",
             "text in `<policy>` at line 3, column 3",
         ),

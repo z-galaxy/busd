@@ -609,6 +609,19 @@ fn character_data(raw: &str, offset: usize) -> PResult<Cow<'_, str>> {
     Ok(Cow::Owned(text))
 }
 
+/// The offset of what stands in `raw`, text at `offset`, past the whitespace that it starts with,
+/// which references may stand for too.
+fn past_whitespace(raw: &str, offset: usize) -> usize {
+    let mut rest = raw;
+    loop {
+        rest = rest.trim_start_matches(is_whitespace);
+        match rest.starts_with('&').then(|| reference(rest)) {
+            Some(Ok((c, len))) if is_whitespace(c) => rest = &rest[len..],
+            _ => return offset + raw.len() - rest.len(),
+        }
+    }
+}
+
 /// The character of the reference that `rest` starts with, and the length of the reference: one of
 /// the five entities of XML, such as `&amp;`, or a character reference, such as `&#65;` or
 /// `&#x41;`.
@@ -663,11 +676,6 @@ fn is_char(c: char) -> bool {
 /// Whether `text` is whitespace alone.
 fn is_blank(text: &str) -> bool {
     text.chars().all(is_whitespace)
-}
-
-/// The offset of the first character of `raw`, text at `offset`, that isn't whitespace.
-fn past_whitespace(raw: &str, offset: usize) -> usize {
-    offset + raw.len() - raw.trim_start_matches(is_whitespace).len()
 }
 
 /// The number of `value`, which whitespace may surround.
