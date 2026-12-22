@@ -17,10 +17,11 @@
 //! a character reference may stand for no character that XML 1.0 leaves out, such as `&#1;`.
 //!
 //! As dbus-broker does, busd ignores what the configuration doesn't take, with a warning: unknown
-//! or misplaced elements, along with all that they hold, and misplaced text. The bus makes no use
-//! of `<auth>` and `<limit>`, so busd skips them without checking what they say. It still fails on
-//! invalid or conflicting attributes, on an `<apparmor>` or a `<selinux>`, which it doesn't
-//! support, on a `<type>` that it doesn't know, and on an `<include>` that names no file.
+//! or misplaced elements, along with all that they hold, misplaced text, and policies and rules
+//! whose attributes don't say what they are about. The bus makes no use of `<auth>` and `<limit>`,
+//! so busd skips them without checking what they say. It still fails on invalid attributes, on an
+//! `<apparmor>` or a `<selinux>`, which it doesn't support, on a `<type>` that it doesn't know, and
+//! on an `<include>` that names no file.
 //!
 //! It is lenient about the XML too, where the configuration is unambiguous all the same: whatever
 //! follows the root element is ignored; the XML declaration is skipped unchecked, as any processing
@@ -163,7 +164,7 @@ fn element<'i>(
         "includedir" => text(input, &tag).map(|path| Element::Includedir(path.into())),
         "listen" => text(input, &tag).map(Element::Listen),
         "pidfile" => text(input, &tag).map(|path| Element::Pidfile(path.into())),
-        "policy" => policy(input, &tag).map(Element::Policy),
+        "policy" => return Ok(policy(input, &tag)?.map(Element::Policy)),
         "servicedir" => text(input, &tag).map(|path| Element::Servicedir(path.into())),
         "servicehelper" => text(input, &tag).map(|path| Element::Servicehelper(path.into())),
         "type" => bus_type(input, &tag).map(Element::Type),
@@ -223,10 +224,11 @@ fn include<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<IncludeElement> 
 }
 
 /// The `<policy>` whose start tag is `tag`, read through its end tag: whom it applies to, and its
-/// rules.
-fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Policy> {
-    // The policy that an attribute makes has no rules yet: they are the content of the element.
-    let mut policy = None;
+/// rules. `None` if it is ignored.
+fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Option<Policy>> {
+    // The attribute that says whom the policy applies to, and the policy that it makes, which has
+    // no rules yet: they are the content of the element.
+    let mut policy: Option<(&Attribute<'_>, Policy)> = None;
     for attribute in &tag.attributes {
         let new = match attribute.name {
             "at_console" => Policy::Unsupported,
@@ -236,18 +238,16 @@ fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Policy> {
             // Unknown attributes are ignored.
             _ => continue,
         };
-        if policy.replace(new).is_some() {
-            return Err(ParseError::new(
-                "`<policy>` has conflicting attributes",
-                tag.offset,
-            ));
+        // The last one counts, as it does for dbus-broker.
+        if let Some((old, _)) = policy.replace((attribute, new)) {
+            replaced(input, tag, old, attribute.name);
         }
     }
-    let Some(mut policy) = policy else {
-        return Err(ParseError::new(
-            "`<policy>` has no attribute that says whom it applies to",
-            tag.offset,
-        ));
+    let Some((_, mut policy)) = policy else {
+        let reason = "missing attribute `context`, `user`, `group` or `at_console`";
+        malformed(input, tag, reason)?;
+
+        return Ok(None);
     };
     match &mut policy {
         Policy::DefaultContext(rules)
@@ -264,7 +264,7 @@ fn policy<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Policy> {
         }
     }
 
-    Ok(policy)
+    Ok(Some(policy))
 }
 
 /// The rule, an `<allow>` or a `<deny>`, whose start tag is `tag`, of the `<policy>` whose start
@@ -280,6 +280,7 @@ fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Op
         }
     };
     let mut attributes = RuleAttributes::default();
+    let mut destination_prefix = None;
     for attribute in &tag.attributes {
         let text = || Some(attribute.value.to_string());
         match attribute.name {
@@ -293,7 +294,10 @@ fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Op
             "receive_type" => attributes.receive_type = Some(attribute.parse(message_type)?),
             "send_broadcast" => attributes.send_broadcast = Some(attribute.parse(boolean)?),
             "send_destination" => attributes.send_destination = text(),
-            "send_destination_prefix" => attributes.send_destination_prefix = text(),
+            "send_destination_prefix" => {
+                attributes.send_destination_prefix = text();
+                destination_prefix = Some(attribute);
+            }
             "send_error" => attributes.send_error = text(),
             "send_interface" => attributes.send_interface = text(),
             "send_member" => attributes.send_member = text(),
@@ -314,11 +318,20 @@ fn rule<'i>(input: &mut Input<'i>, policy: &Tag<'i>, tag: Tag<'i>) -> PResult<Op
             _ => (),
         }
     }
+    if let (Some(_), Some(prefix)) = (&attributes.send_destination, destination_prefix) {
+        replaced(input, &tag, prefix, "send_destination");
+    }
+    let rule = match attributes.into_rule(access) {
+        Ok(rule) => rule,
+        Err(reason) => {
+            malformed(input, &tag, reason)?;
+
+            return Ok(None);
+        }
+    };
     no_content(input, &tag)?;
 
-    attributes
-        .into_rule(access)
-        .map_err(|message| ParseError::new(message, tag.offset))
+    Ok(rule)
 }
 
 /// The bus type of the `<type>` whose start tag is `tag`, read through its end tag.
@@ -380,6 +393,26 @@ fn ignore<'i>(input: &mut Input<'i>, parent: &Tag<'i>, tag: &Tag<'i>) -> PResult
     skip(input, tag)?;
 
     Ok(())
+}
+
+/// Ignores the element whose start tag is `tag`, whose attributes don't make sense, as `reason`
+/// says: skips it through its end tag.
+fn malformed<'i>(input: &mut Input<'i>, tag: &Tag<'i>, reason: &str) -> PResult<()> {
+    let message = format!("malformed element `<{}>` ignored: {reason}", tag.name);
+    warn(input, message, tag.offset);
+    skip(input, tag)?;
+
+    Ok(())
+}
+
+/// Ignores `attribute`, of the element whose start tag is `tag`, whose attribute `by` counts
+/// instead.
+fn replaced(input: &mut Input<'_>, tag: &Tag<'_>, attribute: &Attribute<'_>, by: &str) {
+    let message = format!(
+        "attribute `{}` on `<{}>` ignored: `{by}` replaces it",
+        attribute.name, tag.name,
+    );
+    warn(input, message, attribute.offset);
 }
 
 /// Skips the content of the element whose start tag is `tag`, through its end tag, whatever it
@@ -563,7 +596,7 @@ struct Attribute<'i> {
     name: &'i str,
     /// The value, its references resolved and its whitespace normalized.
     value: Cow<'i, str>,
-    /// The offset of the value in the document.
+    /// The offset of the attribute in the document.
     offset: usize,
 }
 
@@ -615,7 +648,7 @@ fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
         attributes.push(Attribute {
             name,
             value,
-            offset: value_span.start,
+            offset: span.start,
         });
     }
 

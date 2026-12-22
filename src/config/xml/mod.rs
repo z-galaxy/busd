@@ -307,33 +307,19 @@ impl RuleAttributes {
     /// The rule of `access` that the attributes make, or `None` if the rule is left out. It fails
     /// where they make none, with the reason.
     fn into_rule(self, access: Access) -> Result<Option<Rule>, &'static str> {
-        if self.group.is_some() && self.user.is_some() {
-            return Err("`group` cannot be combined with `user` in the same rule");
-        }
-        if self.own.is_some() && self.own_prefix.is_some() {
-            return Err("`own_prefix` cannot be combined with `own` in the same rule");
-        }
-        if self.send_destination.is_some() && self.send_destination_prefix.is_some() {
-            return Err(
-                "`send_destination_prefix` cannot be combined with `send_destination` in the same \
-                 rule",
-            );
-        }
-        if access == Access::Deny && self.eavesdrop == Some(true) {
+        let eavesdrop = self.eavesdrop == Some(true);
+        let operation = self.into_operation()?;
+        if access == Access::Deny && eavesdrop {
             // Such a rule only concerns eavesdropping, which the bus does not do.
             return Ok(None);
         }
 
-        let operation = self.into_operation()?;
-
         Ok(Some(Rule { access, operation }))
     }
 
-    /// The operation that the attributes represent. It fails where they represent none, with the
-    /// reason.
+    /// The operation that the attributes represent. It fails where they represent none, or more
+    /// than one, with the reason.
     fn into_operation(self) -> Result<Operation, &'static str> {
-        let has_connect = self.group.is_some() || self.user.is_some();
-        let has_own = self.own.is_some() || self.own_prefix.is_some();
         // The `*_requested_reply` attributes make a send or receive rule, but are ignored
         // otherwise: they only concern replies, which the policy of the bus does not apply to.
         let has_send = self.send_broadcast.is_some()
@@ -353,21 +339,24 @@ impl RuleAttributes {
             || self.receive_requested_reply.is_some()
             || self.receive_type.is_some();
 
-        let operations_count: i8 = vec![has_connect, has_own, has_receive, has_send]
-            .into_iter()
-            .map(i8::from)
-            .sum();
-
-        if operations_count > 1 {
+        let kinds = [
+            self.user.is_some(),
+            self.group.is_some(),
+            self.own.is_some(),
+            self.own_prefix.is_some(),
+            has_send,
+            has_receive,
+        ];
+        if kinds.into_iter().filter(|has_kind| *has_kind).count() > 1 {
             return Err(
-                "do not mix rule attributes for connect, own, receive, and/or send attributes in \
-                 the same rule",
+                "conflicting attributes, of more than one of `user`, `group`, `own`, \
+                 `own_prefix`, `send_*` and `receive_*`",
             );
         }
 
-        if has_connect {
+        if self.user.is_some() || self.group.is_some() {
             Ok(Operation::Connect(self.into_connect()))
-        } else if has_own {
+        } else if self.own.is_some() || self.own_prefix.is_some() {
             Ok(Operation::Own(self.into_own()))
         } else if has_receive {
             Ok(Operation::Receive(self.into_receive()))
@@ -380,8 +369,8 @@ impl RuleAttributes {
             Ok(Operation::Receive(self.into_receive()))
         } else {
             Err(
-                "rule must specify supported attributes for connect, own, receive, or send \
-                 operations",
+                "missing attribute `user`, `group`, `own`, `own_prefix`, `send_*`, `receive_*` or \
+                 `eavesdrop`",
             )
         }
     }
@@ -435,23 +424,13 @@ impl RuleAttributes {
     }
 
     fn into_send(self) -> SendOperation {
-        let destination = match self {
-            RuleAttributes {
-                send_destination: Some(some),
-                send_destination_prefix: None,
-                ..
-            } if some == "*" => Some(Name::Any),
-            RuleAttributes {
-                send_destination: Some(some),
-                send_destination_prefix: None,
-                ..
-            } => Some(Name::Exact(some)),
-            RuleAttributes {
-                send_destination: None,
-                send_destination_prefix: Some(some),
-                ..
-            } => Some(Name::Prefix(some)),
-            _ => None,
+        // dbus-broker doesn't know `send_destination_prefix`, so it goes by `send_destination`
+        // where a rule has both.
+        let destination = match (self.send_destination, self.send_destination_prefix) {
+            (Some(name), _) if name == "*" => Some(Name::Any),
+            (Some(name), _) => Some(Name::Exact(name)),
+            (None, Some(prefix)) => Some(Name::Prefix(prefix)),
+            (None, None) => None,
         };
         SendOperation {
             destination,

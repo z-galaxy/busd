@@ -8,7 +8,8 @@ use anyhow::Result;
 
 use super::parser;
 use crate::config::{
-    Access, BusType, Config, Name, NameOwnership, Operation, Policy, ReceiveOperation, Rule,
+    Access, BusType, Config, MessageMatch, Name, NameOwnership, Operation, Policy,
+    ReceiveOperation, Rule, SendOperation,
 };
 
 /// What surrounds the root element is skipped, but for text before it other than whitespace. The
@@ -505,8 +506,6 @@ fn unknown_attributes_are_ignored() {
         "own",
         r#"own "x""#,
         r#"="x" own="y""#,
-        // Only attributes that busd doesn't know, so no rule.
-        r#"OWN="x""#,
     ] {
         assert_fails(&policy(&format!("<allow {attributes}/>")));
     }
@@ -656,6 +655,141 @@ fn the_content_of_at_console_policies_is_skipped() {
     }
 }
 
+/// The last attribute of a policy that says whom it applies to counts, as it does for dbus-broker,
+/// and a policy that has none is ignored with all that it holds. dbus-daemon rejects both.
+#[test]
+fn policies_with_conflicting_or_missing_attributes() {
+    let own_x = vec![own(Access::Allow, "x")];
+    for (attributes, ignored, by, expected) in [
+        (
+            r#"user="a" group="b""#,
+            "user",
+            "group",
+            Policy::Group(own_x.clone(), "b".into()),
+        ),
+        (
+            r#"at_console="true" context="mandatory""#,
+            "at_console",
+            "context",
+            Policy::MandatoryContext(own_x.clone()),
+        ),
+        (
+            r#"context="default" user="a""#,
+            "context",
+            "user",
+            Policy::User(own_x.clone(), "a".into()),
+        ),
+    ] {
+        assert_ignores(
+            &busconfig(&format!(
+                r#"<policy {attributes}><allow own="x"/></policy>"#
+            )),
+            &format!(
+                "attribute `{ignored}` on `<policy>` ignored: `{by}` replaces it at line 1, \
+                 column 20"
+            ),
+            Config {
+                policies: vec![expected],
+                ..Default::default()
+            },
+        );
+    }
+
+    for policy in [
+        "<policy/>",
+        r#"<policy><allow own="x"/></policy>"#,
+        // Attributes that busd doesn't know.
+        r#"<policy foo="default" User="a"><allow own="x"/><allow/>&foo;</policy>"#,
+    ] {
+        assert_ignores(
+            &busconfig(policy),
+            "malformed element `<policy>` ignored: missing attribute `context`, `user`, `group` \
+             or `at_console` at line 1, column 12",
+            Config::default(),
+        );
+    }
+}
+
+/// A rule is about connecting, owning names, sending or receiving, by its attributes. One that is
+/// about none of these, or about more than one, is ignored, as dbus-broker ignores it. dbus-daemon
+/// rejects it.
+#[test]
+fn rules_with_conflicting_or_missing_attributes_are_ignored() {
+    let conflicting = "conflicting attributes, of more than one of `user`, `group`, `own`, \
+                       `own_prefix`, `send_*` and `receive_*`";
+    let missing = "missing attribute `user`, `group`, `own`, `own_prefix`, `send_*`, `receive_*` \
+                   or `eavesdrop`";
+    for (attributes, reason) in [
+        (r#"group="wheel" user="root""#, conflicting),
+        (r#"own="x" own_prefix="y""#, conflicting),
+        (r#"own="x" user="root""#, conflicting),
+        (r#"send_destination="x" receive_sender="y""#, conflicting),
+        // Attributes that the bus ignores otherwise.
+        (
+            r#"send_requested_reply="true" receive_requested_reply="true""#,
+            conflicting,
+        ),
+        (
+            r#"eavesdrop="true" own="x" send_type="signal""#,
+            conflicting,
+        ),
+        ("", missing),
+        // Attributes that aren't enough to make a rule.
+        (r#"min_fds="1" max_fds="2""#, missing),
+        (r#"OWN="x""#, missing),
+    ] {
+        for rule in ["allow", "deny"] {
+            assert_ignores(
+                &policy(&format!(
+                    r#"<{rule} {attributes}>&foo;</{rule}><allow own="x"/>"#
+                )),
+                &format!("malformed element `<{rule}>` ignored: {reason} at line 1, column 38"),
+                Config {
+                    policies: vec![allow_own(Name::Exact("x".into()))],
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+/// A rule that has both `send_destination` and `send_destination_prefix` goes by the former, as it
+/// does for dbus-broker, which doesn't know the latter. dbus-daemon rejects it.
+#[test]
+fn send_destination_replaces_its_prefix() {
+    for (attributes, column, destination) in [
+        (
+            r#"send_destination="a.B" send_destination_prefix="a""#,
+            68,
+            Name::Exact("a.B".into()),
+        ),
+        (
+            r#"send_destination_prefix="a" send_destination="*""#,
+            45,
+            Name::Any,
+        ),
+    ] {
+        assert_ignores(
+            &policy(&format!("<allow {attributes}/>")),
+            &format!(
+                "attribute `send_destination_prefix` on `<allow>` ignored: `send_destination` \
+                 replaces it at line 1, column {column}"
+            ),
+            Config {
+                policies: vec![Policy::DefaultContext(vec![Rule {
+                    access: Access::Allow,
+                    operation: Operation::Send(SendOperation {
+                        destination: Some(destination),
+                        broadcast: None,
+                        message: MessageMatch::default(),
+                    }),
+                }])],
+                ..Default::default()
+            },
+        );
+    }
+}
+
 /// Names are taken whole, prefixes included, as dbus-daemon takes them, and an attribute with a
 /// prefix is an error, rather than one to ignore, as it may stand for one that busd knows. The
 /// attributes of an element need whitespace between them, as XML has it.
@@ -721,20 +855,6 @@ fn errors_say_where_they_are() {
             "<busconfig>\n<user>ünï &foo;</user></busconfig>",
             "unknown entity `&foo;` at line 2, column 11",
         ),
-        // The attributes of a rule or a policy that say more than one thing, or nothing.
-        (
-            "<busconfig>\n<policy user=\"a\">\n  <allow own=\"x\" own_prefix=\"y\"/></policy>\
-             </busconfig>",
-            "`own_prefix` cannot be combined with `own` in the same rule at line 3, column 3",
-        ),
-        (
-            "<busconfig>\n <policy user=\"a\" group=\"b\"/></busconfig>",
-            "`<policy>` has conflicting attributes at line 2, column 2",
-        ),
-        (
-            "<busconfig>\n <policy/></busconfig>",
-            "`<policy>` has no attribute that says whom it applies to at line 2, column 2",
-        ),
     ] {
         let Err(error) = Config::parse(document) else {
             panic!("{document:?} should fail to parse");
@@ -744,7 +864,8 @@ fn errors_say_where_they_are() {
 }
 
 /// Warnings give a line and a column, as errors do. For text where only whitespace may stand, they
-/// point past the whitespace that it starts with.
+/// point past the whitespace that it starts with, and for an attribute, they point at it, which may
+/// be on another line than its tag.
 #[test]
 fn warnings_say_where_they_are() {
     for (document, expected) in [
@@ -771,6 +892,21 @@ fn warnings_say_where_they_are() {
         (
             "<busconfig>\n\t<fork>\nyes</fork></busconfig>",
             &["unexpected content of `<fork>` ignored at line 2, column 2"],
+        ),
+        (
+            r#"<busconfig>
+  <policy context="default"
+          user="a">
+    <allow send_destination="a.B"
+           send_destination_prefix="a"/>
+  </policy>
+</busconfig>"#,
+            &[
+                "attribute `context` on `<policy>` ignored: `user` replaces it at line 2, \
+                 column 11",
+                "attribute `send_destination_prefix` on `<allow>` ignored: `send_destination` \
+                 replaces it at line 5, column 12",
+            ],
         ),
         // Each part that is ignored has a warning of its own.
         (
