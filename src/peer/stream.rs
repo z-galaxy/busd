@@ -69,8 +69,9 @@ impl FutureStream for Stream {
 /// A message of a peer that the bus doesn't pass on.
 #[derive(Debug)]
 pub enum Invalid {
-    /// Its body doesn't hold what its signature says: the bus disconnects the peer, as dbus-broker
-    /// does, since the bus passes bodies on without reading them.
+    /// Its body, or a header field that the bus doesn't know, doesn't hold what its signature
+    /// says: the bus disconnects the peer, as dbus-broker does. The bus passes bodies on without
+    /// reading them, and the specification requires such fields to be valid, though ignored.
     Body(zbus::Error),
     /// It carries more file descriptors than the bus can pass on, [`MAX_MESSAGE_FDS`]: the bus
     /// disconnects the peer.
@@ -89,7 +90,7 @@ impl fmt::Display for Invalid {
         match self {
             Self::Body(e) => write!(
                 f,
-                "a message whose body doesn't hold what its signature says: {e}"
+                "a message whose body or header fields don't hold what their signatures say: {e}"
             ),
             Self::TooManyFds => write!(
                 f,
