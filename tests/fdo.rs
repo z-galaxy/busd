@@ -55,7 +55,7 @@ fn every_call_to_the_bus_among_calls() {
 
 /// The `Interfaces` property of the bus lists the `org.freedesktop.DBus.Monitoring` and
 /// `org.freedesktop.DBus.Debug.Stats` interfaces and nothing else, every interface it lists is one
-/// that the bus introspects, and `Features` is empty.
+/// that the bus introspects, and `Features` lists `HeaderFiltering` alone.
 #[test]
 #[timeout(30000)]
 fn properties() {
@@ -432,7 +432,10 @@ async fn properties_client(address: String) -> anyhow::Result<()> {
         "unexpected interfaces: {names:?}"
     );
     let features = proxy.features().await?;
-    ensure!(features.is_empty(), "unexpected features: {features:?}");
+    ensure!(
+        features == ["HeaderFiltering"],
+        "unexpected features: {features:?}"
+    );
 
     let xml = fdo::IntrospectableProxy::builder(&conn)
         .destination(BUS_NAME)

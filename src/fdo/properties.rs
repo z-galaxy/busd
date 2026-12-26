@@ -61,9 +61,13 @@ impl Driver {
 /// The properties of the `org.freedesktop.DBus` interface.
 ///
 /// `Features` lists the abstract features of the bus, by which clients can tell its capabilities.
-/// busd has none of them. `Interfaces` lists the interfaces of the object of the bus, by which
-/// clients can tell its capabilities without parsing its introspection XML. The reference
-/// implementation of the bus has had `Interfaces` since version 1.11.x.
+/// busd has one of them, `HeaderFiltering`: it removes the header fields that it doesn't know from
+/// the messages that it passes on. So a client that gets a field that only a bus is to set can take
+/// it for the bus's, even if the bus is too old to know the field.
+///
+/// `Interfaces` lists the interfaces of the object of the bus, by which clients can tell its
+/// capabilities without parsing its introspection XML. The reference implementation of the bus has
+/// had `Interfaces` since version 1.11.x.
 ///
 /// `Interfaces` leaves out the interfaces that every bus has, as the specification says. It leaves
 /// out `org.freedesktop.DBus` and `org.freedesktop.DBus.Properties`, since a call to
@@ -76,7 +80,7 @@ const PROPERTIES: [&str; 2] = ["Features", "Interfaces"];
 fn value_of(property: &str) -> Variant<'static> {
     let values: Vec<&str> = match property {
         "Interfaces" => INTERFACES.to_vec(),
-        _ => Vec::new(),
+        _ => vec!["HeaderFiltering"],
     };
 
     Variant::from(values)
