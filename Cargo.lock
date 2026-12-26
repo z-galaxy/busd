@@ -1280,9 +1280,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_xml"
-version = "6.1.0"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8599bfc7bac4950ed381837e6116769590609fdc6941f2a80ff6a1111e04170"
+checksum = "89703f15daa1b80f58192187b96a0725781b37bda71c448320e92e4b6a561e3e"
 dependencies = [
  "winnow",
  "zbus",
