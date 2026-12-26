@@ -24,6 +24,7 @@ use crate::{
 ///
 /// This stream ensures the following for each message produced:
 ///
+/// * It has no header fields that the bus doesn't know.
 /// * Its body holds what its signature says.
 /// * It carries no more file descriptors than the bus can pass on, [`MAX_MESSAGE_FDS`].
 /// * It has neither the interface nor the path that the specification reserves for local use.
@@ -69,6 +70,14 @@ impl FutureStream for Stream {
 /// A message of a peer that the bus doesn't pass on.
 #[derive(Debug)]
 pub enum Invalid {
+    /// It has header fields that the bus doesn't know: the bus disconnects the peer. A recipient
+    /// may stop reading its connection on such a field, as zbus did before 6.9.0, or know it as
+    /// one that only the bus sets, and take the peer's for the bus's.
+    ///
+    /// This departs from the specification on purpose, to protect the recipients. The
+    /// specification requires implementations to accept and ignore such fields, and recommends
+    /// that a bus remove them from the messages that it relays. dbus-broker passes them on.
+    UnknownFields,
     /// Its body doesn't hold what its signature says: the bus disconnects the peer, as dbus-broker
     /// does, since the bus passes bodies on without reading them.
     Body(zbus::Error),
@@ -87,6 +96,7 @@ impl fmt::Display for Invalid {
     /// What the peer sent, to go on from "Disconnecting the peer, as it sent".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnknownFields => write!(f, "a message with unknown header fields"),
             Self::Body(e) => write!(
                 f,
                 "a message whose body doesn't hold what its signature says: {e}"
@@ -107,6 +117,12 @@ impl fmt::Display for Invalid {
 
 /// `msg`, which the peer `unique_name` sent, with its sender field set if it has none.
 fn checked(msg: Message, unique_name: &OwnedUniqueName) -> Result<Message, Invalid> {
+    // The bus passes messages on with the header fields that they came with. This goes before the
+    // check of the body, which checks the values of such fields too, and would blame the body.
+    if msg.has_unknown_header_fields() {
+        return Err(Invalid::UnknownFields);
+    }
+
     // The bus passes the bodies of messages on without deserializing them, so it checks each body
     // here. It disconnects a peer that sends a body that doesn't hold what its signature says, as
     // dbus-broker does.
@@ -209,6 +225,41 @@ mod tests {
     use zbus::wire::Fd;
 
     use super::*;
+
+    /// A message with a header field that the bus doesn't know is a violation, whether or not the
+    /// value of the field is valid, and even if the bus would otherwise only drop the message.
+    #[test]
+    fn header_fields_are_checked() {
+        let peer = OwnedUniqueName::try_from(":busd.1").unwrap();
+        // The message of `builder` with a sender field, whose code becomes `code`, and the first
+        // byte of whose value becomes `first`.
+        let with_field = |builder: message::Builder<'_>, code, first| {
+            let msg = builder.sender(&peer).build(&()).unwrap();
+            let mut bytes = msg.data().to_vec();
+            let field = bytes
+                .windows(4)
+                .position(|start| start == [SENDER, 1, b's', 0])
+                .unwrap();
+            bytes[field] = code;
+            bytes[field + 8] = first;
+
+            Message::from_parts(bytes, &mut vec![]).unwrap()
+        };
+        let signal = || Message::signal("/org/busd/Test", "org.busd.Test", "Fields");
+
+        for (builder, code, first) in [
+            (signal(), 10, b':'),
+            // The value of the field isn't UTF-8.
+            (signal(), 255, 0xff),
+            // The bus would otherwise only drop a call without a destination, and serve the peer
+            // on.
+            (Message::method_call("/org/busd/Test", "Fields"), 10, b':'),
+        ] {
+            let refused = checked(with_field(builder, code, first), &peer).unwrap_err();
+            assert_eq!(refused.to_string(), "a message with unknown header fields");
+        }
+        checked(with_field(signal(), SENDER, b':'), &peer).unwrap();
+    }
 
     /// A message whose body doesn't hold what its signature says (a boolean of 2) is a violation,
     /// even a message that the bus would otherwise only drop. A message whose body does (a boolean

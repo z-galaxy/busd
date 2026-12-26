@@ -10,6 +10,17 @@ use zbus::{fdo::DBusProxy, message, names::OwnedUniqueName, MatchRule, Message, 
 const PATH: &str = "/org/zbus/InvalidMessages";
 const INTERFACE: &str = "org.zbus.InvalidMessages";
 
+/// A client that sends a signal with a header field that the bus doesn't know gets disconnected,
+/// and the signal goes nowhere.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn unknown_header_field() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(unknown_header_field_));
+}
+
 /// A client that sends a message whose body doesn't hold what its signature says gets
 /// disconnected, and the message goes nowhere.
 #[test]
@@ -62,6 +73,27 @@ fn local_method_call() {
     init_tracing();
 
     busd::testing::block_on(with_bus(local_method_call_));
+}
+
+async fn unknown_header_field_(address: String) -> anyhow::Result<()> {
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .interface(INTERFACE)
+        .build()?;
+    let with_sender = Message::signal(PATH, INTERFACE, "Unknown")
+        .sender(":busd.1")
+        .build(&())?;
+    // The code of the sender field, which the signature of its value follows, becomes one that the
+    // bus doesn't know.
+    let mut bytes = with_sender.data().to_vec();
+    let code = bytes
+        .windows(4)
+        .position(|start| start == [7, 1, b's', 0])
+        .unwrap();
+    bytes[code] = 10;
+    let unknown = Message::from_parts(bytes, &mut vec![])?;
+
+    refused_signal(&address, rule, &unknown).await
 }
 
 async fn invalid_body_(address: String) -> anyhow::Result<()> {
@@ -118,7 +150,7 @@ async fn local_interface_(address: String) -> anyhow::Result<()> {
         .build()?;
     let local = Message::signal(PATH, LOCAL_INTERFACE, "Disconnected").build(&())?;
 
-    local_signal(&address, rule, &local).await
+    refused_signal(&address, rule, &local).await
 }
 
 async fn local_path_(address: String) -> anyhow::Result<()> {
@@ -128,7 +160,7 @@ async fn local_path_(address: String) -> anyhow::Result<()> {
         .build()?;
     let local = Message::signal(LOCAL_PATH, INTERFACE, "Disconnected").build(&())?;
 
-    local_signal(&address, rule, &local).await
+    refused_signal(&address, rule, &local).await
 }
 
 async fn local_method_call_(address: String) -> anyhow::Result<()> {
@@ -166,19 +198,19 @@ async fn local_method_call_(address: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A recipient that matches `rule` gets the signals that a client sends before `local`, which the
+/// A recipient that matches `rule` gets the signals that a client sends before `refused`, which the
 /// bus disconnects the client for, and those that another one sends after it, and nothing between.
-async fn local_signal(
+async fn refused_signal(
     address: &str,
     rule: MatchRule<'static>,
-    local: &Message,
+    refused: &Message,
 ) -> anyhow::Result<()> {
     let recipient = connect(address).await?;
     let mut signals = MessageStream::for_match_rule(rule, &recipient, None).await?;
     let sender = connect(address).await?;
 
     sender.send(&signal("Valid", &[1, 0, 0, 0])?).await?;
-    sender.send(local).await?;
+    sender.send(refused).await?;
     sender.closed().await;
     let other = connect(address).await?;
     other.send(&signal("Next", &[0, 0, 0, 0])?).await?;
