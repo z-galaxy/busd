@@ -158,6 +158,12 @@ version = "0.3.0"
 default-features = false
 features = ["testing"]
 
+# The next release of zbus adds API that busd needs: whether a message has header fields that zbus
+# doesn't know. Until it is out, busd builds on a commit of zbus.
+[patch.crates-io.zbus]
+git = "https://github.com/z-galaxy/zbus"
+rev = "7cc21ca91b3daf54d34b1b54a6be08ac1cde9ef6"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
