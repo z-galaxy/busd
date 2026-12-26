@@ -5,7 +5,11 @@ use busd::testing::{connect, init_tracing, with_bus};
 use futures_util::TryStreamExt;
 use ntest::timeout;
 use tracing::instrument;
-use zbus::{fdo::DBusProxy, message, MatchRule, Message, MessageStream};
+use zbus::{
+    fdo::DBusProxy,
+    message::{self, Flags},
+    MatchRule, Message, MessageStream,
+};
 
 /// A signal that a client sends with a header field that the bus doesn't know gets to its recipient
 /// without the field.
@@ -16,6 +20,17 @@ fn unknown_field() {
     init_tracing();
 
     busd::testing::block_on(with_bus(unknown_field_));
+}
+
+/// A signal that a client sends with two flags, one of which the bus doesn't know, gets to its
+/// recipient with the other one alone.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn unknown_flag() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(unknown_flag_));
 }
 
 async fn unknown_field_(address: String) -> anyhow::Result<()> {
@@ -39,6 +54,21 @@ async fn unknown_field_(address: String) -> anyhow::Result<()> {
     );
     let body: String = msg.body().deserialize()?;
     ensure!(body == "body", "the body is {body:?}");
+
+    Ok(())
+}
+
+async fn unknown_flag_(address: String) -> anyhow::Result<()> {
+    let signal = Message::signal(PATH, INTERFACE, "Unknown")
+        .with_flags(Flags::NO_AUTO_START | Flags::from_bits_retain(0x40))
+        .build(&())?;
+
+    let msg = relayed(&address, &signal).await?;
+    let flags = msg.primary_header().flags();
+    ensure!(
+        flags == Flags::NO_AUTO_START,
+        "the signal got to its recipient with {flags:?}",
+    );
 
     Ok(())
 }

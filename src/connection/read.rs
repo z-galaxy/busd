@@ -12,7 +12,10 @@ use std::{
 };
 
 use futures_util::Stream;
-use zbus::{message::PrimaryHeader, Message, OwnedGuid};
+use zbus::{
+    message::{Flags, PrimaryHeader},
+    Message, OwnedGuid,
+};
 use zruntime::{net::unix::UnixStream, Local};
 
 use super::handshake::{write_answer, Server};
@@ -26,6 +29,13 @@ use crate::trace;
 /// buffer without reading again. A message longer than 4 KiB gets its own allocation, and the rest
 /// of the message is read straight into it. What the client sent and the bus didn't read waits in
 /// the socket.
+///
+/// # Flags
+///
+/// The reader clears the flags that the bus doesn't know, so that the bus passes none of them on.
+/// The specification asks for such flags to be ignored, but a recipient may stop reading from its
+/// connection when it receives a message with one, as zbus did before 6.0. Clients do send them:
+/// dbus-java sets one of its own, 0x40, on each of its asynchronous calls.
 ///
 /// # File descriptors
 ///
@@ -388,9 +398,11 @@ impl Reader {
         Poll::Ready(Ok(read))
     }
 
-    /// The message of `bytes`, which hold exactly one message, with the file descriptors that its
-    /// header counts, taken from the front of the waiting FDs.
-    fn frame(&mut self, bytes: Vec<u8>) -> zbus::Result<Message> {
+    /// The message of `bytes`, which hold exactly one message, without the flags that the bus
+    /// doesn't know, and with the file descriptors that its header counts, taken from the front of
+    /// the waiting FDs.
+    fn frame(&mut self, mut bytes: Vec<u8>) -> zbus::Result<Message> {
+        bytes[FLAGS] &= Flags::all().bits();
         // Fewer FDs than the header counts are an error of the message, which takes none of them.
         let waiting = self.fds.len();
         let msg = match Message::from_parts(bytes, &mut self.fds) {
@@ -501,6 +513,9 @@ fn handshake(what: &str) -> zbus::Error {
 /// The size of the start of a message that tells its length: the primary header, and the length of
 /// the header fields, which [`PrimaryHeader::parse_with_len`] reads. No message is shorter.
 const MIN_MESSAGE_SIZE: usize = 16;
+
+/// Where the flags of a message lie in its bytes.
+const FLAGS: usize = 2;
 
 /// How many bytes a [`Reader`] reads at a time, at most, as zbus reads.
 ///

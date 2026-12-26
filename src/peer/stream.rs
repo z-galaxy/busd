@@ -25,7 +25,7 @@ use crate::{
 /// This stream ensures the following for each message produced:
 ///
 /// * It has no header fields that the bus doesn't know: the stream removes them, as the
-///   specification recommends to a bus.
+///   specification recommends to a bus. Nor has it such flags, which its [`Reader`] clears.
 /// * Its body holds what its signature says.
 /// * It carries no more file descriptors than the bus can pass on, [`MAX_MESSAGE_FDS`].
 /// * It has neither the interface nor the path that the specification reserves for local use.

@@ -13,7 +13,7 @@ use std::{
 use futures_util::{future::join, poll, StreamExt};
 use ntest::timeout;
 use serde_bytes::Bytes;
-use zbus::{wire::Fd, Guid, MessageStream};
+use zbus::{message::Flags, wire::Fd, Guid, MessageStream};
 use zruntime::Task;
 #[cfg(target_os = "linux")]
 use {
@@ -92,6 +92,28 @@ fn messages_longer_than_the_buffer() {
         let ((), read) = join(write_all(&client, &bytes, &[]), reading).await;
         for (read, msg) in read.iter().zip(&msgs) {
             assert_eq!(read.data().bytes(), msg.data().bytes());
+        }
+    });
+}
+
+/// A message comes without the flags that the bus doesn't know, and otherwise as it was sent, be it
+/// longer than the reader reads at a time or not.
+#[test]
+#[timeout(30000)]
+fn unknown_flags_are_cleared() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        let known = Flags::all().bits();
+
+        for msg in [signal(10, 1), signal(5_000, 2)] {
+            for (sent, cleared) in [(known | 0x40, known), (!known, 0)] {
+                let mut bytes = msg.data().to_vec();
+                bytes[2] = sent;
+                send_raw(&client, &bytes, &[]);
+                bytes[2] = cleared;
+                assert_eq!(next(&mut reader).await.data().bytes(), bytes);
+            }
         }
     });
 }
