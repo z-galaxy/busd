@@ -54,6 +54,10 @@ name = "compare"
 harness = false
 bench = false
 
+[lints.clippy]
+# Use `<module>/mod.rs` when a module has submodules in separate files.
+self_named_module_files = "warn"
+
 [dependencies]
 # The bus reads and writes the messages of its clients itself, so it builds on zbus through its
 # `core` and `core-p2p` features alone, without zbus's connections. `core-p2p` is for the GUID that
