@@ -104,7 +104,7 @@ argument parsing via clap). Key modules:
   systemd of its own (`benches/bus/handover.rs`).
 - **`connection/`** — the bus's end of each client's connection: its reads (`read.rs`), its
   writes (`write.rs`, and `Connection` in `mod.rs`), its handshake (`handshake.rs`), its
-  credentials, and, on Linux, its records for a hand-over (`handover.rs`).
+  credentials, and, on Linux, its records for a hand-over (`handover/mod.rs`).
 - **`peer/`** — the state of one connection. A connection starts as a peer and can become a
   monitor (an eavesdropper); `client.rs` holds the state that both share.
 - **`peers/`** — the set of connected peers, as a handle that the bus and the task that answers
@@ -113,9 +113,9 @@ argument parsing via clap). Key modules:
   `serve.rs` is the task that reads a peer's messages, `forward.rs` picks the recipients of each
   message, and `outbox.rs` collects what a batch sends to each recipient. `chores.rs` counts the
   bus's own work, such as the calls to the bus that it has yet to answer, which a hand-over waits
-  for, `stats.rs` gathers the statistics, and `handover.rs` builds and restores the state that goes
-  to the next instance.
-- **`name_registry.rs`** — ownership of well-known bus names.
+  for, `stats.rs` gathers the statistics, and `handover/mod.rs` builds and restores the state that
+  goes to the next instance.
+- **`name_registry/`** — ownership of well-known bus names.
 - **`match_rules.rs`** — match-rule parsing and signal delivery.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one
   at a time, out of a queue that the peers' tasks fill (`mod.rs`). The bus forwards its replies
