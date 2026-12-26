@@ -131,7 +131,10 @@ fn properties_of_the_bus() {
 
         let reply = call(&conn, PATH, PROPERTIES, "Get", &(BUS_NAME, "Features")).await;
         let features: Vec<String> = reply.body().deserialize::<OwnedVariant>()?.try_into()?;
-        ensure!(features.is_empty(), "the bus has the features {features:?}");
+        ensure!(
+            features == ["HeaderFiltering"],
+            "the bus has the features {features:?}"
+        );
         let reply = call(&conn, PATH, PROPERTIES, "Get", &(BUS_NAME, "Interfaces")).await;
         let interfaces: Vec<String> = reply.body().deserialize::<OwnedVariant>()?.try_into()?;
         ensure!(
