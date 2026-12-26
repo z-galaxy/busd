@@ -1,6 +1,6 @@
 use std::{
     fmt, io,
-    os::fd::AsFd,
+    os::fd::{AsFd, OwnedFd},
     pin::Pin,
     task::{ready, Context, Poll},
 };
@@ -24,6 +24,8 @@ use crate::{
 ///
 /// This stream ensures the following for each message produced:
 ///
+/// * It has no header fields that the bus doesn't know: the stream removes them, as the
+///   specification recommends to a bus.
 /// * Its body holds what its signature says.
 /// * It carries no more file descriptors than the bus can pass on, [`MAX_MESSAGE_FDS`].
 /// * It has neither the interface nor the path that the specification reserves for local use.
@@ -106,11 +108,13 @@ impl fmt::Display for Invalid {
     }
 }
 
-/// `msg`, which the peer `unique_name` sent, with its sender field set if it has none.
+/// `msg`, which the peer `unique_name` sent, without the header fields that the bus doesn't know,
+/// and with its sender field set if it has none.
 fn checked(msg: Message, unique_name: &OwnedUniqueName) -> Result<Message, Invalid> {
     // The bus passes the bodies of messages on without deserializing them, so it checks each body
     // here. It disconnects a peer that sends a body that doesn't hold what its signature says, as
-    // dbus-broker does.
+    // dbus-broker does. This also checks the header fields that the bus doesn't know, which it
+    // removes below.
     msg.body().validate().map_err(Invalid::Body)?;
 
     // Passing such a message on would fail, and get its recipients disconnected.
@@ -136,12 +140,20 @@ fn checked(msg: Message, unique_name: &OwnedUniqueName) -> Result<Message, Inval
     }
 
     // Ensure sender field is present. If it is not we add it using the unique name of the peer, as
-    // most clients leave it out.
+    // most clients leave it out. Header fields that the bus doesn't know go at the same time, so
+    // that the bus copies the message only once.
     match header.sender() {
-        Some(sender) if *sender == *unique_name => Ok(msg),
-        Some(_) => Err(Invalid::Dropped(anyhow!(
+        Some(sender) if *sender != *unique_name => Err(Invalid::Dropped(anyhow!(
             "failed to parse message: Invalid sender field"
         ))),
+        _ if msg.has_unknown_header_fields() => {
+            let new_msg =
+                remove_unknown_fields(&msg, unique_name).map_err(|e| Invalid::Dropped(e.into()))?;
+            trace!("Removed unknown header fields from message: {:?}", new_msg);
+
+            Ok(new_msg)
+        }
+        Some(_) => Ok(msg),
         None => {
             let new_msg = add_sender(&msg, unique_name).map_err(|e| Invalid::Dropped(e.into()))?;
             trace!("Added sender field to message: {:?}", new_msg);
@@ -149,6 +161,20 @@ fn checked(msg: Message, unique_name: &OwnedUniqueName) -> Result<Message, Inval
             Ok(new_msg)
         }
     }
+}
+
+/// `msg` without the header fields that the bus doesn't know, and with `sender` for its sender
+/// field.
+///
+/// Its header is written anew from its [`message::Header`], which leaves such fields out.
+fn remove_unknown_fields(msg: &Message, sender: &UniqueName<'_>) -> zbus::Result<Message> {
+    let body = msg.body();
+    let fds = duplicate_fds(msg)?.into_iter().map(Into::into).collect();
+    let builder = message::Builder::from(msg.header()).sender(sender);
+
+    // SAFETY: The body is that of `msg`, and so are its signature, its file descriptors and its
+    // byte order, which the header holds. So the new message is as valid as `msg`.
+    unsafe { builder.build_raw_body(body.data(), body.signature().clone(), fds) }
 }
 
 /// `msg`, which has no sender field, with `sender` for one, appended to its header fields, as
@@ -181,15 +207,18 @@ fn add_sender(msg: &Message, sender: &UniqueName<'_>) -> zbus::Result<Message> {
     new.push(0);
     new.resize(body_offset, 0);
     new.extend_from_slice(body);
-    // The copy carries duplicates of the FDs of `msg`, as with `with_sender`: `msg` goes with its
-    // own. They are as many as its header counts, as that of `msg` did.
-    let mut fds = data
+
+    Message::from_parts(new, &mut duplicate_fds(msg)?)
+}
+
+/// Duplicates of the file descriptors of `msg`, for a copy of it, which carries as many. `msg` goes
+/// with its own, as with zbus's `Message::with_sender`.
+fn duplicate_fds(msg: &Message) -> io::Result<Vec<OwnedFd>> {
+    msg.data()
         .fds()
         .iter()
         .map(|fd| fd.as_fd().try_clone_to_owned())
-        .collect::<io::Result<_>>()?;
-
-    Message::from_parts(new, &mut fds)
+        .collect()
 }
 
 /// The interface that the specification reserves for the signal that a library raises locally.
@@ -210,6 +239,47 @@ mod tests {
     use zbus::wire::Fd;
 
     use super::*;
+
+    /// A message with header fields that the bus doesn't know comes out as it does without them,
+    /// with and without the sender field of its peer.
+    #[test]
+    fn unknown_header_fields_are_removed() {
+        let peer = OwnedUniqueName::try_from(":busd.42").unwrap();
+        let files = [(); 2].map(|()| File::open("/dev/null").unwrap());
+        for endian in [Endian::Little, Endian::Big] {
+            // The signature of a body of one structure differs from that of a body of its fields.
+            let structure = Message::signal("/a", "a.b", "C")
+                .endian(endian)
+                .build(&((1u32, "abc"),))
+                .unwrap();
+            for msg in messages(endian, &files).into_iter().chain([structure]) {
+                let with_sender = add_sender(&msg, &peer).unwrap();
+                for msg in [msg, with_sender] {
+                    let passed = checked(with_unknown_fields(&msg, 1), &peer).unwrap();
+                    let expected = checked(msg, &peer).unwrap();
+
+                    assert!(!passed.has_unknown_header_fields(), "{passed:?}");
+                    assert_eq!(passed.header().sender(), Some(&peer.as_ref()));
+                    assert_eq!(but_sender(&passed.header()), but_sender(&expected.header()));
+                    assert_eq!(passed.body().data().bytes(), expected.body().data().bytes());
+                    assert_eq!(passed.data().fds().len(), expected.data().fds().len());
+                }
+            }
+        }
+    }
+
+    /// A header field that the bus doesn't know whose value isn't what its signature says (a
+    /// boolean of 2) is a violation.
+    #[test]
+    fn unknown_header_fields_are_checked() {
+        let peer = OwnedUniqueName::try_from(":busd.42").unwrap();
+        let msg = Message::signal("/org/busd/Test", "org.busd.Test", "Bool")
+            .build(&())
+            .unwrap();
+
+        let refused = checked(with_unknown_fields(&msg, 2), &peer);
+        assert!(matches!(refused, Err(Invalid::Body(_))), "{refused:?}");
+    }
 
     /// A message whose body doesn't hold what its signature says (a boolean of 2) is a violation,
     /// even a message that the bus would otherwise only drop. A message whose body does (a boolean
@@ -266,6 +336,30 @@ mod tests {
                 ours.body().validate().unwrap();
             }
         }
+    }
+
+    /// `msg` with two more header fields, whose codes the bus doesn't know: one before the others,
+    /// and one after them. Each holds a boolean of `value`.
+    fn with_unknown_fields(msg: &Message, value: u32) -> Message {
+        let data = msg.data();
+        let endian = data.context().endian();
+        let fields_end = 16 + endian.read_u32(&data[12..16]) as usize;
+        let field = |code| {
+            let mut field = [code, 1, b'b', 0, 0, 0, 0, 0];
+            endian.write_u32(&mut field[4..], value);
+
+            field
+        };
+        let mut bytes = data[..16].to_vec();
+        bytes.extend_from_slice(&field(10));
+        bytes.extend_from_slice(&data[16..fields_end]);
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        bytes.extend_from_slice(&field(255));
+        let fields_len = bytes.len() - 16;
+        endian.write_u32(&mut bytes[12..16], fields_len as u32);
+        bytes.extend_from_slice(msg.body().data());
+
+        Message::from_parts(bytes, &mut duplicate_fds(msg).unwrap()).unwrap()
     }
 
     /// Four messages of `endian` without a sender field, each with its own serial:
