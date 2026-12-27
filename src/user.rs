@@ -105,28 +105,16 @@ impl Charge {
     /// of `user` as it may already.
     ///
     /// A user may have the bus keep as many objects of its own as it has left. Another user may
-    /// only have it keep a share of those, as with dbus-broker: one more object, for a user that
-    /// has `share` objects of `user` already, needs `(share + 1) * (n + 1) - share` objects or more
-    /// left, where `n` is the number of users that have any objects of `user`, counting `actor` in.
-    /// So, once charged, `actor` has at most 1/(n + 1) of the objects of `user` that no other user
-    /// has: those left and its own.
+    /// only have it keep a share of those, as with dbus-broker: once the object is charged, `user`
+    /// has to have `share * n` objects or more left, where `share` is how many of its objects
+    /// `actor` has, and `n` the number of users that have any, both counting the new object in. So
+    /// `actor` has at most 1/(n + 1) of the objects of `user` that no other user has: those left
+    /// and its own.
     pub fn new(user: &Rc<User>, actor: &User) -> Option<Self> {
-        let objects = user.objects();
-        let left = objects.max.saturating_sub(objects.used);
-        let share = objects.shares.get(&actor.uid).copied().unwrap_or(0);
-        let allowed = if actor.uid == user.uid {
-            left > 0
-        } else {
-            let users = objects.shares.len() + usize::from(share == 0);
-            (share + 1)
-                .checked_mul(users + 1)
-                .is_some_and(|needed| needed - share <= left)
-        };
-        if !allowed {
-            return None;
-        }
+        let (charge, allowed) = Self::count(user, actor);
 
-        Some(Self::kept(user, actor, objects))
+        // Dropping the charge takes its object off the account again.
+        allowed.then_some(charge)
     }
 
     /// Charge an object to `user`, on behalf of `actor`, that another instance of the bus handed
@@ -137,19 +125,20 @@ impl Charge {
     /// allows `actor` depends on.
     #[cfg(target_os = "linux")]
     pub(crate) fn taken_over(user: &Rc<User>, actor: &User) -> Self {
-        Self::kept(user, actor, user.objects())
+        let (charge, _allowed) = Self::count(user, actor);
+
+        charge
     }
 
-    /// Charge an object to `user`, on behalf of `actor`, in `objects`, the account of `user`.
-    fn kept(user: &Rc<User>, actor: &User, mut objects: RefMut<'_, Objects>) -> Self {
-        objects.used += 1;
-        *objects.shares.entry(actor.uid).or_default() += 1;
-        drop(objects);
-
-        Self {
+    /// Charge an object to `user`, on behalf of `actor`, and tell whether `actor` may have it.
+    fn count(user: &Rc<User>, actor: &User) -> (Self, bool) {
+        let allowed = user.objects().add(user.uid, actor.uid);
+        let charge = Self {
             user: user.clone(),
             actor: actor.uid,
-        }
+        };
+
+        (charge, allowed)
     }
 }
 
@@ -195,6 +184,22 @@ struct Objects {
     shares: HashMap<u32, usize, foldhash::fast::RandomState>,
 }
 
+impl Objects {
+    /// Count an object that the bus keeps for the user, `user`, on behalf of `actor`, and tell
+    /// whether `actor` may have it, as [`Charge::new`] has it.
+    fn add(&mut self, user: u32, actor: u32) -> bool {
+        self.used += 1;
+        let share = self.shares.entry(actor).or_default();
+        *share += 1;
+        let share = *share;
+        let Some(left) = self.max.checked_sub(self.used) else {
+            return false;
+        };
+
+        actor == user || share.saturating_mul(self.shares.len()) <= left
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,14 +224,14 @@ mod tests {
         // An object of its own, as each peer of a user is.
         let own = Charge::new(&user, &user).unwrap();
 
-        // With 11 objects left, and the user and the first one with any, the first takes one more
-        // as long as `(share + 1) * 3 - share` of them are left: 3, 5 and 7 for its first three,
-        // but not 9 for a fourth, with 8 left.
+        // With 2 users that have any, the user itself and the first one, the first takes one more
+        // as long as `share * 2` objects are left then: 10, 9 and 8 are, for its first three, which
+        // need 2, 4 and 6, but only 7 would be for a fourth, which needs 8.
         let firsts = charge_all(&user, &first);
         assert_eq!(firsts.len(), 3);
-        // With 8 left, and 3 users with any, the second takes one more as long as
-        // `(share + 1) * 4 - share` of them are left: 4 and 7 for its first two, but not 10 for a
-        // third, with 6 left.
+        // With 3 users that have any, the second takes one more as long as `share * 3` objects are
+        // left then: 7 and 6 are, for its first two, which need 3 and 6, but only 5 would be for a
+        // third, which needs 9.
         let seconds = charge_all(&user, &second);
         assert_eq!(seconds.len(), 2);
         // The user itself takes all of those that are left.
@@ -250,8 +255,8 @@ mod tests {
         let other = users.user(2);
         let _own = Charge::new(&user, &user).unwrap();
 
-        // With 2 objects left, the first object of another user needs `(0 + 1) * (2 + 1) - 0` of
-        // them, as the other one counts itself in with the user.
+        // The first object of the other user needs `1 * 2` objects left, as the other one counts in
+        // with the user itself, but only one would be.
         assert!(Charge::new(&user, &other).is_none());
         assert!(!user.objects().shares.contains_key(&2));
     }
