@@ -29,7 +29,7 @@ use std::{
 
 use futures_util::future::try_join_all;
 use zbus::{connection, names::BusName};
-use zruntime::mpmc;
+use zruntime::sync::mpmc;
 
 use super::{calls::hammer, print_elapsed, serve};
 use crate::{calls::Result, shared::SharedConnection};

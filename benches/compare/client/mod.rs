@@ -35,7 +35,7 @@ use std::{
 };
 
 use zbus::{names::BusName, Connection, MatchRule, MessageStream};
-use zruntime::mpmc;
+use zruntime::sync::mpmc;
 
 use crate::{
     calls::{service, Result},
