@@ -25,7 +25,7 @@ pub struct Client {
     match_rules: MatchRules,
     /// The client as an object that the bus keeps for its user, as in dbus-broker. This holds for
     /// a peer and for the monitor that the peer becomes.
-    _charge: Charge,
+    charge: Charge,
     /// Notified when the client leaves, when it becomes a monitor, and when the bus pauses to hand
     /// over, so that the task that serves the client checks why.
     canceled: Canceled,
@@ -60,6 +60,11 @@ impl Client {
 
     pub fn unique_name(&self) -> &OwnedUniqueName {
         &self.unique_name
+    }
+
+    /// The uid of the user of the client, which the client is charged to.
+    pub fn uid(&self) -> u32 {
+        self.charge.user()
     }
 
     pub fn match_rules(&self) -> &MatchRules {
@@ -163,7 +168,7 @@ impl Client {
             connection,
             id,
             match_rules,
-            _charge: charge,
+            charge,
             canceled: Canceled::default(),
             #[cfg(target_os = "linux")]
             paused: None,

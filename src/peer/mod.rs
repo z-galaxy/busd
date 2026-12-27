@@ -19,7 +19,7 @@ use crate::{
     match_rules::MatchRules,
     name_registry::NameRegistry,
     policy::PeerPolicy,
-    user::{Charge, User},
+    user::Charge,
 };
 
 /// A peer connection.
@@ -28,7 +28,6 @@ pub struct Peer {
     client: Client,
     /// The most match rules that the peer had at a time, since this instance of the bus has it.
     peak_match_rules: usize,
-    user: Rc<User>,
     /// The credentials of the client, as its socket reported them when the client connected, or
     /// when the bus took the client over.
     credentials: Rc<ConnectionCredentials>,
@@ -42,8 +41,7 @@ impl Peer {
     /// `socket` has authenticated to the bus of `guid`.
     ///
     /// The client has `credentials`, as its socket reports them, and the bus gives it
-    /// `send_timeout` to take each message. The peer is of `user`, and `charge` counts it as an
-    /// object of that user.
+    /// `send_timeout` to take each message. The peer is of the user that `charge` charges it to.
     ///
     /// It fails if `credentials` tell no user, if the socket can't go on the `LocalRuntime` that
     /// the calling thread runs, or if the handshake does.
@@ -53,17 +51,16 @@ impl Peer {
         socket: std::os::unix::net::UnixStream,
         credentials: ConnectionCredentials,
         send_timeout: Duration,
-        user: Rc<User>,
         charge: Charge,
     ) -> Result<(Self, Stream)> {
         debug_assert_ne!(id, BUS_ID, "a client numbered as the bus");
         // A client authenticates with the EXTERNAL mechanism, the only one that dbus-broker takes
         // too: as the uid that its socket tells, which `credentials` tell too.
-        let uid = credentials
+        let socket_uid = credentials
             .unix_user_id()
             .context("The client has no user")?;
         let (reader, connection) =
-            Connection::accept(socket, guid, uid, unique_name(id), send_timeout).await?;
+            Connection::accept(socket, guid, socket_uid, unique_name(id), send_timeout).await?;
         trace!("created: {:?}", connection);
         let client = Client::new(Rc::new(connection), id, MatchRules::default(), charge);
 
@@ -71,7 +68,6 @@ impl Peer {
         Ok(Self::assemble(
             client,
             reader,
-            user,
             Rc::new(credentials),
             PeerPolicy::default(),
             false,
@@ -83,9 +79,9 @@ impl Peer {
         &self.client
     }
 
-    /// The user of the peer.
-    pub fn user(&self) -> &Rc<User> {
-        &self.user
+    /// The uid of the user of the peer.
+    pub fn uid(&self) -> u32 {
+        self.client.uid()
     }
 
     /// The gids of the client of the peer, as its credentials tell; none where they can't be told.
@@ -203,7 +199,6 @@ impl Peer {
         let uid = credentials
             .unix_user_id()
             .context("The client has no user")?;
-        let user = users.user(uid);
         // The client authenticated with the instance of the bus that handed it over, and the
         // connection goes on from where that instance left it. The reader yields the bytes that
         // the previous instance read from the client and didn't take, from the start of a message,
@@ -211,14 +206,13 @@ impl Peer {
         // write to the client before anything else.
         let (reader, connection) = Connection::taken_over(handover, unique_name(id), send_timeout)?;
         trace!("handed over: {:?}", connection);
-        let charge = Charge::taken_over(&user, &user);
+        let charge = Charge::taken_over(users, uid, uid);
         let client = Client::new(Rc::new(connection), id, match_rules, charge);
 
         // The bus gives the peer its policy as it adds the peer.
         Ok(Self::assemble(
             client,
             reader,
-            user,
             Rc::new(credentials),
             PeerPolicy::default(),
             greeted,
@@ -238,12 +232,10 @@ impl Peer {
     }
 
     /// Build a peer from `client`, and the stream of the peer's messages, which `reader` reads. The
-    /// peer belongs to `user`, its client has `credentials`, it has `policy`, and it called `Hello`
-    /// if `greeted`.
+    /// client has `credentials`, the peer has `policy`, and it called `Hello` if `greeted`.
     fn assemble(
         client: Client,
         reader: Reader,
-        user: Rc<User>,
         credentials: Rc<ConnectionCredentials>,
         policy: PeerPolicy,
         greeted: bool,
@@ -251,7 +243,6 @@ impl Peer {
         let peer = Self {
             peak_match_rules: client.match_rules().len(),
             client,
-            user,
             credentials,
             policy,
             greeted,

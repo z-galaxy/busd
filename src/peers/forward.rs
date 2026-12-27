@@ -19,7 +19,9 @@ use crate::{
     name_registry::NameRegistry,
     peer::{Monitor, Peer, Recipient, BUS_ID},
     policy::{Facts, PeerPolicy},
-    trace, warn,
+    trace,
+    user::Users,
+    warn,
 };
 
 impl Peers {
@@ -94,7 +96,8 @@ impl Peers {
         // the borrow ends.
         {
             let mut routing = self.routing_mut();
-            let mut router = Router::new(&mut routing, sender, &self.inner.itself);
+            let mut router =
+                Router::new(&mut routing, sender, &self.inner.itself, &self.inner.users);
             for (i, msg) in msgs.iter().enumerate() {
                 if msg.message_type() == message::Type::Signal {
                     router.signal(msgs, i, outbox);
@@ -199,10 +202,18 @@ struct Router<'r> {
     sender_party: Option<Party<'r>>,
     /// The bus itself, which the calls to it go to.
     itself: &'r Itself,
+    /// The users of the peers. The bus charges each call that waits for its reply to the user of
+    /// the callee, on behalf of the user of the caller.
+    users: &'r Users,
 }
 
 impl<'r> Router<'r> {
-    fn new(routing: &'r mut Routing, sender: &'r Served, itself: &'r Itself) -> Self {
+    fn new(
+        routing: &'r mut Routing,
+        sender: &'r Served,
+        itself: &'r Itself,
+        users: &'r Users,
+    ) -> Self {
         let peers = &routing.peers;
         let sender_party = if sender.id == BUS_ID {
             Some(Party::Bus(itself))
@@ -218,6 +229,7 @@ impl<'r> Router<'r> {
             sender,
             sender_party,
             itself,
+            users,
         }
     }
 
@@ -336,7 +348,7 @@ impl<'r> Router<'r> {
                 let rejection = match (self.sender_party, callee) {
                     (Some(Party::Peer(caller)), Party::Peer(callee)) if expects_reply => self
                         .pending_calls
-                        .add(caller, callee, msg)
+                        .add(self.users, caller, callee, msg)
                         .err()
                         .map(Rejection::from),
                     _ => (!callee.recipient().takes(msg)).then_some(Rejection::UnexpectedFds),
