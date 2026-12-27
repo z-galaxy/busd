@@ -1,22 +1,23 @@
-use std::{future::poll_fn, num::NonZeroU32, rc::Rc, task::Poll};
+use std::{future::poll_fn, task::Poll};
 
 use anyhow::Result;
 use futures_util::{
     future::{select, Either},
     stream::StreamExt,
 };
-use zbus::names::{OwnedUniqueName, UniqueName};
+use zbus::{
+    names::{OwnedUniqueName, UniqueName},
+    Message,
+};
 use zruntime::EventListener;
 
-use super::{forward::no_reply, outbox::Outbox, Peers};
+use super::{outbox::Outbox, pending_calls::PendingCall, Peers};
 use crate::{
     connection::Reader,
     debug, fdo,
     name_registry::NameOwnerChanged,
-    peer::{Caller, Invalid, Peer, PendingCalls, Stream, BUS_ID},
-    trace,
-    user::User,
-    warn,
+    peer::{unique_name, Invalid, Peer, Stream, BUS_ID},
+    trace, warn,
 };
 
 impl Peers {
@@ -88,7 +89,7 @@ impl Peers {
             }
         };
         if canceled {
-            self.serve_on(peer_stream.into_inner(), served.unique_name, served.id)
+            self.serve_on(peer_stream.into_inner(), served.unique_name)
                 .await;
 
             return Ok(());
@@ -100,55 +101,55 @@ impl Peers {
         // Stream is done means the peer disconnected, unless the peer sent a message that gets it
         // disconnected. Remove it from the list of peers, or from that of the monitors if it became
         // one meanwhile: that, and the end of its stream, close its connection.
-        {
+        let left = {
             let mut routing = self.routing_mut();
-            if routing.remove_peer(served.unique_name.as_str()).is_none() {
-                // The bus cleaned up after the peer as it turned it into a monitor, and sent the
-                // signals then.
-                routing.monitors.remove(&served.unique_name);
-                // This task may have forwarded calls that the peer sent after the one that made it
-                // a monitor, which can't get their replies to it either.
-                for peer in routing.peers.values() {
-                    peer.pending_calls().forget(served.id);
-                }
-                // A pause waits for the monitor no more.
-                #[cfg(target_os = "linux")]
-                self.inner.paused_changed.notify(usize::MAX);
+            match routing.remove_peer(served.unique_name.as_str()) {
+                Some((_, waiting)) => {
+                    let names = &mut routing.name_registry;
+                    let mut names_changes = names.release_all(served.unique_name.inner().clone());
+                    names_changes.push(NameOwnerChanged::vanished(served.unique_name));
 
-                return Ok(());
+                    Some((names_changes, waiting))
+                }
+                None => {
+                    // The bus cleaned up after the peer as it turned it into a monitor, and sent
+                    // the signals then.
+                    routing.monitors.remove(&served.unique_name);
+
+                    None
+                }
             }
-        }
-        // A pause waits for the peer no more.
+        };
+        // A pause waits for the client no more.
         #[cfg(target_os = "linux")]
         self.inner.paused_changed.notify(usize::MAX);
 
-        let waiting = served.pending_calls.take().collect();
-
-        self.clean_up(&served.unique_name, served.id, waiting).await
+        match left {
+            Some((names_changes, waiting)) => self.finish_clean_up(&names_changes, &waiting).await,
+            None => Ok(()),
+        }
     }
 
-    /// Go on with the peer `unique_name`, numbered `id`, whose messages `reader` reads, now that
-    /// the task that served it was canceled: serve the monitor that it became, unless the bus
-    /// pauses to hand over, which takes the reader back.
-    async fn serve_on(self, reader: Reader, unique_name: OwnedUniqueName, id: usize) {
-        let Some((reader, listener)) = self.monitor_to_serve(reader, &unique_name, id) else {
+    /// Go on with the peer `unique_name`, whose messages `reader` reads, now that the task that
+    /// served it was canceled: serve the monitor that it became, unless the bus pauses to hand
+    /// over, which takes the reader back.
+    async fn serve_on(self, reader: Reader, unique_name: OwnedUniqueName) {
+        let Some((reader, listener)) = self.monitor_to_serve(reader, &unique_name) else {
             return;
         };
 
         self.serve_monitor(reader, listener, unique_name).await;
     }
 
-    /// What the task that served the peer `unique_name`, numbered `id`, whose messages `reader`
-    /// reads, serves the monitor that the peer became with: `reader`, and the listener of the
-    /// cancellation of the task, taken in the same borrow of the routing as the look at whether the
-    /// bus pauses, so that the task hears of any pause that it missed. Nothing if the peer is gone,
-    /// or if the bus pauses to hand over, which takes `reader` back, as it does if the peer is
-    /// still one.
+    /// What the task that served the peer `unique_name`, whose messages `reader` reads, serves the
+    /// monitor that the peer became with: `reader`, and the listener of the cancellation of the
+    /// task, taken in the same borrow of the routing as the look at whether the bus pauses, so that
+    /// the task hears of any pause that it missed. Nothing if the peer is gone, or if the bus
+    /// pauses to hand over, which takes `reader` back, as it does if the peer is still one.
     fn monitor_to_serve(
         &self,
         reader: Reader,
         unique_name: &OwnedUniqueName,
-        id: usize,
     ) -> Option<(Reader, EventListener)> {
         let mut guard = self.routing_mut();
         let routing = &mut *guard;
@@ -160,11 +161,6 @@ impl Peers {
             return None;
         }
         let monitor = routing.monitors.get_mut(unique_name)?;
-        // This task may have forwarded calls that the peer sent after the one that made it a
-        // monitor, as the bus cleaned up after it, which can't get their replies to it either.
-        for peer in routing.peers.values() {
-            peer.pending_calls().forget(id);
-        }
         #[cfg(target_os = "linux")]
         if routing.handing_over {
             *monitor.client_mut().paused() = Some(reader);
@@ -215,42 +211,19 @@ impl Peers {
         debug!("Monitor {} disconnected", unique_name);
     }
 
-    /// Clean up after the peer `unique_name`, numbered `id`, which went, and whose calls that
-    /// waited for its replies were those of `waiting`: the caller and the serial of each.
-    async fn clean_up(
-        &self,
-        unique_name: &OwnedUniqueName,
-        id: usize,
-        waiting: Vec<(OwnedUniqueName, NonZeroU32)>,
-    ) -> Result<()> {
-        // The calls that the peer made won't get their replies to it now.
-        for peer in self.routing().peers.values() {
-            peer.pending_calls().forget(id);
-        }
-        let names_changes = self
-            .routing_mut()
-            .name_registry
-            .release_all(unique_name.inner().clone());
-
-        self.finish_clean_up(unique_name, names_changes, waiting)
-            .await
-    }
-
-    /// Finish cleaning up after the peer `unique_name`, which went, and whose names changed owners
-    /// with `names_changes`, as they were released: signal the changes, then that the peer went,
-    /// and answer the calls that waited for its replies, `waiting`, with errors, in that order.
+    /// Finish cleaning up after peers that went, or a peer that became a monitor: signal
+    /// `names_changes`, the changes of the owners of their names, and then answer `waiting`, the
+    /// calls that waited for their replies, with errors.
     pub(super) async fn finish_clean_up(
         &self,
-        unique_name: &OwnedUniqueName,
-        mut names_changes: Vec<NameOwnerChanged>,
-        waiting: Vec<(OwnedUniqueName, NonZeroU32)>,
+        names_changes: &[NameOwnerChanged],
+        waiting: &[PendingCall],
     ) -> Result<()> {
-        names_changes.push(NameOwnerChanged::vanished(unique_name.clone()));
-        let mut msgs = fdo::name_change_signals(&names_changes)?;
-        // Nor will the calls that wait on the peer get its replies, so they get an error from the
-        // bus instead, as with dbus-broker, rather than wait for as long as their callers do.
-        for (caller, serial) in waiting {
-            msgs.push(no_reply(&caller, serial)?);
+        let mut msgs = fdo::name_change_signals(names_changes)?;
+        // The calls won't get the replies that they waited for, so they get an error from the bus
+        // instead, as with dbus-broker, rather than wait for as long as their callers do.
+        for call in waiting {
+            msgs.push(call.no_reply()?);
         }
         self.send_from_bus(&msgs).await;
 
@@ -264,10 +237,6 @@ pub(super) struct Served {
     pub(super) unique_name: OwnedUniqueName,
     /// The number of the peer.
     pub(super) id: usize,
-    /// The calls to the peer that wait for its reply.
-    pub(super) pending_calls: Rc<PendingCalls>,
-    /// The peer, as the caller of the calls that wait for replies.
-    pub(super) caller: Rc<Caller>,
 }
 
 impl Served {
@@ -276,23 +245,14 @@ impl Served {
         Self {
             unique_name: peer.client().unique_name().clone(),
             id: peer.client().id(),
-            pending_calls: peer.pending_calls().clone(),
-            caller: peer.caller().clone(),
         }
     }
 
-    /// The bus itself, of `user`, as the sender of its own messages.
-    ///
-    /// The bus makes no calls, so no call of the bus waits for a reply.
-    pub(super) fn bus(user: Rc<User>) -> Self {
-        let unique_name: OwnedUniqueName =
-            UniqueName::from_static_str_unchecked(fdo::BUS_NAME).into();
-
+    /// The bus itself, as the sender of its own messages.
+    pub(super) fn bus() -> Self {
         Self {
-            unique_name: unique_name.clone(),
+            unique_name: UniqueName::from_static_str_unchecked(fdo::BUS_NAME).into(),
             id: BUS_ID,
-            pending_calls: Rc::new(PendingCalls::new(user.clone())),
-            caller: Caller::new(unique_name, user),
         }
     }
 }
@@ -309,3 +269,17 @@ pub const MAX_BATCH: usize = 16;
 /// time limit than if the bus sent it each message on its own. Messages of up to 1 KiB still go up
 /// to [`MAX_BATCH`] in a batch.
 pub const MAX_BATCH_BYTES: usize = 16 * 1024;
+
+impl PendingCall {
+    /// The `NoReply` error, from the bus, to the call, as dbus-broker sends to each call that waits
+    /// on a peer that goes.
+    fn no_reply(&self) -> zbus::Result<Message> {
+        // The bus doesn't keep the calls themselves. The error needs only the caller and the serial
+        // of a call.
+        let caller = unique_name(self.caller);
+
+        Message::error_for_serial(caller, self.serial, "org.freedesktop.DBus.Error.NoReply")
+            .sender(fdo::BUS_NAME)
+            .build(&"Remote peer disconnected")
+    }
+}

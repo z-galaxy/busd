@@ -19,7 +19,9 @@ use super::{Bus, Listener};
 use crate::{
     info,
     peers::{
-        handover::{ClientHandover, MonitorState, NameState, PeerState, Snapshot},
+        handover::{
+            ClientHandover, MonitorState, NameState, PeerState, PendingCallState, Snapshot,
+        },
         Peers,
     },
     policy::Policy,
@@ -76,6 +78,7 @@ impl Bus {
             peers: snapshot.peers,
             monitors: snapshot.monitors,
             names: snapshot.names,
+            pending_calls: snapshot.pending_calls,
         };
         info!(
             "Handing over {} clients and {} names.",
@@ -138,6 +141,7 @@ impl Bus {
             peers: state.peers,
             monitors: state.monitors,
             names: state.names,
+            pending_calls: state.pending_calls,
         };
         peers.restore(snapshot, clients, send_timeout).await?;
         let mut bus = Self::with_peers(listener, address, guid, peers);
@@ -157,7 +161,8 @@ impl Bus {
 /// pause.
 #[derive(Debug)]
 pub struct Handover {
-    /// The state of the bus: its GUID, and its peers, monitors and names.
+    /// The state of the bus: its GUID, and its peers, monitors, names and calls that wait for
+    /// replies.
     pub(crate) state: State,
     /// The socket that the bus listened on, unless it was given one, as by systemd's socket
     /// activation, which then gives the next instance the socket too.
@@ -203,6 +208,7 @@ pub(crate) struct State {
     peers: Vec<PeerState>,
     monitors: Vec<MonitorState>,
     names: Vec<NameState>,
+    pending_calls: Vec<PendingCallState>,
 }
 
 impl State {
@@ -238,7 +244,7 @@ impl State {
 ///
 /// A bus of this version answers the calls to it that it took before it hands over, so nothing is
 /// on its way to or from the bus at that point.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 #[cfg(test)]
 mod tests {
@@ -263,7 +269,6 @@ mod tests {
                 id: 1,
                 greeted: true,
                 match_rules,
-                pending_calls: vec![(2, name(2), 7)],
             }],
             monitors: vec![MonitorState {
                 id: 3,
@@ -272,6 +277,11 @@ mod tests {
             names: vec![NameState {
                 name: OwnedWellKnownName::try_from("org.zbus.Test").unwrap(),
                 owners: vec![(name(1), false, true), (name(2), true, false)],
+            }],
+            pending_calls: vec![PendingCallState {
+                caller: 2,
+                callee: 1,
+                serial: 7,
             }],
         };
 
@@ -303,17 +313,16 @@ mod tests {
         assert_eq!(format!("{decoded:?}"), format!("{state:?}"));
     }
 
-    /// A bus doesn't take over from a state of version 2, the version before this one, even though
-    /// that state is encoded in the same way as a state of this version. A bus takes over from no
-    /// other version.
+    /// A bus doesn't take over from a state of version 3, the version before this one, as a bus
+    /// takes over from no other version.
     #[test]
-    fn state_of_version_2_is_refused() {
+    fn state_of_version_3_is_refused() {
         let mut encoded = pinned_state().encode().unwrap();
-        encoded[..4].copy_from_slice(&2u32.to_le_bytes());
+        encoded[..4].copy_from_slice(&3u32.to_le_bytes());
 
         let error = State::decode(&encoded).unwrap_err();
 
-        assert!(error.to_string().contains("version 2"), "{error}");
+        assert!(error.to_string().contains("version 3"), "{error}");
     }
 
     /// A bus doesn't take over from a state that it can't decode, rather than panic: garbage, the
@@ -327,6 +336,7 @@ mod tests {
             peers: Vec::new(),
             monitors: Vec::new(),
             names: Vec::new(),
+            pending_calls: Vec::new(),
         };
         let encoded = state.encode().unwrap();
         let spoils: [fn(&mut Vec<u8>); 4] = [
@@ -363,13 +373,11 @@ mod tests {
                     id: 1,
                     greeted: true,
                     match_rules: rules("type='signal',sender='org.zbus.Test'"),
-                    pending_calls: vec![(2, name(2), 7)],
                 },
                 PeerState {
                     id: 2,
                     greeted: false,
                     match_rules: MatchRules::default(),
-                    pending_calls: Vec::new(),
                 },
             ],
             monitors: vec![MonitorState {
@@ -380,18 +388,23 @@ mod tests {
                 name: OwnedWellKnownName::try_from("org.zbus.Test").unwrap(),
                 owners: vec![(name(1), false, true), (name(2), true, false)],
             }],
+            pending_calls: vec![PendingCallState {
+                caller: 2,
+                callee: 1,
+                serial: 7,
+            }],
         }
     }
 
     /// The state of [`pinned_state`], encoded by this version, in hexadecimal.
     const ENCODED: &str = concat!(
-        "03000000000000002000000030313233343536373839616263646566303132333435363738396162",
-        "63646566000000000300000000000000700000000000000001000000000000000100000029000000",
+        "04000000000000002000000030313233343536373839616263646566303132333435363738396162",
+        "63646566000000000300000000000000500000000000000001000000000000000100000029000000",
         "24000000747970653d277369676e616c272c73656e6465723d276f72672e7a6275732e5465737427",
-        "00000000180000000200000000000000070000003a627573642e3200070000000200000000000000",
-        "00000000000000000000000000000000230000000000000003000000000000001700000012000000",
-        "747970653d276d6574686f645f63616c6c270000440000000d0000006f72672e7a6275732e546573",
-        "740000002c000000070000003a627573642e3100000000000100000000000000070000003a627573",
-        "642e32000100000000000000",
+        "00000000000000000200000000000000000000000000000023000000000000000300000000000000",
+        "1700000012000000747970653d276d6574686f645f63616c6c270000440000000d0000006f72672e",
+        "7a6275732e546573740000002c000000070000003a627573642e3100000000000100000000000000",
+        "070000003a627573642e320001000000000000001400000002000000000000000100000000000000",
+        "07000000",
     );
 }

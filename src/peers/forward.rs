@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
 use zbus::{
@@ -7,11 +7,17 @@ use zbus::{
     Message,
 };
 
-use super::{outbox::Outbox, serve::Served, Itself, Peers, Routing};
+use super::{
+    outbox::Outbox,
+    pending_calls::{PendingCall, PendingCalls, Refusal},
+    routing::PeersByName,
+    serve::Served,
+    Itself, Peers, Routing,
+};
 use crate::{
     debug, fdo,
     name_registry::NameRegistry,
-    peer::{Peer, Recipient, Refusal, BUS_ID},
+    peer::{Monitor, Peer, Recipient, BUS_ID},
     policy::{Facts, PeerPolicy},
     trace, warn,
 };
@@ -87,8 +93,8 @@ impl Peers {
         // The recipients are picked in a borrow of the routing, and sent their messages only once
         // the borrow ends.
         {
-            let routing = self.routing();
-            let router = Router::new(&routing, sender, &self.inner.itself);
+            let mut routing = self.routing_mut();
+            let mut router = Router::new(&mut routing, sender, &self.inner.itself);
             for (i, msg) in msgs.iter().enumerate() {
                 if msg.message_type() == message::Type::Signal {
                     router.signal(msgs, i, outbox);
@@ -180,7 +186,12 @@ impl From<Refusal> for Rejection {
 
 /// Picks the recipients of one sender's messages, while the routing is borrowed.
 struct Router<'r> {
-    routing: &'r Routing,
+    peers: &'r PeersByName,
+    name_registry: &'r NameRegistry,
+    monitors: &'r BTreeMap<OwnedUniqueName, Monitor>,
+    /// The calls that wait for replies, which the sender adds to with its calls, and takes away
+    /// from with its replies.
+    pending_calls: &'r mut PendingCalls,
     /// The sender's state, as kept by the task that serves the sender.
     sender: &'r Served,
     /// The sender, as a party to its messages, or `None` if it is not a peer anymore because it
@@ -191,17 +202,19 @@ struct Router<'r> {
 }
 
 impl<'r> Router<'r> {
-    fn new(routing: &'r Routing, sender: &'r Served, itself: &'r Itself) -> Self {
+    fn new(routing: &'r mut Routing, sender: &'r Served, itself: &'r Itself) -> Self {
+        let peers = &routing.peers;
         let sender_party = if sender.id == BUS_ID {
             Some(Party::Bus(itself))
         } else {
-            let peer = routing.peers.get(sender.unique_name.as_str());
-
-            peer.map(Party::Peer)
+            peers.get(sender.unique_name.as_str()).map(Party::Peer)
         };
 
         Self {
-            routing,
+            peers,
+            name_registry: &routing.name_registry,
+            monitors: &routing.monitors,
+            pending_calls: &mut routing.pending_calls,
             sender,
             sender_party,
             itself,
@@ -224,11 +237,10 @@ impl<'r> Router<'r> {
 
             return;
         };
-        let name_registry = &self.routing.name_registry;
         // Parsed only for the policy to look at, if it has to.
         let mut header = None;
-        for (name, peer) in self.routing.peers.iter() {
-            if !peer.interested(msg, name_registry) {
+        for (name, peer) in self.peers {
+            if !peer.interested(msg, self.name_registry) {
                 trace!("Peer {} not interested in {msg:?}", name);
                 continue;
             }
@@ -236,7 +248,7 @@ impl<'r> Router<'r> {
                 sender_party,
                 Party::Peer(peer),
                 || Facts::new(msg, header.get_or_insert_with(|| msg.header())),
-                name_registry,
+                self.name_registry,
             )
             .is_some()
             {
@@ -254,12 +266,7 @@ impl<'r> Router<'r> {
     ///
     /// A reply or an error removes the record of the call that it answers. A call that goes on to
     /// its callee and expects a reply is recorded as a call that waits on the callee.
-    fn unicast(&self, msg: &Message) -> Result<Unicast<'r>> {
-        let Routing {
-            peers,
-            name_registry,
-            ..
-        } = self.routing;
+    fn unicast(&mut self, msg: &Message) -> Result<Unicast<'r>> {
         let sender = &self.sender.unique_name;
         let header = msg.header();
         // peer::Stream ensures a valid destination so this isn't exactly needed.
@@ -275,10 +282,11 @@ impl<'r> Router<'r> {
             Some(Party::Bus(self.itself))
         } else {
             match destination {
-                BusName::Unique(name) => peers.get(name.as_str()),
-                BusName::WellKnown(name) => name_registry
+                BusName::Unique(name) => self.peers.get(name.as_str()),
+                BusName::WellKnown(name) => self
+                    .name_registry
                     .lookup(name)
-                    .and_then(|owner| peers.get(owner.as_str())),
+                    .and_then(|owner| self.peers.get(owner.as_str())),
             }
             .map(Party::Peer)
         };
@@ -288,9 +296,11 @@ impl<'r> Router<'r> {
         let answers_none = !matches!(self.sender_party, Some(Party::Bus(_)))
             && matches!(msg_type, message::Type::MethodReturn | message::Type::Error)
             && !match (callee, header.reply_serial()) {
-                (Some(callee), Some(serial)) => {
-                    self.sender.pending_calls.remove(callee.id(), serial)
-                }
+                (Some(caller), Some(serial)) => self.pending_calls.remove(&PendingCall {
+                    caller: caller.id(),
+                    callee: self.sender.id,
+                    serial,
+                }),
                 _ => false,
             };
         let flags = msg.primary_header().flags();
@@ -302,7 +312,7 @@ impl<'r> Router<'r> {
                 sender_party,
                 callee,
                 || Facts::new(msg, &header),
-                name_registry,
+                self.name_registry,
             ),
             _ => None,
         };
@@ -321,11 +331,12 @@ impl<'r> Router<'r> {
             (Some(_), Some(rejection)) if expects_reply => Unicast::Reject(rejection),
             (Some(_), Some(_)) => Unicast::Drop,
             (Some(callee), None) => {
-                // The bus answers the calls to it itself, so they wait on no record.
-                let rejection = match callee {
-                    Party::Peer(peer) if expects_reply => peer
-                        .pending_calls()
-                        .add(self.sender.id, &self.sender.caller, callee.recipient(), msg)
+                // The bus makes no calls, and answers the calls to it itself, so it keeps records
+                // only of the calls of peers to peers.
+                let rejection = match (self.sender_party, callee) {
+                    (Some(Party::Peer(caller)), Party::Peer(callee)) if expects_reply => self
+                        .pending_calls
+                        .add(caller, callee, msg)
                         .err()
                         .map(Rejection::from),
                     _ => (!callee.recipient().takes(msg)).then_some(Rejection::UnexpectedFds),
@@ -353,18 +364,17 @@ impl<'r> Router<'r> {
     /// Add the message at `i` in `msgs` to the share of each monitor that watches it, and takes its
     /// file descriptors, if it has any.
     fn monitors(&self, msgs: &[Message], i: usize, outbox: &mut Outbox) {
-        let monitors = &self.routing.monitors;
-        if monitors.is_empty() {
+        if self.monitors.is_empty() {
             return;
         }
         let msg = &msgs[i];
         trace!(
             "Broadcasting message to {} monitors: {:?}",
-            monitors.len(),
+            self.monitors.len(),
             msg
         );
-        for (name, monitor) in monitors.iter() {
-            if !monitor.interested(msg, &self.routing.name_registry) {
+        for (name, monitor) in self.monitors {
+            if !monitor.interested(msg, self.name_registry) {
                 trace!("Monitor {} not interested in {msg:?}", name);
                 continue;
             }
@@ -475,14 +485,4 @@ where
     }
 
     Some(rejection)
-}
-
-/// The `NoReply` error, from the bus, to the call of `caller` with `serial`, as dbus-broker sends
-/// to each call that waits on a peer that goes.
-pub(super) fn no_reply(caller: &OwnedUniqueName, serial: NonZeroU32) -> zbus::Result<Message> {
-    // The bus doesn't keep the calls themselves. The error needs only the caller and the serial
-    // of a call.
-    Message::error_for_serial(caller, serial, "org.freedesktop.DBus.Error.NoReply")
-        .sender(fdo::BUS_NAME)
-        .build(&"Remote peer disconnected")
 }
