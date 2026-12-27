@@ -26,14 +26,18 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    /// Add the message at `i` in `batch`, which `recipient` takes, to the share of `recipient`,
-    /// whose number is `id`.
+    /// Add the message at `i` in `batch` to the share of the recipient whose number is `id`, which
+    /// takes the message. `recipient` makes the recipient, and is only called where the recipient
+    /// has no share in the batch yet.
     ///
     /// A peer's number is its client's number, [`Client::id`]. A monitor keeps the number of the
     /// peer that it was, so no two recipients share a number.
     ///
     /// [`Client::id`]: crate::peer::Client::id
-    pub(super) fn add(&mut self, batch: &[Message], id: usize, recipient: &Recipient, i: usize) {
+    pub(super) fn add<F>(&mut self, batch: &[Message], id: usize, recipient: F, i: usize)
+    where
+        F: FnOnce() -> Recipient,
+    {
         if i > 0 {
             for (at, (id, ..)) in self.sends.iter().enumerate().skip(self.index.len()) {
                 self.index.insert(*id, at);
@@ -50,8 +54,7 @@ impl Outbox {
             }
         }
 
-        self.sends
-            .push((id, recipient.clone(), Share::Run(i..i + 1)));
+        self.sends.push((id, recipient(), Share::Run(i..i + 1)));
     }
 
     /// Send each recipient its share of `batch`, all of them at once, and empty the outbox for the

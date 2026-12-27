@@ -103,7 +103,9 @@ impl Peers {
                     router.signal(msgs, i, outbox);
                 } else {
                     match router.unicast(msg)? {
-                        Unicast::Deliver(id, recipient) => outbox.add(msgs, id, recipient, i),
+                        Unicast::Deliver(party) => {
+                            outbox.add(msgs, party.id(), || party.recipient(), i)
+                        }
                         Unicast::Reject(rejection) => rejected.push((msg.clone(), rejection)),
                         Unicast::Drop => (),
                     }
@@ -268,8 +270,8 @@ impl<'r> Router<'r> {
             }
 
             let client = peer.client();
-            if client.recipient().takes(msg) {
-                outbox.add(msgs, client.id(), client.recipient(), i);
+            if client.connection().takes(msg) {
+                outbox.add(msgs, client.id(), || client.recipient(), i);
             }
         }
     }
@@ -351,12 +353,12 @@ impl<'r> Router<'r> {
                         .add(self.users, caller, callee, msg)
                         .err()
                         .map(Rejection::from),
-                    _ => (!callee.recipient().takes(msg)).then_some(Rejection::UnexpectedFds),
+                    _ => (!callee.takes(msg)).then_some(Rejection::UnexpectedFds),
                 };
                 match rejection {
                     Some(rejection) if expects_reply => Unicast::Reject(rejection),
                     Some(_) => Unicast::Drop,
-                    None => Unicast::Deliver(callee.id(), callee.recipient()),
+                    None => Unicast::Deliver(callee),
                 }
             }
             (None, _) => {
@@ -392,8 +394,8 @@ impl<'r> Router<'r> {
             }
 
             let client = monitor.client();
-            if client.recipient().takes(msg) {
-                outbox.add(msgs, client.id(), client.recipient(), i);
+            if client.connection().takes(msg) {
+                outbox.add(msgs, client.id(), || client.recipient(), i);
             }
         }
     }
@@ -401,8 +403,8 @@ impl<'r> Router<'r> {
 
 /// What becomes of a message with a destination: a call, a reply or an error.
 enum Unicast<'r> {
-    /// It goes on to its destination, the recipient of this number.
-    Deliver(usize, &'r Recipient),
+    /// It goes on to its destination.
+    Deliver(Party<'r>),
     /// The bus answers it with an error of its own.
     Reject(Rejection),
     /// It goes nowhere, and gets no answer.
@@ -426,10 +428,19 @@ impl<'r> Party<'r> {
     }
 
     /// Where the messages for the party go.
-    fn recipient(self) -> &'r Recipient {
+    fn recipient(self) -> Recipient {
         match self {
             Self::Peer(peer) => peer.client().recipient(),
-            Self::Bus(itself) => &itself.recipient,
+            Self::Bus(itself) => itself.recipient.clone(),
+        }
+    }
+
+    /// Whether the party can take the file descriptors of `msg`, if any. A peer that didn't
+    /// negotiate passing them takes none, and the bus itself takes all.
+    fn takes(self, msg: &Message) -> bool {
+        match self {
+            Self::Peer(peer) => peer.client().connection().takes(msg),
+            Self::Bus(_) => true,
         }
     }
 
