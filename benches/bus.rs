@@ -72,7 +72,7 @@ use futures_util::future::{join_all, select, try_join_all, Either};
 use handover::{IdleClients, Restart, RestartingBus};
 use shared::SharedConnection;
 use zbus::{connection, names::BusName};
-use zruntime::{mpmc, LocalRuntime, SharedRuntime};
+use zruntime::{sync::mpmc, LocalRuntime, SharedRuntime};
 
 #[path = "common/calls.rs"]
 mod calls;

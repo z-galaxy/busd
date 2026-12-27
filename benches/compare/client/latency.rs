@@ -38,7 +38,7 @@ use std::{
 use futures_util::TryStreamExt;
 use serde_bytes::Bytes;
 use zbus::{connection, names::BusName, Connection, Message, MessageStream};
-use zruntime::lock::Barrier;
+use zruntime::sync::lock::Barrier;
 
 use super::{run_pairs, spawn_subscribers, Watchdog};
 use crate::{

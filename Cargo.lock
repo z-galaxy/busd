@@ -92,7 +92,7 @@ dependencies = [
  "zbus_xml",
  "zocket",
  "zoter",
- "zruntime 0.3.0",
+ "zruntime",
 ]
 
 [[package]]
@@ -1226,7 +1226,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "6.9.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=59b8bb4b145c0d72d1d660f024c6f8f69f7ff804#59b8bb4b145c0d72d1d660f024c6f8f69f7ff804"
+source = "git+https://github.com/z-galaxy/zbus?rev=9f53475f54790380e97bb433f397985d4784a4b8#9f53475f54790380e97bb433f397985d4784a4b8"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -1249,13 +1249,13 @@ dependencies = [
  "zcheapstr",
  "zocket",
  "zoter",
- "zruntime 0.2.5",
+ "zruntime",
 ]
 
 [[package]]
 name = "zbus_macros"
 version = "6.9.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=59b8bb4b145c0d72d1d660f024c6f8f69f7ff804#59b8bb4b145c0d72d1d660f024c6f8f69f7ff804"
+source = "git+https://github.com/z-galaxy/zbus?rev=9f53475f54790380e97bb433f397985d4784a4b8#9f53475f54790380e97bb433f397985d4784a4b8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1266,7 +1266,7 @@ dependencies = [
 [[package]]
 name = "zbus_utils"
 version = "6.2.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=59b8bb4b145c0d72d1d660f024c6f8f69f7ff804#59b8bb4b145c0d72d1d660f024c6f8f69f7ff804"
+source = "git+https://github.com/z-galaxy/zbus?rev=9f53475f54790380e97bb433f397985d4784a4b8#9f53475f54790380e97bb433f397985d4784a4b8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1338,20 +1338,6 @@ checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
 dependencies = [
  "libc",
  "tracing",
- "zocket",
-]
-
-[[package]]
-name = "zruntime"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
-dependencies = [
- "futures-core",
- "futures-io",
- "libc",
- "tracing",
- "windows-sys 0.61.2",
  "zocket",
 ]
 

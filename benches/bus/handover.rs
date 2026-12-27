@@ -24,7 +24,7 @@ use busd::{
 use futures_util::future::{select, try_join_all, Either};
 use zbus::connection;
 use zoter::{testing, Passed, Store};
-use zruntime::{mpmc, LocalRuntime};
+use zruntime::{sync::mpmc, LocalRuntime};
 
 use super::{socket_path, until_gone, within_limit, AbortOnPanic, Cpu};
 

@@ -162,7 +162,7 @@ features = ["testing"]
 # doesn't know. Until it is out, busd builds on a commit of zbus.
 [patch.crates-io.zbus]
 git = "https://github.com/z-galaxy/zbus"
-rev = "59b8bb4b145c0d72d1d660f024c6f8f69f7ff804"
+rev = "9f53475f54790380e97bb433f397985d4784a4b8"
 
 [profile.release]
 lto = "fat"
