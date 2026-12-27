@@ -13,7 +13,7 @@ use std::{
 
 use futures_util::TryStreamExt;
 use zbus::{names::BusName, Connection, Message, MessageStream};
-use zruntime::{mpmc, Shared, Task};
+use zruntime::{sync::mpmc, Shared, Task};
 
 use crate::calls::{call_message, check_reply, replied_to, Result};
 

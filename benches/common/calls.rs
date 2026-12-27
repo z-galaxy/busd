@@ -20,7 +20,7 @@ use serde_bytes::Bytes;
 use zbus::{
     connection, message::Type, names::BusName, Connection, DynamicType, Message, MessageStream,
 };
-use zruntime::mpmc;
+use zruntime::sync::mpmc;
 
 /// The path that the services serve their interface at, and that the signals are emitted from.
 pub const PATH: &str = "/org/dbus2/benchmark";
