@@ -1,6 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
-use zbus::{names::OwnedUniqueName, Message};
+use zbus::Message;
 #[cfg(target_os = "linux")]
 use zruntime::{spawn_local, Local, Task};
 
@@ -81,28 +81,24 @@ impl Recipient {
         Some(spawn_local(async move { connection.flush().await }))
     }
 
-    /// Send `msgs`, in order, in one go: with as few writes as the socket takes.
-    ///
-    /// A client that a send to fails, or doesn't take the messages within its time limit, gets
-    /// disconnected: the end of its connection has the bus remove it, along with its names. The
-    /// messages with file descriptors, for a client that didn't negotiate passing them, are dropped
-    /// instead, as the client can still take the others, and returned.
-    pub async fn send(&self, msgs: &[Message]) -> Vec<Message> {
+    /// Whether the recipient can take the file descriptors of `msg`, if any. A client that didn't
+    /// negotiate passing them takes none, and the bus itself takes all.
+    pub fn takes(&self, msg: &Message) -> bool {
         match &self.0 {
-            Kind::Client(connection) => connection.send(msgs).await,
-            Kind::Bus(calls) => {
-                calls.queue(msgs).await;
-
-                Vec::new()
-            }
+            Kind::Client(connection) => connection.takes(msg),
+            Kind::Bus(_) => true,
         }
     }
 
-    /// The unique name of the client, none for the bus itself.
-    pub fn unique_name(&self) -> Option<&OwnedUniqueName> {
+    /// Send `msgs`, whose file descriptors the recipient [`takes`](Self::takes), in order, in one
+    /// go: with as few writes as the socket takes.
+    ///
+    /// A client that a send to fails, or doesn't take the messages within its time limit, gets
+    /// disconnected: the end of its connection has the bus remove it, along with its names.
+    pub async fn send(&self, msgs: &[Message]) {
         match &self.0 {
-            Kind::Client(connection) => Some(connection.unique_name()),
-            Kind::Bus(_) => None,
+            Kind::Client(connection) => connection.send(msgs).await,
+            Kind::Bus(calls) => calls.queue(msgs).await,
         }
     }
 }

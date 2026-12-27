@@ -6,8 +6,9 @@ use std::{
     rc::Rc,
 };
 
-use zbus::names::OwnedUniqueName;
+use zbus::{names::OwnedUniqueName, Message};
 
+use super::Recipient;
 use crate::user::{Charge, User};
 
 /// The method calls to a peer that wait for its reply: the caller and the serial of each.
@@ -42,20 +43,29 @@ impl PendingCalls {
         }
     }
 
-    /// Record the call of `caller`, whose number is `caller_id`, with `serial`, unless one with
-    /// that serial waits already, or the user of `caller` has as many of the objects of the user of
-    /// the callee as it may.
+    /// Record `call`, which `caller`, whose number is `caller_id`, makes to the peer, whose
+    /// recipient is `callee`.
+    ///
+    /// The bus refuses the call, for the first of these reasons that holds, in the order that
+    /// dbus-broker looks at them: a call of `caller` with the same serial waits already, the user
+    /// of `caller` has as many of the objects of the user of the peer as it may, or `callee` can't
+    /// take the file descriptors of the call.
     pub fn add(
         &self,
         caller_id: usize,
         caller: &Rc<Caller>,
-        serial: NonZeroU32,
+        callee: &Recipient,
+        call: &Message,
     ) -> Result<(), Refusal> {
+        let serial = call.primary_header().serial_num();
         match self.calls().entry((caller_id, serial)) {
             Entry::Occupied(_) => Err(Refusal::SerialPending),
-            Entry::Vacant(call) => {
+            Entry::Vacant(record) => {
                 let charge = Charge::new(&self.user, &caller.user).ok_or(Refusal::QuotaExceeded)?;
-                call.insert(Call {
+                if !callee.takes(call) {
+                    return Err(Refusal::UnexpectedFds);
+                }
+                record.insert(Call {
                     caller: caller.clone(),
                     _charge: charge,
                 });
@@ -149,6 +159,8 @@ pub enum Refusal {
     /// The user of the caller has as many of the objects of the user of the callee as it may
     /// already.
     QuotaExceeded,
+    /// The call has file descriptors, and the callee didn't negotiate passing them.
+    UnexpectedFds,
 }
 
 /// The record of each call, keyed by the caller's number ([`Client::id`]) and the call's serial.

@@ -145,47 +145,46 @@ impl Connection {
         Self::with_outgoing(socket, unique_name, fd_passing, timeout, Outgoing::new())
     }
 
-    /// Send `msgs`, in order, in one go, and return the messages that the client can't take.
-    ///
-    /// A client that didn't negotiate passing file descriptors can't take messages that carry FDs,
-    /// so those messages aren't sent.
+    /// Whether the client can take the file descriptors of `msg`, if any. A client that didn't
+    /// negotiate passing them takes none.
+    pub fn takes(&self, msg: &Message) -> bool {
+        let takes = self.fd_passing || msg.data().fds().is_empty();
+        if !takes {
+            debug!(
+                "`{}` takes no file descriptors, so it doesn't get {msg:?}",
+                self.unique_name
+            );
+        }
+
+        takes
+    }
+
+    /// Send `msgs`, whose file descriptors the client [`takes`](Self::takes), in order, in one go.
     ///
     /// This returns once the socket has taken the last byte of the messages, or once the bus has
     /// disconnected the client. The bus disconnects the client if the send fails, or if the client
     /// doesn't take the messages within its time limit. The time limit counts from the start of the
     /// send, including the wait for what was queued before it. A send that starts once the bus is
-    /// disconnecting the client sends nothing and returns nothing. If the send is dropped, what it
-    /// didn't write stays queued, and the sends after it write that first.
-    pub async fn send(&self, msgs: &[Message]) -> Vec<Message> {
-        let mut dropped = Vec::new();
+    /// disconnecting the client sends nothing. If the send is dropped, what it didn't write stays
+    /// queued, and the sends after it write that first.
+    pub async fn send(&self, msgs: &[Message]) {
+        debug_assert!(
+            msgs.iter().all(|msg| self.takes(msg)),
+            "file descriptors for a client that takes none"
+        );
         let target = {
             let mut outgoing = self.outgoing();
             if !outgoing.takes_messages() {
-                return Vec::new();
+                return;
             }
             for msg in msgs {
-                if self.fd_passing || msg.data().fds().is_empty() {
-                    outgoing.push(msg.clone());
-                } else {
-                    dropped.push(msg.clone());
-                }
+                outgoing.push(msg.clone());
             }
 
             outgoing.queued
         };
-        if !dropped.is_empty() {
-            debug!(
-                "Dropping {} of {} messages for `{}`, which have file descriptors that it takes \
-                 none of",
-                dropped.len(),
-                msgs.len(),
-                self.unique_name
-            );
-        }
         self.write_up_to(target, || format!("{} messages", msgs.len()))
             .await;
-
-        dropped
     }
 
     /// Write what is left to write, as a send of nothing does.

@@ -103,48 +103,9 @@ impl Peers {
             }
         }
 
-        let dropped = outbox.send(msgs).await;
-        self.reject_dropped(sender, dropped, &mut rejected);
+        outbox.send(msgs).await;
 
         Ok(rejected)
-    }
-
-    /// Add the calls among `dropped` to `rejected`. `dropped` holds the messages from the peer
-    /// represented by `sender` that their recipients can't take because of their file descriptors,
-    /// each with its recipient.
-    ///
-    /// A call that its callee can't take doesn't wait for a reply. Instead, the bus answers it with
-    /// an error, as dbus-broker does.
-    fn reject_dropped(
-        &self,
-        sender: &Served,
-        dropped: Vec<(Recipient, Message)>,
-        rejected: &mut Vec<(Message, Rejection)>,
-    ) {
-        if dropped.is_empty() {
-            return;
-        }
-        let routing = self.routing();
-        for (recipient, msg) in dropped {
-            let primary = msg.primary_header();
-            if msg.message_type() != message::Type::MethodCall
-                || primary.flags().contains(message::Flags::NO_REPLY_EXPECTED)
-            {
-                continue;
-            }
-            let Some(callee) = recipient
-                .unique_name()
-                .and_then(|name| routing.peers.get(name))
-            else {
-                continue;
-            };
-            if callee
-                .pending_calls()
-                .remove(sender.id, primary.serial_num())
-            {
-                rejected.push((msg, Rejection::UnexpectedFds));
-            }
-        }
     }
 }
 
@@ -212,6 +173,7 @@ impl From<Refusal> for Rejection {
         match refusal {
             Refusal::SerialPending => Self::SerialPending,
             Refusal::QuotaExceeded => Self::QuotaExceeded,
+            Refusal::UnexpectedFds => Self::UnexpectedFds,
         }
     }
 }
@@ -251,9 +213,9 @@ impl<'r> Router<'r> {
         }
     }
 
-    /// Add the signal at `i` in `msgs` to the share of each peer that it goes to and that the
-    /// policy lets receive it from the sender. If the sender is not a peer anymore, add the signal
-    /// to no share.
+    /// Add the signal at `i` in `msgs` to the share of each peer that it goes to, that the policy
+    /// lets receive it from the sender, and that takes its file descriptors, if it has any. If the
+    /// sender is not a peer anymore, add the signal to no share.
     ///
     /// The bus takes no signals, so none goes to it.
     fn signal(&self, msgs: &[Message], i: usize, outbox: &mut Outbox) {
@@ -287,7 +249,9 @@ impl<'r> Router<'r> {
             }
 
             let client = peer.client();
-            outbox.add(msgs, client.id(), client.recipient(), i);
+            if client.recipient().takes(msg) {
+                outbox.add(msgs, client.id(), client.recipient(), i);
+            }
         }
     }
 
@@ -332,8 +296,7 @@ impl<'r> Router<'r> {
                 (Some(callee), Some(serial)) => self.sender.pending_calls.remove(callee.id, serial),
                 _ => false,
             };
-        let primary = msg.primary_header();
-        let flags = primary.flags();
+        let flags = msg.primary_header().flags();
         let is_call = msg_type == message::Type::MethodCall;
         let expects_reply = is_call && !flags.contains(message::Flags::NO_REPLY_EXPECTED);
         // The policy has its say on a call before the call waits for its reply.
@@ -362,15 +325,17 @@ impl<'r> Router<'r> {
             (Some(_), Some(_)) => Unicast::Drop,
             (Some(callee), None) => {
                 // The bus answers the calls to it itself, so they wait on no record.
-                let refusal = match callee.peer {
+                let rejection = match callee.peer {
                     Some(peer) if expects_reply => peer
                         .pending_calls()
-                        .add(self.sender.id, &self.sender.caller, primary.serial_num())
-                        .err(),
-                    _ => None,
+                        .add(self.sender.id, &self.sender.caller, callee.recipient, msg)
+                        .err()
+                        .map(Rejection::from),
+                    _ => (!callee.recipient.takes(msg)).then_some(Rejection::UnexpectedFds),
                 };
-                match refusal {
-                    Some(refusal) => Unicast::Reject(Rejection::from(refusal)),
+                match rejection {
+                    Some(rejection) if expects_reply => Unicast::Reject(rejection),
+                    Some(_) => Unicast::Drop,
                     None => Unicast::Deliver(callee.id, callee.recipient),
                 }
             }
@@ -388,7 +353,8 @@ impl<'r> Router<'r> {
         })
     }
 
-    /// Add the message at `i` in `msgs` to the share of each monitor that watches it.
+    /// Add the message at `i` in `msgs` to the share of each monitor that watches it, and takes its
+    /// file descriptors, if it has any.
     fn monitors(&self, msgs: &[Message], i: usize, outbox: &mut Outbox) {
         let monitors = &self.routing.monitors;
         if monitors.is_empty() {
@@ -407,7 +373,9 @@ impl<'r> Router<'r> {
             }
 
             let client = monitor.client();
-            outbox.add(msgs, client.id(), client.recipient(), i);
+            if client.recipient().takes(msg) {
+                outbox.add(msgs, client.id(), client.recipient(), i);
+            }
         }
     }
 }
