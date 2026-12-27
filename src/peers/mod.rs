@@ -100,7 +100,6 @@ impl Peers {
                 itself,
                 users,
                 uid,
-                reload: RefCell::new(None),
                 chores,
                 #[cfg(target_os = "linux")]
                 sealed: Event::new(),
@@ -151,7 +150,7 @@ impl Peers {
     where
         F: FnMut() -> Result<Config> + Send + 'static,
     {
-        *self.inner.reload.borrow_mut() = Some(Reload(Box::new(read)));
+        self.routing_mut().reload = Some(Reload(Box::new(read)));
     }
 
     /// Read the configuration of the bus again, as [`Peers::set_reload`] told how to, and have the
@@ -168,7 +167,7 @@ impl Peers {
     /// the same way, whatever the result of the read, unless [`Peers::set_reload`] is called first,
     /// even during the read.
     pub async fn reload(&self) -> Option<Result<()>> {
-        let Reload(mut read) = self.inner.reload.borrow_mut().take()?;
+        let Reload(mut read) = self.routing_mut().reload.take()?;
         let (read, result) = unblock(move || {
             // The policy may name users and groups, whose ids are read from files too.
             let result = read().map(|config| (config, Ids::read()));
@@ -176,9 +175,8 @@ impl Peers {
             (read, result)
         })
         .await;
-        // The closure goes back to its cell, unless `set_reload` gave the bus another closure
-        // during the read.
-        self.inner.reload.borrow_mut().get_or_insert(Reload(read));
+        // The closure goes back, unless `set_reload` gave the bus another closure during the read.
+        self.routing_mut().reload.get_or_insert(Reload(read));
         let (config, ids) = match result {
             Ok(inputs) => inputs,
             Err(e) => return Some(Err(e)),
@@ -382,8 +380,6 @@ struct Inner {
     users: Users,
     /// The uid of the user that the bus itself runs as.
     uid: u32,
-    /// How the bus reads its configuration again, if it was told how: see [`Peers::set_reload`].
-    reload: RefCell<Option<Reload>>,
     /// What the bus does on its own, besides forwarding the messages of its peers.
     chores: Chores,
     /// Notified once the bus takes no more clients, as it is done pausing: see [`Peers::add`].
