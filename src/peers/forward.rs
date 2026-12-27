@@ -183,25 +183,21 @@ struct Router<'r> {
     routing: &'r Routing,
     /// The sender's state, as kept by the task that serves the sender.
     sender: &'r Served,
-    /// The sender, as the policy has it, or `None` if it is not a peer anymore because it became a
-    /// monitor meanwhile.
+    /// The sender, as a party to its messages, or `None` if it is not a peer anymore because it
+    /// became a monitor meanwhile.
     sender_party: Option<Party<'r>>,
     /// The bus itself, which the calls to it go to.
     itself: &'r Itself,
-    /// Whether the sender is the bus itself.
-    from_bus: bool,
 }
 
 impl<'r> Router<'r> {
     fn new(routing: &'r Routing, sender: &'r Served, itself: &'r Itself) -> Self {
-        let from_bus = sender.unique_name == fdo::BUS_NAME;
-        let sender_party = if from_bus {
-            Some(Party::bus(itself))
+        let sender_party = if sender.id == BUS_ID {
+            Some(Party::Bus(itself))
         } else {
-            routing
-                .peers
-                .get(sender.unique_name.as_str())
-                .map(Party::from)
+            let peer = routing.peers.get(sender.unique_name.as_str());
+
+            peer.map(Party::Peer)
         };
 
         Self {
@@ -209,7 +205,6 @@ impl<'r> Router<'r> {
             sender,
             sender_party,
             itself,
-            from_bus,
         }
     }
 
@@ -239,7 +234,7 @@ impl<'r> Router<'r> {
             }
             if denial(
                 sender_party,
-                Party::from(peer),
+                Party::Peer(peer),
                 || Facts::new(msg, header.get_or_insert_with(|| msg.header())),
                 name_registry,
             )
@@ -277,7 +272,7 @@ impl<'r> Router<'r> {
             destination
         );
         let callee = if destination == fdo::BUS_NAME {
-            Some(Callee::bus(self.itself))
+            Some(Party::Bus(self.itself))
         } else {
             match destination {
                 BusName::Unique(name) => peers.get(name.as_str()),
@@ -285,25 +280,27 @@ impl<'r> Router<'r> {
                     .lookup(name)
                     .and_then(|owner| peers.get(owner.as_str())),
             }
-            .map(Callee::peer)
+            .map(Party::Peer)
         };
         let msg_type = msg.message_type();
         // A reply removes the record of the call that it answers. A reply from the bus goes on
         // whatever it answers, because the bus keeps no records of the calls to it.
-        let answers_none = !self.from_bus
+        let answers_none = !matches!(self.sender_party, Some(Party::Bus(_)))
             && matches!(msg_type, message::Type::MethodReturn | message::Type::Error)
-            && !match (&callee, header.reply_serial()) {
-                (Some(callee), Some(serial)) => self.sender.pending_calls.remove(callee.id, serial),
+            && !match (callee, header.reply_serial()) {
+                (Some(callee), Some(serial)) => {
+                    self.sender.pending_calls.remove(callee.id(), serial)
+                }
                 _ => false,
             };
         let flags = msg.primary_header().flags();
         let is_call = msg_type == message::Type::MethodCall;
         let expects_reply = is_call && !flags.contains(message::Flags::NO_REPLY_EXPECTED);
         // The policy has its say on a call before the call waits for its reply.
-        let denied = match (&callee, self.sender_party) {
+        let denied = match (callee, self.sender_party) {
             (Some(callee), Some(sender_party)) if is_call => denial(
                 sender_party,
-                callee.party,
+                callee,
                 || Facts::new(msg, &header),
                 name_registry,
             ),
@@ -325,18 +322,18 @@ impl<'r> Router<'r> {
             (Some(_), Some(_)) => Unicast::Drop,
             (Some(callee), None) => {
                 // The bus answers the calls to it itself, so they wait on no record.
-                let rejection = match callee.peer {
-                    Some(peer) if expects_reply => peer
+                let rejection = match callee {
+                    Party::Peer(peer) if expects_reply => peer
                         .pending_calls()
-                        .add(self.sender.id, &self.sender.caller, callee.recipient, msg)
+                        .add(self.sender.id, &self.sender.caller, callee.recipient(), msg)
                         .err()
                         .map(Rejection::from),
-                    _ => (!callee.recipient.takes(msg)).then_some(Rejection::UnexpectedFds),
+                    _ => (!callee.recipient().takes(msg)).then_some(Rejection::UnexpectedFds),
                 };
                 match rejection {
                     Some(rejection) if expects_reply => Unicast::Reject(rejection),
                     Some(_) => Unicast::Drop,
-                    None => Unicast::Deliver(callee.id, callee.recipient),
+                    None => Unicast::Deliver(callee.id(), callee.recipient()),
                 }
             }
             (None, _) => {
@@ -390,66 +387,44 @@ enum Unicast<'r> {
     Drop,
 }
 
-/// Where a call, a reply or an error goes: a peer, or the bus itself.
-struct Callee<'r> {
-    /// The number of the callee, by which the outbox knows its recipient.
-    id: usize,
-    recipient: &'r Recipient,
-    /// The callee, as the policy has it.
-    party: Party<'r>,
-    /// The callee, if it is a peer, which keeps track of the calls that wait on it.
-    peer: Option<&'r Peer>,
-}
-
-impl<'r> Callee<'r> {
-    /// The bus itself, as the callee of the calls to it.
-    fn bus(itself: &'r Itself) -> Self {
-        Self {
-            id: BUS_ID,
-            recipient: &itself.recipient,
-            party: Party::bus(itself),
-            peer: None,
-        }
-    }
-
-    /// `peer`, as the callee of the calls to it.
-    fn peer(peer: &'r Peer) -> Self {
-        let client = peer.client();
-
-        Self {
-            id: client.id(),
-            recipient: client.recipient(),
-            party: Party::from(peer),
-            peer: Some(peer),
-        }
-    }
-}
-
-/// A party to a message, as the policy has it: a peer, or the bus itself.
+/// A party to a message, its sender or its receiver: a peer, or the bus itself.
 #[derive(Clone, Copy)]
-struct Party<'r> {
-    /// The unique name of the party, by which the bus looks up the names that the party owns or
-    /// queues for.
-    unique_name: &'r str,
-    /// What the policy has for the party.
-    policy: &'r PeerPolicy,
+enum Party<'r> {
+    Peer(&'r Peer),
+    Bus(&'r Itself),
 }
 
 impl<'r> Party<'r> {
-    /// The bus itself, which may send and receive everything.
-    fn bus(itself: &'r Itself) -> Self {
-        Self {
-            unique_name: fdo::BUS_NAME,
-            policy: &itself.policy,
+    /// The number of the party, by which the outbox knows its recipient.
+    fn id(self) -> usize {
+        match self {
+            Self::Peer(peer) => peer.client().id(),
+            Self::Bus(_) => BUS_ID,
         }
     }
-}
 
-impl<'r> From<&'r Peer> for Party<'r> {
-    fn from(peer: &'r Peer) -> Self {
-        Self {
-            unique_name: peer.client().unique_name().as_str(),
-            policy: peer.policy(),
+    /// Where the messages for the party go.
+    fn recipient(self) -> &'r Recipient {
+        match self {
+            Self::Peer(peer) => peer.client().recipient(),
+            Self::Bus(itself) => &itself.recipient,
+        }
+    }
+
+    /// The unique name of the party, by which the bus looks up the names that the party owns or
+    /// queues for.
+    fn unique_name(self) -> &'r str {
+        match self {
+            Self::Peer(peer) => peer.client().unique_name().as_str(),
+            Self::Bus(_) => fdo::BUS_NAME,
+        }
+    }
+
+    /// What the policy has for the party.
+    fn policy(self) -> &'r PeerPolicy {
+        match self {
+            Self::Peer(peer) => peer.policy(),
+            Self::Bus(itself) => &itself.policy,
         }
     }
 }
@@ -470,14 +445,14 @@ fn denial<'m, F>(
 where
     F: FnOnce() -> Facts<'m>,
 {
-    if sender.policy.sends_freely() && receiver.policy.receives_freely() {
+    if sender.policy().sends_freely() && receiver.policy().receives_freely() {
         return None;
     }
     let facts = facts();
-    let sender_names = name_registry.names_of(sender.unique_name);
-    let receiver_names = name_registry.names_of(receiver.unique_name);
+    let sender_names = name_registry.names_of(sender.unique_name());
+    let receiver_names = name_registry.names_of(receiver.unique_name());
     let (rejection, denied, action, preposition, other) =
-        if !receiver.policy.may_receive(&facts, sender_names) {
+        if !receiver.policy().may_receive(&facts, sender_names) {
             (
                 Rejection::ReceiveDenied,
                 receiver,
@@ -485,12 +460,12 @@ where
                 "from",
                 sender,
             )
-        } else if !sender.policy.may_send(&facts, receiver_names) {
+        } else if !sender.policy().may_send(&facts, receiver_names) {
             (Rejection::SendDenied, sender, "sending", "to", receiver)
         } else {
             return None;
         };
-    let (denied, other) = (denied.unique_name, other.unique_name);
+    let (denied, other) = (denied.unique_name(), other.unique_name());
     // A broadcast still goes to those that the policy lets have it, which is nothing for an
     // administrator to look at.
     if facts.is_broadcast() {
