@@ -47,6 +47,7 @@ fn keys() {
         "type='method_call'",
         "sender=':busd.2'",
         "sender='org.zbus.OwnedByAnother'",
+        "sender='org.zbus.NotOwned'",
         "path='/a/b'",
         "path_namespace='/a/c'",
         "interface='org.zbus.Test2'",

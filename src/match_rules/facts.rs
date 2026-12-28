@@ -82,13 +82,14 @@ impl<'m> Facts<'m> {
         })
     }
 
-    /// Whether `sender` sent the message, or owns the name `sender` in `names` and did.
+    /// Whether the message comes from `sender`, by its unique name or by a name that it owns in
+    /// `names`. No message comes from a name that has no owner.
     fn is_from(&self, sender: &BusName<'_>, names: &NameRegistry) -> bool {
         match sender {
             BusName::Unique(name) => self.header.sender() == Some(name),
             BusName::WellKnown(name) => names
                 .lookup(name)
-                .is_none_or(|owner| self.header.sender() == Some(owner)),
+                .is_some_and(|owner| self.header.sender() == Some(owner)),
         }
     }
 
