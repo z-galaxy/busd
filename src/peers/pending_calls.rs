@@ -7,7 +7,10 @@ use std::{
 
 use zbus::Message;
 
-use crate::{peer::Peer, user::Charge};
+use crate::{
+    peer::Peer,
+    user::{Charge, Users},
+};
 
 /// The method calls that wait for replies.
 ///
@@ -33,7 +36,8 @@ use crate::{peer::Peer, user::Charge};
 pub(super) struct PendingCalls(HashMap<PendingCall, Charge, foldhash::fast::RandomState>);
 
 impl PendingCalls {
-    /// Record `call`, which `caller` makes to `callee`.
+    /// Record `call`, which `caller` makes to `callee`. The bus charges it to the user of `callee`
+    /// among `users`, on behalf of the user of `caller`.
     ///
     /// The bus refuses the call, for the first of these reasons that holds, in the order that
     /// dbus-broker looks at them: a call of `caller` to `callee` with the same serial waits
@@ -41,6 +45,7 @@ impl PendingCalls {
     /// or `callee` can't take the file descriptors of the call.
     pub(super) fn add(
         &mut self,
+        users: &Users,
         caller: &Peer,
         callee: &Peer,
         call: &Message,
@@ -49,7 +54,8 @@ impl PendingCalls {
         let Entry::Vacant(record) = self.0.entry(PendingCall::new(caller, callee, serial)) else {
             return Err(Refusal::SerialPending);
         };
-        let charge = Charge::new(callee.user(), caller.user()).ok_or(Refusal::QuotaExceeded)?;
+        let charge =
+            Charge::new(users, callee.uid(), caller.uid()).ok_or(Refusal::QuotaExceeded)?;
         if !callee.client().recipient().takes(call) {
             return Err(Refusal::UnexpectedFds);
         }
@@ -59,11 +65,18 @@ impl PendingCalls {
     }
 
     /// Record the call of `caller` to `callee` with `serial`, which another instance of the bus
-    /// handed over, whatever the quota of the user of `callee`: that instance kept all of the
+    /// handed over. The bus charges it to the user of `callee` among `users`, on behalf of the user
+    /// of `caller`, whatever the quota of the user of `callee`: that instance kept all of the
     /// records that it handed over at once.
     #[cfg(target_os = "linux")]
-    pub(super) fn take_over(&mut self, caller: &Peer, callee: &Peer, serial: NonZeroU32) {
-        let charge = Charge::taken_over(callee.user(), caller.user());
+    pub(super) fn take_over(
+        &mut self,
+        users: &Users,
+        caller: &Peer,
+        callee: &Peer,
+        serial: NonZeroU32,
+    ) {
+        let charge = Charge::taken_over(users, callee.uid(), caller.uid());
         self.0
             .insert(PendingCall::new(caller, callee, serial), charge);
     }
@@ -133,7 +146,6 @@ pub(super) enum Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::user::Users;
 
     /// A peer goes along with the calls that it made and those that wait on it, and only the
     /// latter are given back, but for those that it made itself. The calls between other peers
@@ -175,12 +187,11 @@ mod tests {
     /// The records of `calls`, each an object of the same user.
     fn pending(calls: &[PendingCall]) -> PendingCalls {
         let users = Users::new(calls.len());
-        let user = users.user(1);
 
         PendingCalls(
             calls
                 .iter()
-                .map(|call| (*call, Charge::new(&user, &user).unwrap()))
+                .map(|call| (*call, Charge::new(&users, 1, 1).unwrap()))
                 .collect(),
         )
     }

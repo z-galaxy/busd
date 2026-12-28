@@ -140,7 +140,7 @@ impl Peers {
     pub fn set_policy(&self, policy: Rc<Policy>) {
         let mut routing = self.routing_mut();
         for peer in routing.peers.values_mut() {
-            peer.set_policy(policy.for_peer(peer.user().uid(), peer.groups()));
+            peer.set_policy(policy.for_peer(peer.uid(), peer.groups()));
         }
         routing.policy = policy;
     }
@@ -217,14 +217,13 @@ impl Peers {
         send_timeout: Duration,
         uid: u32,
     ) -> Result<()> {
-        let user = self.inner.users.user(uid);
-        let charge = Charge::new(&user, &user)
+        let charge = Charge::new(&self.inner.users, uid, uid)
             .ok_or_else(|| anyhow!("the bus keeps as many objects for the user {uid} as it may"))?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow
         // that the answer to `Hello` takes.
-        let handshake = Peer::new(guid, id, socket, credentials, send_timeout, user, charge);
+        let handshake = Peer::new(guid, id, socket, credentials, send_timeout, charge);
         // Dropping the handshake closes the connection, and lets go of the charge.
         #[cfg(target_os = "linux")]
         let Some(handshake) = self.unless_sealed(handshake).await
@@ -276,7 +275,7 @@ impl Peers {
     /// as dbus-broker has it. Nothing if the bus has no such peer.
     pub fn privileged(&self, name: &UniqueName<'_>) -> Option<bool> {
         let routing = self.routing();
-        let uid = routing.peers.get(name.as_str())?.user().uid();
+        let uid = routing.peers.get(name.as_str())?.uid();
 
         Some(uid == 0 || uid == self.inner.uid)
     }

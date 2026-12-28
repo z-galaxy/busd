@@ -115,7 +115,7 @@ impl Routing {
     /// Add `peer` under `name`, along with the match rules that it has already, and give it what
     /// the policy has for it.
     pub(super) fn insert_peer(&mut self, name: OwnedUniqueName, mut peer: Peer) {
-        peer.set_policy(self.policy.for_peer(peer.user().uid(), peer.groups()));
+        peer.set_policy(self.policy.for_peer(peer.uid(), peer.groups()));
         let rules = peer.client().match_rules().len();
         self.match_rule_counts.add(rules, rules);
         self.peers.insert(name, peer);
