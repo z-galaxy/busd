@@ -320,13 +320,11 @@ impl Peers {
                 .iter()
                 .map(|(peer, _)| (peer.client().id(), peer))
                 .collect();
-            let users = &self.inner.users;
             for call in pending_calls {
                 match (peers.get(&call.caller), peers.get(&call.callee)) {
                     (Some(caller), Some(callee)) => {
-                        routing
-                            .pending_calls
-                            .take_over(users, caller, callee, call.serial)
+                        let calls = &mut routing.pending_calls;
+                        calls.take_over(caller, callee, call.serial)
                     }
                     (Some(_), None) => waiting.push(call),
                     // Nobody is left to take the reply, or the error.

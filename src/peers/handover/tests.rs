@@ -32,7 +32,7 @@ use crate::{
     match_rules::MatchRules,
     peer::SEND_TIMEOUT,
     peers::MAX_BATCH_BYTES,
-    user::{Charge, Resources},
+    user::Resources,
 };
 
 /// A client that sends a last signal and shuts its writes down, once the bus settled, but before it
@@ -687,7 +687,8 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
                 ours
             })
             .await;
-            assert!(Charge::new(peers.users(), uid, uid, Resources::OBJECT).is_none());
+            let user = peers.users().user(uid);
+            assert!(user.charge(&user, Resources::OBJECT).is_none());
             peers.pause(Duration::from_millis(100)).await.unwrap();
             // A bus that still had the client would answer this, and keep the connection.
             let (answer, ended) = unblock(move || {
@@ -713,8 +714,9 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
 
         let (added, ()) = join(adding, cutting_off).await;
         added.unwrap();
+        let user = peers.users().user(uid);
         assert!(
-            Charge::new(peers.users(), uid, uid, Resources::OBJECT).is_some(),
+            user.charge(&user, Resources::OBJECT).is_some(),
             "the client is still charged to its user"
         );
     });

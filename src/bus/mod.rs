@@ -100,10 +100,10 @@ impl Bus {
     /// The connections of a user, and the calls to them that wait for replies, are objects of the
     /// user. The bus closes a connection of a user beyond the maximum, and answers a call to a
     /// connection of a user beyond it with a `LimitsExceeded` error. The calls of other users only
-    /// get a share of the maximum: see [`Charge::new`]. The maximum is [`Resources::MAX_PER_USER`]
+    /// get a share of the maximum: see [`User::charge`]. The maximum is [`Resources::MAX_PER_USER`]
     /// unless set otherwise, and applies to every user at once.
     ///
-    /// [`Charge::new`]: crate::user::Charge::new
+    /// [`User::charge`]: crate::user::User::charge
     pub fn set_max_per_user(&mut self, max: Resources) {
         self.peers.users().set_max(max);
     }

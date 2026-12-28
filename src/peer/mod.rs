@@ -22,7 +22,7 @@ use crate::{
     match_rules::MatchRules,
     name_registry::NameRegistry,
     policy::PeerPolicy,
-    user::Charge,
+    user::{Charge, User},
 };
 
 /// A peer connection.
@@ -82,9 +82,14 @@ impl Peer {
         &self.client
     }
 
+    /// The user of the peer.
+    pub fn user(&self) -> &User {
+        self.client.user()
+    }
+
     /// The uid of the user of the peer.
     pub fn uid(&self) -> u32 {
-        self.client.uid()
+        self.user().uid()
     }
 
     /// The gids of the client of the peer, as its credentials tell; none where they can't be told.
@@ -209,7 +214,8 @@ impl Peer {
         // write to the client before anything else.
         let (reader, connection) = Connection::taken_over(handover, unique_name(id), send_timeout)?;
         trace!("handed over: {:?}", connection);
-        let charge = Charge::taken_over(users, uid, uid, Resources::OBJECT);
+        let user = users.user(uid);
+        let charge = user.charge_taken_over(&user, Resources::OBJECT);
         let client = Client::new(Rc::new(connection), id, match_rules, charge);
 
         // The bus gives the peer its policy as it adds the peer.

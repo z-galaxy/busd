@@ -5,7 +5,11 @@ use zbus::names::OwnedUniqueName;
 use zruntime::{spawn_local, Local, Task};
 use zruntime::{Event, EventListener};
 
-use crate::{connection::Connection, match_rules::MatchRules, user::Charge};
+use crate::{
+    connection::Connection,
+    match_rules::MatchRules,
+    user::{Charge, User},
+};
 #[cfg(target_os = "linux")]
 use crate::{
     connection::{Handover, Reader},
@@ -61,8 +65,8 @@ impl Client {
         &self.unique_name
     }
 
-    /// The uid of the user of the client, which the client is charged to.
-    pub fn uid(&self) -> u32 {
+    /// The user of the client. The client is charged to this user.
+    pub fn user(&self) -> &User {
         self.charge.user()
     }
 

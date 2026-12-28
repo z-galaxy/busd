@@ -19,7 +19,7 @@ use crate::{
     match_rules::MatchRules,
     peer::{Peer, Recipient, Stream},
     policy::{Ids, PeerPolicy, Policy},
-    user::{Charge, Resources, Users},
+    user::{Resources, Users},
     warn,
 };
 
@@ -218,7 +218,9 @@ impl Peers {
         send_timeout: Duration,
         uid: u32,
     ) -> Result<()> {
-        let charge = Charge::new(&self.inner.users, uid, uid, Resources::OBJECT)
+        let user = self.users().user(uid);
+        let charge = user
+            .charge(&user, Resources::OBJECT)
             .ok_or_else(|| anyhow!("the bus keeps as many objects for the user {uid} as it may"))?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.

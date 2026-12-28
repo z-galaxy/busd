@@ -19,9 +19,7 @@ use crate::{
     name_registry::NameRegistry,
     peer::{Monitor, Peer, Recipient, BUS_ID},
     policy::{Facts, PeerPolicy},
-    trace,
-    user::Users,
-    warn,
+    trace, warn,
 };
 
 impl Peers {
@@ -96,8 +94,7 @@ impl Peers {
         // the borrow ends.
         {
             let mut routing = self.routing_mut();
-            let mut router =
-                Router::new(&mut routing, sender, &self.inner.itself, &self.inner.users);
+            let mut router = Router::new(&mut routing, sender, &self.inner.itself);
             for (i, msg) in msgs.iter().enumerate() {
                 if msg.message_type() == message::Type::Signal {
                     router.signal(msgs, i, outbox);
@@ -127,9 +124,9 @@ pub(super) enum Rejection {
     /// A call of the same caller with the same serial waits on the callee already.
     SerialPending,
     /// The user of the caller has as many of the objects of the user of the callee as it may
-    /// already, as [`Charge::new`] has it.
+    /// already: see [`User::charge`].
     ///
-    /// [`Charge::new`]: crate::user::Charge::new
+    /// [`User::charge`]: crate::user::User::charge
     QuotaExceeded,
     /// No peer has the destination, and no service can be started for it.
     ServiceUnknown,
@@ -204,18 +201,10 @@ struct Router<'r> {
     sender_party: Option<Party<'r>>,
     /// The bus itself, which the calls to it go to.
     itself: &'r Itself,
-    /// The users of the peers. The bus charges each call that waits for its reply to the user of
-    /// the callee, on behalf of the user of the caller.
-    users: &'r Users,
 }
 
 impl<'r> Router<'r> {
-    fn new(
-        routing: &'r mut Routing,
-        sender: &'r Served,
-        itself: &'r Itself,
-        users: &'r Users,
-    ) -> Self {
+    fn new(routing: &'r mut Routing, sender: &'r Served, itself: &'r Itself) -> Self {
         let peers = &routing.peers;
         let sender_party = if sender.id == BUS_ID {
             Some(Party::Bus(itself))
@@ -231,7 +220,6 @@ impl<'r> Router<'r> {
             sender,
             sender_party,
             itself,
-            users,
         }
     }
 
@@ -350,7 +338,7 @@ impl<'r> Router<'r> {
                 let rejection = match (self.sender_party, callee) {
                     (Some(Party::Peer(caller)), Party::Peer(callee)) if expects_reply => self
                         .pending_calls
-                        .add(self.users, caller, callee, msg)
+                        .add(caller, callee, msg)
                         .err()
                         .map(Rejection::from),
                     _ => (!callee.takes(msg)).then_some(Rejection::UnexpectedFds),
