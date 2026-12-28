@@ -1,0 +1,205 @@
+use std::collections::HashMap;
+
+use ntest::timeout;
+use zbus::{
+    fdo::RequestNameFlags,
+    message,
+    names::{UniqueName, WellKnownName},
+    wire::Endian,
+    Message, ObjectPath, Signature, Variant,
+};
+
+use super::*;
+
+/// Each key of a rule is checked against the part of the message that it's about, and all of them
+/// have to match.
+#[test]
+fn keys() {
+    let path = ObjectPath::try_from("/x/y").unwrap();
+    let msg = signal()
+        .build(&("a.b.c", &path, 3u32, "z", ("nested",)))
+        .unwrap();
+
+    for rule in [
+        "",
+        "type='signal'",
+        "sender=':busd.1'",
+        "sender='org.zbus.Owned'",
+        "destination=':busd.2'",
+        "path='/a/b/c'",
+        "path_namespace='/a/b/c'",
+        "path_namespace='/a/b'",
+        "path_namespace='/'",
+        "interface='org.zbus.Test'",
+        "member='Changed'",
+        "arg0='a.b.c'",
+        "arg0namespace='a.b.c'",
+        "arg0namespace='a.b'",
+        "arg0namespace='a'",
+        "arg1path='/x/y'",
+        "arg3='z'",
+        "type='signal',sender='org.zbus.Owned',path='/a/b/c',interface='org.zbus.Test',\
+         member='Changed',arg0='a.b.c',arg1path='/x/y',arg3='z'",
+    ] {
+        assert!(matches(rule, &msg), "{rule}");
+    }
+    for rule in [
+        "type='method_call'",
+        "sender=':busd.2'",
+        "sender='org.zbus.OwnedByAnother'",
+        "path='/a/b'",
+        "path_namespace='/a/c'",
+        "interface='org.zbus.Test2'",
+        "member='Change'",
+        "arg0='a.b'",
+        "arg0namespace='a.b.c.d'",
+        "arg0namespace='a.b.cd'",
+        "arg0path='/x/y'",
+        // A string doesn't match a path, nor any other type.
+        "arg1='/x/y'",
+        "arg2='3'",
+        "arg4='nested'",
+        "arg63=''",
+        "type='signal',member='Changed',arg3='a'",
+    ] {
+        assert!(!matches(rule, &msg), "{rule}");
+    }
+}
+
+/// Only a bus name or an interface name is within a namespace. A string that merely starts like one
+/// isn't. A rule for the string itself matches it all the same.
+#[test]
+fn argument_in_a_namespace() {
+    let signal = |argument: &str| signal().build(&(argument,)).unwrap();
+
+    for name in ["org.example", "org.example.App", "org.example.App-1.Window"] {
+        assert!(
+            matches("arg0namespace='org.example'", &signal(name)),
+            "{name}"
+        );
+    }
+    for argument in [
+        "org.example.App/Window",
+        "org.example.App Window",
+        "org.example.",
+        "org.example..App",
+        "org.example.1",
+    ] {
+        let msg = signal(argument);
+        assert!(!matches("arg0namespace='org.example'", &msg), "{argument}");
+        assert!(matches(&format!("arg0='{argument}'"), &msg), "{argument}");
+    }
+}
+
+/// A rule with a destination matches the messages for the owner of that unique name, also where
+/// they go to a well-known name of it.
+#[test]
+fn destination() {
+    let matches = |destination| {
+        let msg = signal().destination(destination).build(&()).unwrap();
+
+        matches("destination=':busd.1'", &msg)
+    };
+
+    assert!(matches(":busd.1"));
+    assert!(matches("org.zbus.Owned"));
+    assert!(!matches(":busd.2"));
+    assert!(!matches("org.zbus.OwnedByAnother"));
+    assert!(!matches("org.zbus.NotOwned"));
+}
+
+/// A rule finds an argument after arguments of every other type, in both byte orders.
+#[test]
+fn argument_after_others() {
+    let path = ObjectPath::try_from("/a").unwrap();
+    let signature = Signature::try_from("a{sv}").unwrap();
+    let dict = HashMap::from([("key", Variant::from("value"))]);
+    let no_numbers = Vec::<u64>::new();
+    let no_entries = HashMap::<u8, u8>::new();
+    let structure = (1u8, ("x", vec![2u16]), 3u8);
+    let variants = [
+        Variant::from("x"),
+        Variant::from(4.0f64),
+        Variant::from(vec![5u64]),
+        Variant::from(dict.clone()),
+        Variant::from(structure.clone()),
+        Variant::new(Variant::from(6u8)),
+    ];
+    for endian in [Endian::Little, Endian::Big] {
+        let signal = || signal().endian(endian);
+        let mut msgs = vec![
+            signal().build(&("found",)),
+            signal().build(&(1u8, true, 2i16, 3u32, 4u64, 5.0f64, "found")),
+            signal().build(&("x", &path, &signature, "found")),
+            signal().build(&(vec!["x"], vec![1u8; 3], &no_numbers, "found")),
+            signal().build(&(&dict, 1u8, &no_entries, "found")),
+            signal().build(&(1u8, &structure, "found")),
+        ];
+        msgs.extend(
+            variants
+                .iter()
+                .map(|variant| signal().build(&(1u8, variant, "found"))),
+        );
+        for msg in msgs {
+            let msg = msg.unwrap();
+            let last = match msg.body().signature() {
+                Signature::Structure(arguments) => arguments.iter().count() - 1,
+                _ => 0,
+            };
+
+            assert!(matches(&format!("arg{last}='found'"), &msg), "{msg:?}");
+        }
+    }
+}
+
+/// A rule finds the only argument of a message, but not one within a structure, and no argument in
+/// a message without any.
+#[test]
+fn single_argument() {
+    assert!(matches("arg0='x'", &signal().build(&"x").unwrap()));
+    assert!(!matches("arg0='x'", &signal().build(&(("x",),)).unwrap()));
+    assert!(!matches("arg0='x'", &signal().build(&()).unwrap()));
+}
+
+/// Rules that look at the arguments don't each read the whole body of a message.
+#[test]
+#[timeout(10000)]
+fn many_rules_and_a_large_body() {
+    let mut rules = MatchRules::default();
+    for i in 0..1000 {
+        rules.add(OwnedMatchRule::try_from(format!("arg1='{i}'").as_str()).unwrap());
+    }
+    let msg = signal().build(&(vec![0u8; 16 * 1024 * 1024], "x")).unwrap();
+
+    assert!(!rules.matches(&Facts::new(&msg, &msg.header()), &names()));
+}
+
+/// Whether `rule` matches `msg`, with the owners of [`names`].
+fn matches(rule: &str, msg: &Message) -> bool {
+    let mut rules = MatchRules::default();
+    rules.add(OwnedMatchRule::try_from(rule).unwrap());
+
+    rules.matches(&Facts::new(msg, &msg.header()), &names())
+}
+
+/// The names that `:busd.1` and `:busd.2` own.
+fn names() -> NameRegistry {
+    let mut names = NameRegistry::default();
+    for (name, owner) in [
+        ("org.zbus.Owned", ":busd.1"),
+        ("org.zbus.OwnedByAnother", ":busd.2"),
+    ] {
+        names.request_name(
+            WellKnownName::try_from(name).unwrap(),
+            UniqueName::try_from(owner).unwrap(),
+            RequestNameFlags::empty(),
+        );
+    }
+
+    names
+}
+
+/// A signal of `:busd.1`.
+fn signal() -> message::Builder<'static> {
+    Message::signal("/a/b/c", "org.zbus.Test", "Changed").sender(":busd.1")
+}

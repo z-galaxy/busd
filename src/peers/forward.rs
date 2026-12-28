@@ -15,10 +15,10 @@ use super::{
     Inner, Itself, Peers, Routing,
 };
 use crate::{
-    connection, debug, fdo,
+    connection, debug, fdo, match_rules,
     name_registry::NameRegistry,
     peer::{Monitor, Peer, BUS_ID},
-    policy::{Facts, PeerPolicy},
+    policy::{self, PeerPolicy},
     trace, warn,
 };
 
@@ -246,6 +246,7 @@ impl<'r> Router<'r> {
     /// Queue `msg` for its recipients, and for the monitors that watch it.
     fn route(&mut self, msg: &Message) {
         let header = msg.header();
+        let facts = match_rules::Facts::new(msg, &header);
         match (msg.message_type(), header.destination(), self.sender_party) {
             (Type::MethodReturn | Type::Error, Some(destination), _) => {
                 self.reply(msg, &header, destination)
@@ -254,7 +255,7 @@ impl<'r> Router<'r> {
                 let sender = &self.sender.unique_name;
                 trace!("Dropping {msg:?}, as `{sender}` is a peer no more");
             }
-            (Type::Signal, None, Some(sender)) => self.broadcast(msg, &header, sender),
+            (Type::Signal, None, Some(sender)) => self.broadcast(msg, &facts, sender),
             (Type::MethodCall | Type::Signal, Some(destination), Some(sender)) => {
                 match self.unicast(msg, &header, sender, destination) {
                     Err(rejection) if expects_reply(msg) => {
@@ -267,19 +268,20 @@ impl<'r> Router<'r> {
             // `peer::Stream` lets no such message through, and the bus sends none.
             (_, None, _) => debug!("Dropping {msg:?}, as it has no destination"),
         }
-        self.monitors(msg);
+        self.monitors(msg, &facts);
     }
 
     /// Queue `msg`, a signal from `sender` without a destination, for each peer that subscribed to
-    /// it and that the policy lets receive it. Its header is `header`.
-    fn broadcast(&mut self, msg: &Message, header: &Header<'_>, sender: Party<'r>) {
+    /// it and that the policy lets receive it. The facts of the signal are `facts`.
+    fn broadcast(&mut self, msg: &Message, facts: &match_rules::Facts<'_>, sender: Party<'r>) {
         trace!("Broadcasting message: {:?}", msg);
         for (name, peer) in self.peers {
-            if !peer.client().match_rules().matches(msg, self.name_registry) {
+            let match_rules = peer.client().match_rules();
+            if !match_rules.matches(facts, self.name_registry) {
                 trace!("Peer {} not interested in {msg:?}", name);
                 continue;
             }
-            let facts = || Facts::new(msg, header);
+            let facts = || policy::Facts::new(msg, facts.header());
             if denial(sender, Party::Peer(peer), facts, self.name_registry).is_none() {
                 self.outbox.queue_own(peer.client(), msg);
             }
@@ -317,7 +319,7 @@ impl<'r> Router<'r> {
             None => return Err(Rejection::ServiceUnknown),
         };
         // The policy has its say on a call before the call waits for its reply.
-        let facts = || Facts::new(msg, header);
+        let facts = || policy::Facts::new(msg, header);
         if let Some(denial) = denial(sender, receiver, facts, self.name_registry) {
             return Err(denial);
         }
@@ -374,8 +376,8 @@ impl<'r> Router<'r> {
         self.outbox.queue_own(caller.client(), msg);
     }
 
-    /// Queue `msg` for each monitor that watches it.
-    fn monitors(&mut self, msg: &Message) {
+    /// Queue `msg` for each monitor that watches it. The facts of the message are `facts`.
+    fn monitors(&mut self, msg: &Message, facts: &match_rules::Facts<'_>) {
         if self.monitors.is_empty() {
             return;
         }
@@ -385,7 +387,7 @@ impl<'r> Router<'r> {
             msg
         );
         for (name, monitor) in self.monitors {
-            if !monitor.interested(msg, self.name_registry) {
+            if !monitor.interested(facts, self.name_registry) {
                 trace!("Monitor {} not interested in {msg:?}", name);
                 continue;
             }
@@ -458,7 +460,7 @@ fn denial<'m, F>(
     name_registry: &NameRegistry,
 ) -> Option<Rejection>
 where
-    F: FnOnce() -> Facts<'m>,
+    F: FnOnce() -> policy::Facts<'m>,
 {
     if sender.policy().sends_freely() && receiver.policy().receives_freely() {
         return None;
