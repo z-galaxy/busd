@@ -78,7 +78,9 @@ impl<'m> Facts<'m> {
     fn is_at(&self, spec: &PathSpec<'_>) -> bool {
         self.header.path().is_some_and(|path| match spec {
             PathSpec::Path(expected) => path == expected,
-            PathSpec::PathNamespace(namespace) => path.starts_with(namespace.as_str()),
+            PathSpec::PathNamespace(namespace) => {
+                *namespace == "/" || is_within(path, namespace, '/')
+            }
         })
     }
 
@@ -110,8 +112,7 @@ impl<'m> Facts<'m> {
     /// or `namespace`, a `.` and more.
     fn starts_with_name_in(&self, namespace: &str) -> bool {
         self.first_name()
-            .and_then(|name| name.strip_prefix(namespace))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            .is_some_and(|name| is_within(name, namespace, '.'))
     }
 
     /// The first argument of the message, if it is a bus name or an interface name. Each valid
@@ -147,6 +148,12 @@ enum Argument<'m> {
     Path(&'m [u8]),
     /// An argument of another type, or no argument at all. No rule matches it.
     Other,
+}
+
+/// Whether `name` is `namespace`, or `namespace` followed by `separator` and more.
+fn is_within(name: &str, namespace: &str, separator: char) -> bool {
+    name.strip_prefix(namespace)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(separator))
 }
 
 /// The arguments of `msg`, up to the last one that match rules can look at. The header of `msg` is

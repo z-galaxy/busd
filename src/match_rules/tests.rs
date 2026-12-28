@@ -50,6 +50,8 @@ fn keys() {
         "sender='org.zbus.NotOwned'",
         "path='/a/b'",
         "path_namespace='/a/c'",
+        "path_namespace='/a/b/cd'",
+        "path_namespace='/a/b/c/d'",
         "interface='org.zbus.Test2'",
         "member='Change'",
         "arg0='a.b'",
@@ -107,6 +109,25 @@ fn destination() {
     assert!(!matches(":busd.2"));
     assert!(!matches("org.zbus.OwnedByAnother"));
     assert!(!matches("org.zbus.NotOwned"));
+}
+
+/// The object of a message is in the namespaces of the objects above it, and not in those whose
+/// path only starts like its own.
+#[test]
+fn path_namespace() {
+    let matches = |path| {
+        let msg = Message::signal(path, "org.zbus.Test", "Changed")
+            .sender(":busd.1")
+            .build(&())
+            .unwrap();
+
+        matches("path_namespace='/a/b'", &msg)
+    };
+
+    assert!(matches("/a/b"));
+    assert!(matches("/a/b/c"));
+    assert!(!matches("/a/bc"));
+    assert!(!matches("/a"));
 }
 
 /// A rule finds an argument after arguments of every other type, in both byte orders.
