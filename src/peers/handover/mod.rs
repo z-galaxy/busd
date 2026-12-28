@@ -452,7 +452,8 @@ pub(crate) struct PeerState {
     pub(crate) id: u64,
     /// Whether the peer called `Hello`.
     pub(crate) greeted: bool,
-    pub(crate) match_rules: Vec<OwnedMatchRule>,
+    /// The match rules, from [`MatchRules::into_hand_over`].
+    pub(crate) match_rules: Vec<(OwnedMatchRule, u64)>,
 }
 
 /// A monitor, as the bus hands it over.
@@ -460,7 +461,8 @@ pub(crate) struct PeerState {
 pub(crate) struct MonitorState {
     /// The number of the peer that became the monitor.
     pub(crate) id: u64,
-    pub(crate) match_rules: Vec<OwnedMatchRule>,
+    /// The match rules, from [`MatchRules::into_hand_over`].
+    pub(crate) match_rules: Vec<(OwnedMatchRule, u64)>,
 }
 
 /// A well-known name, as the bus hands it over: its owner first, then those that queue for it, in

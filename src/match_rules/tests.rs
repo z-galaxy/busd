@@ -29,14 +29,38 @@ fn rules_of_a_user() {
         assert!(is_quota_exceeded(second.add("arg0='2'", &user)));
         assert!(is_quota_exceeded(first.add("arg0='3'", &user)));
         assert_eq!((first.len(), second.len()), (2, 1));
-        // A rule that the client has already takes no more.
-        assert!(!first.add("arg0='1'", &user).unwrap());
 
         first.remove("arg0='1'").unwrap();
         assert!(second.add("arg0='2'", &user).unwrap());
         assert!(is_quota_exceeded(first.add("arg0='1'", &user)));
     }
     assert!(first.add("arg0='1'", &user).unwrap());
+}
+
+/// A client has a rule until it removed the rule as many times as it added it. The rule counts once
+/// meanwhile.
+#[test]
+fn rule_added_several_times() {
+    let user = user(Resources {
+        num_match_rules: 1,
+        ..Resources::MAX_PER_USER
+    });
+    let mut rules = MatchRules::default();
+    let rule = "arg0='1'";
+
+    assert!(rules.add(rule, &user).unwrap());
+    assert!(!rules.add(rule, &user).unwrap());
+    assert!(!rules.add(rule, &user).unwrap());
+    assert_eq!(rules.len(), 1);
+    assert!(!rules.remove(rule).unwrap());
+    // The next instance of the bus goes on with the count.
+    #[cfg(target_os = "linux")]
+    let mut rules = MatchRules::taken_over(rules.into_hand_over(), &user);
+    assert!(!rules.remove(rule).unwrap());
+    assert_eq!(rules.len(), 1);
+    assert!(rules.remove(rule).unwrap());
+    assert!(rules.is_empty());
+    assert!(rules.add(rule, &user).unwrap());
 }
 
 /// The rules that another instance of the bus handed over count for the user of the client, however
@@ -48,7 +72,7 @@ fn rules_taken_over() {
         num_match_rules: 1,
         ..Resources::MAX_PER_USER
     });
-    let rules = ["arg0='1'", "arg0='2'"].map(|rule| OwnedMatchRule::try_from(rule).unwrap());
+    let rules = ["arg0='1'", "arg0='2'"].map(|rule| (OwnedMatchRule::try_from(rule).unwrap(), 1));
     let mut rules = MatchRules::taken_over(rules.into(), &user);
     assert_eq!(rules.len(), 2);
 

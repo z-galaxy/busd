@@ -18,9 +18,10 @@ pub use facts::Facts;
 
 /// The match rules of a client.
 ///
-/// Each is charged to the user of the client for as long as the client has it.
+/// A client that adds a rule several times has it until it removes the rule as many times. Each
+/// rule is charged to the user of the client once, for as long as the client has it.
 #[derive(Debug, Default)]
-pub struct MatchRules(HashMap<OwnedMatchRule, Charge>);
+pub struct MatchRules(HashMap<OwnedMatchRule, Added>);
 
 impl MatchRules {
     /// The rules that `rules` spell out, of a client of `user`.
@@ -42,10 +43,15 @@ impl MatchRules {
     ///
     /// `rules` are those of [`MatchRules::into_hand_over`].
     #[cfg(target_os = "linux")]
-    pub(crate) fn taken_over(rules: Vec<OwnedMatchRule>, user: &User) -> Self {
-        let rules = rules
-            .into_iter()
-            .map(|rule| (rule, user.charge_taken_over(user.uid(), Self::RESOURCES)));
+    pub(crate) fn taken_over(rules: Vec<(OwnedMatchRule, u64)>, user: &User) -> Self {
+        let rules = rules.into_iter().map(|(rule, times)| {
+            let added = Added {
+                times,
+                _charge: user.charge_taken_over(user.uid(), Self::RESOURCES),
+            };
+
+            (rule, added)
+        });
 
         Self(rules.collect())
     }
@@ -58,36 +64,53 @@ impl MatchRules {
 
     /// Add the rule that `rule` spells out, and charge it to `user`, the user of the client.
     ///
-    /// `true` means that the client has one more rule now. A rule that it has already is not added
-    /// twice, and is not charged again.
+    /// `true` means that the client has one more distinct rule now. A rule that it has already only
+    /// counts one more time, and is not charged again.
     ///
     /// # Errors
     ///
     /// Fails if `rule` spells out no valid rule. Fails as well if the client does not have the rule
     /// yet, and the bus can keep no more rules, or no more bytes, for `user`.
     pub fn add(&mut self, rule: &str, user: &User) -> Result<bool> {
-        let Entry::Vacant(entry) = self.0.entry(parse(rule)?) else {
-            return Ok(false);
-        };
-        let charge = user
-            .charge(user, Self::RESOURCES)
-            .ok_or_else(fdo::quota_exceeded)?;
-        entry.insert(charge);
+        match self.0.entry(parse(rule)?) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().times += 1;
 
-        Ok(true)
+                Ok(false)
+            }
+            Entry::Vacant(entry) => {
+                let charge = user
+                    .charge(user, Self::RESOURCES)
+                    .ok_or_else(fdo::quota_exceeded)?;
+                entry.insert(Added {
+                    times: 1,
+                    _charge: charge,
+                });
+
+                Ok(true)
+            }
+        }
     }
 
-    /// Remove the rule that `rule` spells out.
+    /// Remove the rule that `rule` spells out, once.
+    ///
+    /// `true` means that the client does not have the rule any more.
     ///
     /// # Errors
     ///
     /// Fails if `rule` spells out no valid rule, or one that is not among the rules.
-    pub fn remove(&mut self, rule: &str) -> Result<()> {
-        if self.0.remove(&parse(rule)?).is_none() {
+    pub fn remove(&mut self, rule: &str) -> Result<bool> {
+        let Entry::Occupied(mut entry) = self.0.entry(parse(rule)?) else {
             return Err(Error::MatchRuleNotFound("No such match rule".to_string()));
+        };
+        let added = entry.get_mut();
+        added.times -= 1;
+        let is_gone = added.times == 0;
+        if is_gone {
+            entry.remove();
         }
 
-        Ok(())
+        Ok(is_gone)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,10 +127,13 @@ impl MatchRules {
         self.0.keys()
     }
 
-    /// The rules, for [`MatchRules::taken_over`].
+    /// The rules, each with its [`Added::times`], for [`MatchRules::taken_over`].
     #[cfg(target_os = "linux")]
-    pub(crate) fn into_hand_over(self) -> Vec<OwnedMatchRule> {
-        self.0.into_keys().collect()
+    pub(crate) fn into_hand_over(self) -> Vec<(OwnedMatchRule, u64)> {
+        self.0
+            .into_iter()
+            .map(|(rule, added)| (rule, added.times))
+            .collect()
     }
 
     /// What the bus keeps for each rule: the rule itself, and about as much memory as this.
@@ -116,6 +142,16 @@ impl MatchRules {
         num_match_rules: 1,
         ..Resources::NONE
     };
+}
+
+/// What the bus has of a rule that a client added.
+#[derive(Debug)]
+struct Added {
+    /// The number of times that the client added the rule, minus the number of times that it
+    /// removed it.
+    times: u64,
+    /// The charge for the rule. It counts for as long as the client has the rule.
+    _charge: Charge,
 }
 
 /// The rule that `rule` spells out.

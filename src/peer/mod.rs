@@ -133,12 +133,14 @@ impl Peer {
         self.peak_match_rules
     }
 
-    /// Remove the match rule that `rule` spells out.
+    /// Remove the match rule that `rule` spells out, once.
+    ///
+    /// `true` means that the peer does not have the rule any more.
     ///
     /// # Errors
     ///
     /// Same as [`MatchRules::remove`].
-    pub fn remove_match_rule(&mut self, rule: &str) -> zbus::fdo::Result<()> {
+    pub fn remove_match_rule(&mut self, rule: &str) -> zbus::fdo::Result<bool> {
         self.client.match_rules_mut().remove(rule)
     }
 
@@ -254,7 +256,7 @@ pub(crate) struct HandedOver {
     /// Whether the client called `Hello`.
     pub(crate) greeted: bool,
     /// The match rules that the client added, from [`MatchRules::into_hand_over`].
-    pub(crate) match_rules: Vec<OwnedMatchRule>,
+    pub(crate) match_rules: Vec<(OwnedMatchRule, u64)>,
 }
 
 /// The number of the bus itself, which no client has.
