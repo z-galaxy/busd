@@ -9,7 +9,9 @@ use zbus::{
     Message,
 };
 
-use super::{args, failed, unknown_method, Answer, Driver, BUS_NAME, MONITORING, PATH, STATS};
+use super::{
+    args, ensure_args, failed, unknown_method, Answer, Driver, BUS_NAME, MONITORING, PATH, STATS,
+};
 use crate::{info, name_registry::NameOwnerChanged, peers::Peers, warn};
 
 impl Driver {
@@ -115,8 +117,9 @@ impl Driver {
                     "Service activation not yet supported".to_string(),
                 ))
             }
+            // The bus starts no services, so it has no use for the environment.
             "UpdateActivationEnvironment" => {
-                let _: HashMap<&str, &str> = args(&body)?;
+                ensure_args::<HashMap<&str, &str>>(&body)?;
                 peers.ensure_privileged(sender)?;
 
                 Err(Error::Failed(

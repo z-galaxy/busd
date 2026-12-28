@@ -32,7 +32,7 @@ use zbus::{
     message::{self, Flags, Header},
     names::{MemberName, UniqueName},
     wire::{DynamicDeserialize, DynamicType},
-    DBusError, Message, ObjectPath, OwnedGuid,
+    DBusError, Message, ObjectPath, OwnedGuid, Type,
 };
 use zruntime::{mpmc, spawn_local};
 
@@ -343,6 +343,25 @@ where
 {
     body.deserialize()
         .map_err(|e| Error::InvalidArgs(e.to_string()))
+}
+
+/// Fails, with the error of [`args`], unless the call whose body is `body` has arguments of the
+/// types of `T`.
+///
+/// This deserializes none of the arguments.
+fn ensure_args<T>(body: &message::Body) -> Result<()>
+where
+    T: Type,
+{
+    let expected = T::SIGNATURE;
+    if body.signature() != expected {
+        let error =
+            zbus::Error::SignatureMismatch(body.signature().clone(), format!("`{expected}`"));
+
+        return Err(Error::InvalidArgs(error.to_string()));
+    }
+
+    Ok(())
 }
 
 /// The reply from the bus to the call of `header`, with `body`.

@@ -7,10 +7,12 @@ use zbus::{
     fdo::{Error, Result},
     message::{Body, Header},
     names::{InterfaceName, MemberName},
-    Message, Type, Variant,
+    Message, Variant,
 };
 
-use super::{args, dbus::INTERFACES, unknown_method, Answer, Driver, Object, BUS_NAME};
+use super::{
+    args, dbus::INTERFACES, ensure_args, unknown_method, Answer, Driver, Object, BUS_NAME,
+};
 
 impl Driver {
     /// Answer the call of `member` of the `org.freedesktop.DBus.Properties` interface, `call`,
@@ -94,13 +96,7 @@ fn value_of(property: &str) -> Variant<'static> {
 /// targets, and a client could so have the bus take 64 times the memory of the arrays of bytes that
 /// it sends (z-galaxy/zbus#2175).
 fn set_args(body: &Body) -> Result<(InterfaceName<'_>, &str)> {
-    let expected = <(InterfaceName<'_>, &str, Variant<'_>)>::SIGNATURE;
-    if body.signature() != expected {
-        let error =
-            zbus::Error::SignatureMismatch(body.signature().clone(), format!("`{expected}`"));
-
-        return Err(Error::InvalidArgs(error.to_string()));
-    }
+    ensure_args::<(InterfaceName<'_>, &str, Variant<'_>)>(body)?;
 
     body.deserialize_ignore_signature()
         .map_err(|e| Error::InvalidArgs(e.to_string()))

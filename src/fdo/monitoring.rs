@@ -7,7 +7,7 @@ use zbus::{
     Message,
 };
 
-use super::{args, failed, name_change_signals, unknown_method, Answer, Driver};
+use super::{args, ensure_args, failed, name_change_signals, unknown_method, Answer, Driver};
 use crate::{debug, match_rules::MatchRules, name_registry::NameOwnerChanged, peers::Peers};
 
 impl Driver {
@@ -21,39 +21,36 @@ impl Driver {
         member: &MemberName<'_>,
     ) -> Result<Answer> {
         match member.as_str() {
-            "BecomeMonitor" => {
-                let body = call.body();
-                let (match_rules, _flags): (Vec<&str>, u32) = args(&body)?;
-
-                peers.become_monitor(header, &match_rules)
-            }
+            "BecomeMonitor" => peers.become_monitor(call, header),
             _ => Err(unknown_method(member)),
         }
     }
 }
 
 impl Peers {
-    /// Answer `BecomeMonitor` of the peer that sent the call of `header`.
+    /// Answer `call`, the call of `BecomeMonitor` whose header is `header`.
     ///
-    /// The call makes the peer a monitor of the messages that `match_rules` match, or of every
-    /// message if there are none. Since it is no longer a peer, it lets go of its names, and of its
-    /// unique name last. The reply comes before the signals of those names, because some clients,
-    /// such as `busctl monitor`, get confused otherwise.
+    /// The call makes the peer that sent it a monitor of the messages that its match rules match,
+    /// or of every message if it has none. Since it is no longer a peer, it lets go of its names,
+    /// and of its unique name last. The reply comes before the signals of those names, because some
+    /// clients, such as `busctl monitor`, get confused otherwise.
     ///
     /// Like dbus-broker, the bus treats an empty list as one empty match rule. That rule matches
-    /// every message, and counts as one of the user's rules.
-    fn become_monitor(&self, header: &Header<'_>, match_rules: &[&str]) -> Result<Answer> {
+    /// every message, and counts as one of the user's rules. The bus deserializes the match rules
+    /// only if the peer may become a monitor.
+    fn become_monitor(&self, call: &Message, header: &Header<'_>) -> Result<Answer> {
         let Some(owner) = header.sender().map(|sender| sender.to_owned()) else {
             return Err(Error::Failed("The call has no sender".to_string()));
         };
+        let body = call.body();
+        ensure_args::<(Vec<&str>, u32)>(&body)?;
         self.ensure_privileged(&owner)?;
+        let (mut match_rules, _flags): (Vec<&str>, u32) = args(&body)?;
         let user = self.routing().peer(&owner)?.user().clone();
-        let match_rules = if match_rules.is_empty() {
-            &[""]
-        } else {
-            match_rules
-        };
-        let match_rules = MatchRules::new(match_rules, &user)?;
+        if match_rules.is_empty() {
+            match_rules.push("");
+        }
+        let match_rules = MatchRules::new(&match_rules, &user)?;
         if !self.make_monitor(&owner, match_rules) {
             return Err(Error::NameHasNoOwner(format!("No such peer: {owner}")));
         }

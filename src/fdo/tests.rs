@@ -630,6 +630,13 @@ fn calls_of_what_the_bus_has_not() {
             (PATH, Some(BUS_NAME), "NoSuchMethod", "UnknownMethod"),
             (PATH, None, "GetId", "Failed"),
             (PATH, Some(BUS_NAME), "RequestName", "InvalidArgs"),
+            (
+                PATH,
+                Some(BUS_NAME),
+                "UpdateActivationEnvironment",
+                "InvalidArgs",
+            ),
+            (PATH, Some(MONITORING), "BecomeMonitor", "InvalidArgs"),
         ] {
             let builder = Message::method_call(path, member).destination(BUS_NAME);
             let builder = match interface {
