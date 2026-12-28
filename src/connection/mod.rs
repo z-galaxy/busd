@@ -53,6 +53,9 @@ use write::State;
 /// write, and shuts the socket down. The client's reader then yields what the socket still holds,
 /// which the client sent before, and then EOF. The bus does the same to a client whose connection
 /// it closes (`Connection::close`).
+///
+/// If Linux refuses to pass the file descriptors of a message, the bus drops that message, and the
+/// client stays connected.
 #[derive(Debug)]
 pub struct Connection {
     socket: Rc<UnixStream<Local>>,
@@ -359,7 +362,7 @@ impl Connection {
     fn write_now(&self, target: u64) -> io::Result<bool> {
         let (completed, done) = {
             let mut outgoing = self.outgoing();
-            let completed = match outgoing.write(self.socket.as_fd()) {
+            let completed = match outgoing.write(self.socket.as_fd(), &self.unique_name) {
                 Ok(completed) => completed,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
                 Err(e) => return Err(e),
@@ -396,7 +399,7 @@ impl Connection {
                     return Ok(false);
                 }
 
-                outgoing.write(stream.as_fd())
+                outgoing.write(stream.as_fd(), &self.unique_name)
             });
             match select(pin!(writing), changed).await {
                 Either::Left((Ok(true), _)) => {

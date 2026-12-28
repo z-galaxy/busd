@@ -849,6 +849,36 @@ fn messages_are_written_with_their_fds() {
     });
 }
 
+/// A message whose file descriptors Linux refuses to pass is dropped. The client gets the messages
+/// around it, and those that come later, with their FDs.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn message_whose_fds_the_kernel_refuses_is_dropped() {
+    if !in_own_process(
+        module_path!(),
+        "message_whose_fds_the_kernel_refuses_is_dropped",
+    ) {
+        return;
+    }
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let connection = connection(bus, LONG_TIMEOUT);
+        let mut client = Reader::new(Rc::new(client));
+        let (_ours, theirs) = fd_pair();
+        let with_fds = signal_with_fds(&[&theirs]);
+        let msgs = [signal(10, 1), with_fds.clone(), signal(10, 2)];
+
+        with_fds_refused(|| connection.send(&msgs).now_or_never()).expect("the send waited");
+        for msg in [&msgs[0], &msgs[2]] {
+            assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
+        }
+
+        within(connection.send(slice::from_ref(&with_fds))).await;
+        assert_eq!(next(&mut client).await.data().fds().len(), 1);
+    });
+}
+
 /// A client that didn't negotiate passing file descriptors takes no message that has any, and one
 /// that did takes every message.
 #[test]
@@ -2270,6 +2300,42 @@ where
 
     given
 }
+
+/// What `f` gives, called while Linux refuses to pass any more file descriptors for the process.
+///
+/// Linux limits how many file descriptors a user may have on their way, but for a process with
+/// certain capabilities. So this process goes on without the privileges of root, if it has them.
+#[cfg(target_os = "linux")]
+fn with_fds_refused<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    if crate::process::geteuid() == 0 {
+        // SAFETY: The call has no preconditions.
+        let ret = unsafe { libc::setuid(NOBODY) };
+        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+    }
+    // These FDs are on their way for as long as nobody reads them.
+    let (sender, _receiver) = net::UnixStream::pair().unwrap();
+    let stderr = io::stderr();
+    send_raw(&sender, b"!", &[stderr.as_fd(); 200]);
+
+    // The limit is that of the files that the process may have open.
+    let limit = crate::process::fd_limit().unwrap();
+    let below = libc::rlimit {
+        rlim_cur: 100,
+        ..limit
+    };
+    crate::process::set_fd_limit(&below).unwrap();
+    let given = f();
+    crate::process::set_fd_limit(&limit).unwrap();
+
+    given
+}
+
+/// The uid of a user without privileges on Linux.
+#[cfg(target_os = "linux")]
+const NOBODY: u32 = 65534;
 
 /// The environment variable that tells a test that it runs in its own process.
 #[cfg(target_os = "linux")]

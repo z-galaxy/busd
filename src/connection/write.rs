@@ -6,7 +6,9 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
 };
 
-use zbus::Message;
+use zbus::{names::UniqueName, Message};
+
+use crate::warn;
 
 /// What is left to write to a client, in the order that it goes out, and how much of what the bus
 /// queued was written.
@@ -107,40 +109,51 @@ impl Outgoing {
         self.written >= target || self.state != State::Open
     }
 
-    /// Write to `socket` what it takes now, from the front of the queue, and return whether a chunk
-    /// got done.
+    /// Write to `socket`, that of `client`, what it takes now, from the front of the queue, and
+    /// return whether a chunk got done.
     ///
     /// The chunks go in writes as [`Outgoing::next_write`] groups them, until the socket takes no
     /// more. This writes nothing unless messages are still written ([`Outgoing::takes_messages`]).
     /// It fails with [`io::ErrorKind::WouldBlock`] if the socket took nothing at all, so that the
     /// caller waits for room, and with the error of a write that fails.
-    pub(super) fn write(&mut self, socket: BorrowedFd<'_>) -> io::Result<bool> {
+    ///
+    /// Linux can refuse the file descriptors of a message, whatever `client` did. For example, it
+    /// limits how many of them a user without privileges may have on their way, in all of its
+    /// processes together. This drops such a message, and goes on with the next one. dbus-daemon
+    /// does the same.
+    pub(super) fn write(
+        &mut self,
+        socket: BorrowedFd<'_>,
+        client: &UniqueName<'_>,
+    ) -> io::Result<bool> {
         if !self.takes_messages() {
             return Ok(false);
         }
         let socket = zocket::Socket::new(socket);
         let mut done = false;
         let mut wrote = false;
-        while !self.chunks.is_empty() {
-            let sent = {
-                let (len, with_fds) = self.next_write();
-                let mut bufs = [IoSlice::new(&[]); MESSAGES_PER_WRITE];
-                for (i, (buf, chunk)) in bufs.iter_mut().zip(&self.chunks).take(len).enumerate() {
-                    let from = if i == 0 { self.front_written } else { 0 };
-                    *buf = IoSlice::new(&chunk.bytes()[from..]);
-                }
-                let fds = match self.chunks.front() {
-                    Some(front) if with_fds => front.fds(),
-                    _ => Vec::new(),
-                };
-                let msg = zocket::Message::vectored(&bufs[..len]).with_fds(&fds);
-
-                socket.send(&msg)
-            };
-            let sent = match sent {
+        while let Some(front) = self.chunks.front() {
+            let (len, with_fds) = self.next_write();
+            let mut bufs = [IoSlice::new(&[]); MESSAGES_PER_WRITE];
+            for (i, (buf, chunk)) in bufs.iter_mut().zip(&self.chunks).take(len).enumerate() {
+                let from = if i == 0 { self.front_written } else { 0 };
+                *buf = IoSlice::new(&chunk.bytes()[from..]);
+            }
+            let fds = if with_fds { front.fds() } else { Vec::new() };
+            let msg = zocket::Message::vectored(&bufs[..len]).with_fds(&fds);
+            let sent = match socket.send(&msg) {
                 Ok(sent) => sent,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && wrote => break,
+                Err(e) if e.raw_os_error() == Some(libc::ETOOMANYREFS) => {
+                    warn!(
+                        "Dropping a message for `{client}`, as Linux refuses its {} file \
+                         descriptors: {e}",
+                        fds.len()
+                    );
+
+                    front.bytes().len()
+                }
                 Err(e) => return Err(e),
             };
             wrote = true;
