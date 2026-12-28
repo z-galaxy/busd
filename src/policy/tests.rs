@@ -854,6 +854,37 @@ fn the_stock_system_conf_holds_back_ordinary_users() {
     assert!(!root.may_own("org.example.Service"));
 }
 
+/// A log line shows what a denied message is, but not all of a long path.
+#[test]
+fn facts_as_logged() {
+    assert_eq!(
+        call().to_string(),
+        "the MethodCall (path /org/example, interface org.example.Iface, member Do)"
+    );
+    let without = Facts {
+        path: None,
+        interface: None,
+        ..signal()
+    };
+    assert_eq!(
+        without.to_string(),
+        "the Signal (path none, interface none, member Do)"
+    );
+
+    let path = "/a".repeat(1000);
+    let long = Facts {
+        path: Some(&path),
+        ..call()
+    };
+    assert_eq!(
+        long.to_string(),
+        format!(
+            "the MethodCall (path {}, interface org.example.Iface, member Do)",
+            &path[..255]
+        )
+    );
+}
+
 /// The facts of a message are those of its header, and a signal without a destination is a
 /// broadcast.
 #[test]
