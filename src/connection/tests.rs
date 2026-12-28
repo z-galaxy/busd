@@ -1,6 +1,8 @@
 use std::{
     fmt::Display,
+    future::poll_fn,
     io::{Read, Write},
+    mem,
     os::{
         fd::{AsRawFd, BorrowedFd, OwnedFd},
         unix::net,
@@ -31,9 +33,7 @@ use {
 };
 
 use super::*;
-#[cfg(target_os = "linux")]
-use crate::testing::unread;
-use crate::testing::within;
+use crate::testing::{unread, within};
 
 // The reads.
 
@@ -1208,6 +1208,40 @@ fn handshake_line_by_line() {
         .await;
         let (_reader, connection) = accepted.unwrap();
         assert!(connection.fd_passing);
+    });
+}
+
+/// The other tasks of the bus have their turn after each answer of the handshake, even if the
+/// client sends many lines at once.
+#[test]
+#[timeout(30000)]
+fn handshake_of_many_lines_at_once() {
+    crate::testing::block_on(async {
+        let (bus, client) = std_pair();
+        let num_lines = 5;
+        let mut input = vec![0];
+        input.extend(b"AUTH\r\n".repeat(num_lines));
+        send_raw(&client, &input, &[]);
+        let _accepting = zruntime::spawn_local(async move {
+            Connection::accept(bus, &guid(), uid(), name(), LONG_TIMEOUT).await
+        });
+
+        // The most that the bus answered between two turns of a task that is always ready.
+        let mut answered = 0;
+        let mut most = 0;
+        let most = zruntime::spawn_local(poll_fn(move |cx| {
+            let before = mem::replace(&mut answered, unread(&client).unwrap());
+            most = most.max(answered - before);
+            if answered == num_lines * REJECTED.len() {
+                return Poll::Ready(most);
+            }
+            cx.waker().wake_by_ref();
+
+            Poll::Pending
+        }))
+        .await
+        .unwrap();
+        assert_eq!(most, REJECTED.len());
     });
 }
 

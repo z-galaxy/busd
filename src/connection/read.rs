@@ -223,7 +223,8 @@ impl Reader {
     ///
     /// The bus answers each command of the client on the reader's socket, as zbus 6.4's server
     /// answers it. A client that claims to be another user is rejected, and may try again. The
-    /// handshake fails, without an answer, on:
+    /// other tasks of the bus have their turn after each answer. The handshake fails, without an
+    /// answer, on:
     ///
     /// - a line that holds no command that zbus knows, such as `AUTH` with a mechanism that zbus
     ///   doesn't support;
@@ -242,6 +243,8 @@ impl Reader {
             };
             trace!("Answering `{answer}`");
             write_answer(&self.socket, &answer).await?;
+            // The client may have sent many lines at once.
+            yield_now().await;
         }
     }
 
