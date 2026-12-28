@@ -133,7 +133,9 @@ impl Outgoing {
                     _ => Vec::new(),
                 };
 
-                zocket::sendmsg(socket, &bufs[..len], &fds)
+                let message = zocket::Message::vectored(&bufs[..len]).with_fds(&fds);
+
+                zocket::Socket::new(socket).send(&message)
             };
             let sent = match sent {
                 Ok(sent) => sent,

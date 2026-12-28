@@ -63,20 +63,21 @@ impl Listener {
     /// it, for example systemd for socket activation.
     #[cfg(target_os = "linux")]
     pub(super) fn from_fd(socket: OwnedFd, bound: bool) -> Result<Self> {
-        if !zocket::is_listening(&socket)? {
+        let socket = zocket::Socket::new(socket);
+        if !socket.is_listening()? {
             bail!("The socket to listen on doesn't listen.");
         }
-        if zocket::socket_type(&socket)? != SocketType::STREAM {
+        if socket.socket_type()? != SocketType::STREAM {
             bail!("The socket to listen on isn't a stream socket.");
         }
-        let family = zocket::socket_domain(&socket)?;
+        let family = socket.domain()?;
         if family != Domain::UNIX {
             bail!(
                 "The socket to listen on is of the {family:?} family: the bus only listens on unix \
                  sockets."
             );
         }
-        let socket = std::os::unix::net::UnixListener::from(socket);
+        let socket = std::os::unix::net::UnixListener::from(socket.into_inner());
         let unix = unix_socket(&socket.local_addr()?)?;
         info!("Listening on the UNIX socket `{unix}` that was passed.");
         let socket = zruntime::net::unix::UnixListener::from_std(&runtime::local()?, socket)?;
@@ -308,7 +309,7 @@ impl Probe {
     /// The connection doesn't wait: a bus that listens on the socket but doesn't accept the
     /// connections that wait for it, as one that hangs, would have it wait for ever.
     fn of(addr: &SocketAddr) -> Self {
-        match zocket::connect_nonblocking(addr) {
+        match zocket::Connection::unix(addr) {
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Self::Stale,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Gone,
             _ => Self::InUse,
@@ -390,14 +391,14 @@ mod tests {
         // The connections wait until the queue of the listener is full.
         let mut waiting = Vec::new();
         loop {
-            match zocket::connect_nonblocking(&addr) {
+            match zocket::Connection::unix(&addr) {
                 Ok(client) => waiting.push(client),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => panic!("Failed to connect: {e}"),
             }
         }
-        // The queue took some before it was full: `connect_nonblocking`, which `bind` relies on
-        // too, connects where there is room.
+        // The queue took some before it was full: `Connection::unix`, which `bind` relies on too,
+        // connects where there is room.
         assert!(!waiting.is_empty());
 
         let error = bind(&addr).unwrap_err();

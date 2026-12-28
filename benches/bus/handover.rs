@@ -308,15 +308,17 @@ const FD_STORE_MAX: usize = 16;
 /// The next notification that `socket` gets, with the file descriptors that came with it.
 fn receive(socket: &UnixDatagram) -> (String, Vec<OwnedFd>) {
     // The bus sends one file descriptor with each, and a few bytes.
-    let mut state = [0; 4096];
-    let received = zocket::recvmsg(socket, &mut state).expect("a notification");
+    let mut buffer = [0; 4096];
+    let message = zocket::Socket::new(socket)
+        .recv(&mut buffer)
+        .expect("a notification");
     assert!(
-        !received.truncated && !received.control_truncated,
+        !message.is_truncated() && !message.is_control_truncated(),
         "a notification of the bus is too large for the fake systemd"
     );
-    let state = String::from_utf8_lossy(&state[..received.len]).into_owned();
+    let state = String::from_utf8_lossy(&message.bytes()).into_owned();
 
-    (state, received.fds)
+    (state, message.into_fds())
 }
 
 /// Clients of a bus, on a thread of their own, that keep their connections, idle, until this is

@@ -4,7 +4,7 @@
 //! The reader of the client's messages runs the handshake, with `Reader::authenticate`: it reads
 //! the client's lines, has the [`Server`] answer each, and writes the answers back.
 
-use std::{io::IoSlice, str};
+use std::str;
 
 use zbus::{
     connection::handshake::{AuthMechanism, Command},
@@ -142,9 +142,9 @@ pub(super) async fn write_answer(stream: &UnixStream<Local>, answer: &Command) -
     let line = format!("{answer}\r\n");
     let mut written = 0;
     while written < line.len() {
-        let rest = &line.as_bytes()[written..];
+        let rest = zocket::Message::new(&line.as_bytes()[written..]);
         written += stream
-            .write_with(|stream| zocket::sendmsg(stream, &[IoSlice::new(rest)], &[]))
+            .write_with(|stream| zocket::Socket::new(stream).send(&rest))
             .await?;
     }
 

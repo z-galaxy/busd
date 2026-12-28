@@ -10,7 +10,7 @@
 use std::{
     env::temp_dir,
     fs::{self, File},
-    io::{self, IoSlice, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         raw::c_int,
@@ -729,7 +729,8 @@ impl FdClient {
                 Some(_) => 1,
                 None => bytes.len(),
             };
-            let sent = zocket::sendmsg(&stream, &[IoSlice::new(&bytes[..part])], fds)?;
+            let message = zocket::Message::new(&bytes[..part]).with_fds(fds);
+            let sent = zocket::Socket::new(&stream).send(&message)?;
             // A stream that no message was written to yet takes a short one whole.
             assert_eq!(sent, part);
             bytes = &bytes[part..];

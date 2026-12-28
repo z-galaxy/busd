@@ -42,11 +42,7 @@ use zbus::{
 };
 use zruntime::{AsyncIo, Shared, SharedRuntime};
 #[cfg(target_os = "linux")]
-use {
-    busd::peer::MAX_MESSAGE_FDS,
-    std::{io::IoSlice, os::fd::AsFd},
-    zbus::names::OwnedUniqueName,
-};
+use {busd::peer::MAX_MESSAGE_FDS, std::os::fd::AsFd, zbus::names::OwnedUniqueName};
 
 /// A client that stops reading its socket, while it is subscribed to signals, holds up those who
 /// send to it for no longer than the time limit of the bus, which disconnects it then, and says
@@ -1515,8 +1511,8 @@ impl RawClient {
             } else {
                 data.len()
             };
-            let iov = [IoSlice::new(&data[sent..end])];
-            sent += zocket::sendmsg(&self.0, &iov, chunk)?;
+            let message = zocket::Message::new(&data[sent..end]).with_fds(chunk);
+            sent += zocket::Socket::new(&self.0).send(&message)?;
         }
 
         (&self.0).write_all(&data[sent..])
@@ -1544,12 +1540,13 @@ impl RawClient {
     /// Fill `buf` from the socket, and add the file descriptors that come with it to `fds`.
     fn read_exact_with_fds(&self, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
         while !buf.is_empty() {
-            let received = zocket::recvmsg(&self.0, buf)?;
-            fds.extend(received.fds);
-            if received.len == 0 {
+            let message = zocket::Socket::new(&self.0).recv(buf)?;
+            let read = message.bytes().len();
+            fds.extend(message.into_fds());
+            if read == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            buf = &mut buf[received.len..];
+            buf = &mut buf[read..];
         }
 
         Ok(())

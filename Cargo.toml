@@ -102,11 +102,12 @@ libc = "0.2.191"
 # that a bus listens on.
 #
 # FIXME: Drop `git` and `rev`, and raise `version`, once a release of zocket has
-# https://github.com/z-galaxy/zocket/pull/22. `cargo publish` ignores them.
+# https://github.com/z-galaxy/zocket/pull/24. busd can't be released before that: `cargo publish`
+# ignores `git` and `rev`, and no zocket on crates.io has the API that busd uses now.
 [dependencies.zocket]
 version = "0.2.2"
 git = "https://github.com/z-galaxy/zocket"
-rev = "2f69de62d0e259e2d6c7c48101a075d27fd79788"
+rev = "9e1d7b8da6c2496728c9ec3dc8320b8ae9886e04"
 
 # Restarts through the file descriptor store of systemd, with the clients connected throughout.
 # busd's record of each client's connection is an item of zoter's hand-over.

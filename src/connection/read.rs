@@ -456,12 +456,15 @@ fn poll_recv(
     fd_sets: &mut VecDeque<usize>,
     fds_dropped: &mut bool,
 ) -> Poll<zbus::Result<usize>> {
-    let zocket::Received {
-        len: read,
-        fds: mut came,
-        control_truncated,
-        ..
-    } = ready!(stream.poll_read_with(cx, |stream| zocket::recvmsg(stream, room)))?;
+    let (read, control_truncated, mut came) = ready!(stream.poll_read_with(cx, |stream| {
+        let message = zocket::Socket::new(stream).recv(room)?;
+
+        Ok((
+            message.bytes().len(),
+            message.is_control_truncated(),
+            message.into_fds(),
+        ))
+    }))?;
     if *fds_dropped {
         came.clear();
     } else if control_truncated {
