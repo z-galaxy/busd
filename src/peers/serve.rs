@@ -97,10 +97,7 @@ impl Peers {
             self.forward(&served, &batch, &mut outbox).await?;
             batch.clear();
             if let Some(violation) = violation {
-                warn!(
-                    "Disconnecting `{}`, as it sent {violation}",
-                    served.unique_name
-                );
+                warn!("Disconnecting `{}`, as {violation}", served.unique_name);
 
                 break false;
             }
@@ -217,11 +214,11 @@ impl Peers {
 
             return;
         };
-        if let Some(Ok(_)) = msg {
-            warn!(
-                "Monitor {} sent a message, which is against the rules.",
-                unique_name
-            );
+        if let Some(msg) = msg {
+            match msg {
+                Ok(_) => warn!("Monitor {unique_name} sent a message, which is against the rules."),
+                Err(e) => warn!("Failed to read from the monitor {unique_name}: {e}"),
+            }
         }
         // Removing the monitor, and letting go of its reader, close its connection.
         self.routing_mut().monitors.remove(&unique_name);

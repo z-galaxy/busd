@@ -78,7 +78,7 @@ impl Stream {
             Err(zbus::Error::InputOutput(e)) if e.kind() == io::ErrorKind::QuotaExceeded => {
                 Err(Invalid::QuotaExceeded)
             }
-            Err(e) => Err(Invalid::Dropped(e.into())),
+            Err(e) => Err(Invalid::Unreadable(e)),
         }
     }
 }
@@ -100,28 +100,33 @@ pub enum Invalid {
     /// It isn't whole yet, and the bus keeps as much for the user of the peer as it may without
     /// it. Like dbus-broker, the bus disconnects the peer.
     QuotaExceeded,
+    /// The bus can't read it, nor anything after it: what the peer sent isn't a message, the peer
+    /// went in the middle of one, or a read failed. The bus disconnects the peer.
+    Unreadable(zbus::Error),
     /// Anything else that is wrong with it: the bus drops the message, and serves the peer on.
     Dropped(anyhow::Error),
 }
 
 impl fmt::Display for Invalid {
-    /// What the peer sent, to go on from "Disconnecting the peer, as it sent".
+    /// What is wrong, to go on from "Disconnecting the peer, as".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Body(e) => write!(
                 f,
-                "a message whose body or header fields don't hold what their signatures say: {e}"
+                "it sent a message whose body or header fields don't hold what their signatures \
+                 say: {e}"
             ),
             Self::TooManyFds => write!(
                 f,
-                "a message with more than {MAX_MESSAGE_FDS} file descriptors"
+                "it sent a message with more than {MAX_MESSAGE_FDS} file descriptors"
             ),
             Self::Local => write!(
                 f,
-                "a message with the interface or the path that the specification reserves for \
-                 local use, `{LOCAL_INTERFACE}`"
+                "it sent a message with the interface or the path that the specification reserves \
+                 for local use, `{LOCAL_INTERFACE}`"
             ),
-            Self::QuotaExceeded => write!(f, "more than the bus may keep for its user"),
+            Self::QuotaExceeded => write!(f, "it sent more than the bus may keep for its user"),
+            Self::Unreadable(e) => write!(f, "the bus failed to read its next message: {e}"),
             Self::Dropped(e) => write!(f, "{e}"),
         }
     }
