@@ -1,13 +1,10 @@
 use std::{
     fmt, io,
     os::fd::{AsFd, OwnedFd},
-    pin::Pin,
-    task::{ready, Context, Poll},
 };
 
 use crate::trace;
 use anyhow::anyhow;
-use futures_util::{Stream as FutureStream, StreamExt};
 use zbus::{
     message,
     names::{InterfaceName, OwnedUniqueName, UniqueName},
@@ -45,26 +42,22 @@ impl Stream {
         }
     }
 
+    /// The next message: see [`Reader::next`].
+    pub async fn next(&mut self) -> Option<Result<Message, Invalid>> {
+        let next = match self.reader.next().await? {
+            Ok(msg) => checked(msg, &self.unique_name),
+            Err(e) => Err(Invalid::Dropped(e.into())),
+        };
+
+        Some(next)
+    }
+
     /// The reader from which this stream takes the peer's messages.
     ///
     /// The reader goes on with the message after the last one that this stream yielded. The monitor
     /// that the peer becomes takes it, and so does a hand-over of the connection.
     pub fn into_inner(self) -> Reader {
         self.reader
-    }
-}
-
-impl FutureStream for Stream {
-    type Item = Result<Message, Invalid>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let msg = ready!(this.reader.poll_next_unpin(cx));
-
-        Poll::Ready(msg.map(|msg| match msg {
-            Ok(msg) => checked(msg, &this.unique_name),
-            Err(e) => Err(Invalid::Dropped(e.into())),
-        }))
     }
 }
 

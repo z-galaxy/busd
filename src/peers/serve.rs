@@ -1,10 +1,11 @@
-use std::{future::poll_fn, task::Poll};
+use std::{
+    future::{poll_fn, Future},
+    pin::pin,
+    task::Poll,
+};
 
 use anyhow::Result;
-use futures_util::{
-    future::{select, Either},
-    stream::StreamExt,
-};
+use futures_util::future::{select, Either};
 use zbus::{
     names::{OwnedUniqueName, UniqueName},
     Message,
@@ -34,7 +35,7 @@ impl Peers {
         // Whether the peer became a monitor, or the bus pauses to hand over, rather than the peer
         // went.
         let canceled = loop {
-            let msg = match select(cancellation_listener, peer_stream.next()).await {
+            let msg = match select(cancellation_listener, pin!(peer_stream.next())).await {
                 Either::Left(_) => break true,
                 Either::Right((None, _)) => break false,
                 Either::Right((Some(msg), listener)) => {
@@ -65,9 +66,10 @@ impl Peers {
                 if batch.len() == MAX_BATCH || bytes >= MAX_BATCH_BYTES {
                     break;
                 }
-                // Polled with the waker of this task, which the stream keeps if it has nothing yet,
-                // for the wait for the next batch.
-                match poll_fn(|cx| Poll::Ready(peer_stream.poll_next_unpin(cx))).await {
+                // Polled with the waker of this task. The socket keeps the waker if it has nothing
+                // yet, for the wait for the next batch.
+                let mut more = pin!(peer_stream.next());
+                match poll_fn(|cx| Poll::Ready(more.as_mut().poll(cx))).await {
                     Poll::Ready(Some(msg)) => next = Some(msg),
                     Poll::Ready(None) => ended = true,
                     Poll::Pending => (),
@@ -182,7 +184,7 @@ impl Peers {
         cancellation_listener: EventListener,
         unique_name: OwnedUniqueName,
     ) {
-        let msg = match select(cancellation_listener, reader.next()).await {
+        let msg = match select(cancellation_listener, pin!(reader.next())).await {
             Either::Left(_) => None,
             Either::Right((msg, _)) => Some(msg),
         };

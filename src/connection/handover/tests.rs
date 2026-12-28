@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{future::join, FutureExt, StreamExt};
+use futures_util::{future::join, FutureExt};
 use ntest::timeout;
 
 use super::*;

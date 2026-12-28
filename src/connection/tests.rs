@@ -6,6 +6,7 @@ use std::{
         fd::{AsRawFd, BorrowedFd, OwnedFd},
         unix::net,
     },
+    pin::pin,
     slice,
     task::Poll,
 };
@@ -1672,7 +1673,7 @@ pub(super) async fn next(reader: &mut Reader) -> Message {
 /// What `reader` yields at once, polled once, whatever share of I/O operations the poll of the
 /// test has left.
 pub(super) async fn poll_once(reader: &mut Reader) -> Poll<Option<zbus::Result<Message>>> {
-    zruntime::unconstrained(poll_fn(|cx| Poll::Ready(reader.poll_next_unpin(cx)))).await
+    zruntime::unconstrained(async { poll!(pin!(reader.next())) }).await
 }
 
 /// Send `msgs` on `connection` in its own task, once the send has queued them, written what the

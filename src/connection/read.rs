@@ -1,17 +1,7 @@
 //! The reader of a client's messages.
 
-use std::{
-    collections::VecDeque,
-    fmt,
-    future::poll_fn,
-    io, mem,
-    os::fd::OwnedFd,
-    pin::Pin,
-    rc::Rc,
-    task::{ready, Context, Poll},
-};
+use std::{collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc};
 
-use futures_util::Stream;
 use zbus::{
     message::{Flags, PrimaryHeader},
     Message, OwnedGuid,
@@ -60,9 +50,9 @@ use crate::trace;
 ///
 /// # The end
 ///
-/// The stream ends once the client has closed its end of the socket or shut its writes down, at the
-/// end of a message. It also ends once the bus has shut the socket down, at the end of what the
-/// socket still holds. An error ends the stream too, after the messages before it. The errors are:
+/// The messages end once the client has closed its end of the socket or shut its writes down, at
+/// the end of a message. They also end once the bus has shut the socket down, at the end of what
+/// the socket still holds. An error ends them too, after the messages before it. The errors are:
 ///
 /// - a message that isn't one, such as a message whose header is invalid, or that lacks the FDs
 ///   that its header counts;
@@ -70,7 +60,7 @@ use crate::trace;
 /// - too many FDs that wait;
 /// - a read that fails.
 ///
-/// The error comes once, and the end of the stream after it.
+/// The error comes once, and nothing after it.
 pub struct Reader {
     socket: Rc<UnixStream<Local>>,
     /// The unread bytes, which were read and not taken yet: `buffer[start..end]`.
@@ -91,27 +81,8 @@ pub struct Reader {
     /// Whether the kernel dropped file descriptors that came in, after which those that come
     /// close.
     fds_dropped: bool,
-    /// Whether the stream ended, at EOF or on an error.
-    ///
-    /// Nothing comes out after that.
+    /// Whether the messages ended, at EOF or on an error.
     ended: bool,
-}
-
-impl Stream for Reader {
-    type Item = zbus::Result<Message>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.ended {
-            return Poll::Ready(None);
-        }
-        let next = ready!(this.poll_message(cx));
-        if !matches!(next, Ok(Some(_))) {
-            this.ended = true;
-        }
-
-        Poll::Ready(next.transpose())
-    }
 }
 
 impl Reader {
@@ -164,6 +135,20 @@ impl Reader {
             fds_dropped,
             ended: false,
         }
+    }
+
+    /// The next message, as soon as it is whole, or nothing at the end.
+    ///
+    /// If the future is dropped before it completes, nothing is lost: the next call goes on where
+    /// this one was.
+    pub async fn next(&mut self) -> Option<zbus::Result<Message>> {
+        if self.ended {
+            return None;
+        }
+        let next = self.read_message().await;
+        self.ended = !matches!(next, Ok(Some(_)));
+
+        next.transpose()
     }
 
     /// The unread bytes, from the start of a message, and their file descriptors that no message
@@ -230,7 +215,7 @@ impl Reader {
     pub(super) async fn authenticate(&mut self, guid: &OwnedGuid, uid: u32) -> zbus::Result<bool> {
         let mut server = Server::new(guid, uid);
         loop {
-            let line = poll_fn(|cx| self.poll_line(cx)).await?;
+            let line = self.read_line().await?;
             let Some(answer) = server.answer_line(&line)? else {
                 return Ok(server.fd_passing());
             };
@@ -247,39 +232,38 @@ impl Reader {
     ///
     /// A line that has a `\n` without a `\r` before it is an error, and so is a line that doesn't
     /// fit in the 4 KiB buffer. EOF is an error too.
-    fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<zbus::Result<Vec<u8>>> {
-        let line = ready!(self.poll_whole(cx, Self::take_line))?;
+    async fn read_line(&mut self) -> zbus::Result<Vec<u8>> {
+        let line = self.read_whole(Self::take_line).await?;
 
-        Poll::Ready(line.ok_or_else(|| handshake("The input ended in the handshake")))
+        line.ok_or_else(|| handshake("The input ended in the handshake"))
     }
 
     /// The next message, as soon as it is whole, or none at EOF.
-    fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<zbus::Result<Option<Message>>> {
-        let msg = ready!(self.poll_whole(cx, Self::take_message))?;
+    async fn read_message(&mut self) -> zbus::Result<Option<Message>> {
+        let msg = self.read_whole(Self::take_message).await?;
         if msg.is_none() && self.start < self.end {
-            return Poll::Ready(Err(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the input ended in the middle of a message",
             )
-            .into()));
+            .into());
         }
 
-        Poll::Ready(Ok(msg))
+        Ok(msg)
     }
 
     /// What `take` takes out of the buffer, as soon as the buffer holds it whole, or nothing at
     /// EOF.
-    fn poll_whole<T>(
+    async fn read_whole<T>(
         &mut self,
-        cx: &mut Context<'_>,
         take: fn(&mut Self) -> zbus::Result<Option<T>>,
-    ) -> Poll<zbus::Result<Option<T>>> {
+    ) -> zbus::Result<Option<T>> {
         loop {
             if let Some(whole) = take(self)? {
-                return Poll::Ready(Ok(Some(whole)));
+                return Ok(Some(whole));
             }
-            if ready!(self.poll_fill(cx))? == 0 {
-                return Poll::Ready(Ok(None));
+            if self.read().await? == 0 {
+                return Ok(None);
             }
         }
     }
@@ -345,10 +329,10 @@ impl Reader {
 
     /// Read what the socket holds into the buffer with [`Reader::fill`], as soon as the socket has
     /// anything.
-    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    async fn read(&mut self) -> io::Result<usize> {
         let socket = self.socket.clone();
 
-        socket.poll_read_with(cx, |_| self.fill())
+        poll_fn(|cx| socket.poll_read_with(cx, |_| self.fill())).await
     }
 
     /// Read what the socket holds into the room after the bytes in the buffer, and return how many
