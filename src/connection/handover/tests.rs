@@ -355,7 +355,7 @@ fn hand_overs_take_what_the_paused_sends_left() {
         let sending = start_send(&connection, vec![msg.clone()]).await;
 
         connection.pause();
-        assert!(within(sending).await.unwrap().is_empty());
+        within(sending).await.unwrap();
         assert!(!connection.is_disconnecting());
         let handover = alone(connection).hand_over(reader).unwrap();
         assert!(handover.rest.is_empty());
@@ -384,7 +384,7 @@ fn clients_that_fail_to_be_handed_over_are_disconnected() {
         let connection = connection(bus, LONG_TIMEOUT);
         let sending = start_send(&connection, vec![signal(10, 1)]).await;
         connection.pause();
-        assert!(within(sending).await.unwrap().is_empty());
+        within(sending).await.unwrap();
         let connection = alone(connection);
 
         assert!(at_the_fd_limit(|| connection.hand_over(reader)).is_none());
@@ -449,10 +449,10 @@ fn closed_connections_disconnect_their_clients() {
         let sending = start_send(&connection, vec![signal(10, 1)]).await;
 
         connection.close();
-        assert!(within(sending).await.unwrap().is_empty());
+        within(sending).await.unwrap();
         assert!(connection.is_disconnecting());
         assert_eq!(connection.unwritten_len(), 0);
-        assert!(within(connection.send(&[signal(20, 2)])).await.is_empty());
+        within(connection.send(&[signal(20, 2)])).await;
         assert_eq!(connection.unwritten_len(), 0);
         connection.close();
         assert!(connection.is_disconnecting());
@@ -525,7 +525,7 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     })
     .await;
     connection.pause();
-    assert!(within(sending).await.unwrap().is_empty());
+    within(sending).await.unwrap();
 
     let handover = alone(connection).hand_over(reader).unwrap();
     assert_eq!(handover.unread.len(), first.len() - unwritten(&sent[..3]));
@@ -591,15 +591,14 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     let more = [signal(30, 3), signal(40, 4)];
     let writing = async {
         within(connection.flush()).await;
-        within(connection.send(&more)).await
+        within(connection.send(&more)).await;
     };
     let reading = async {
         let mut rest = long[read..].to_vec();
         rest.extend(concat(&[&to_client[2..], &more[..]].concat()));
         assert_eq!(read_exact(&client, rest.len()).await, rest);
     };
-    let (dropped, ()) = join(writing, reading).await;
-    assert!(dropped.is_empty());
+    join(writing, reading).await;
     assert_eq!(connection.unwritten_len(), 0);
     assert!(!connection.is_disconnecting());
 }

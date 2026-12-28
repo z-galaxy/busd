@@ -172,8 +172,26 @@ fn call_to_client_without_fds() {
     busd::testing::block_on(with_bus(LONG_TIMEOUT, call_to_client_without_fds_));
 }
 
+/// A duplicate serial takes precedence over an exhausted quota, and both take precedence over file
+/// descriptors that the callee can't take, as with dbus-broker. A call that the bus refuses for its
+/// file descriptors leaves its room in the quota to the next call, also to one of the same batch.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn refused_call_to_client_without_fds() {
+    init_tracing();
+
+    // The objects of the user are the two clients, and one call that waits for its reply.
+    busd::testing::block_on(with_bus_of(
+        LONG_TIMEOUT,
+        3,
+        refused_call_to_client_without_fds_,
+    ));
+}
+
 /// Messages that a client can't take, as they have file descriptors and the client didn't
-/// negotiate passing them, don't hold up those that the bus sends the client along with them.
+/// negotiate passing them, don't hold up those that the bus sends the client along with them,
+/// whether the client is a peer or a monitor.
 #[test]
 #[instrument]
 #[timeout(30000)]
@@ -762,6 +780,46 @@ async fn call_to_client_without_fds_(address: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn refused_call_to_client_without_fds_(address: String) -> anyhow::Result<()> {
+    let (client, _) = client_on_socket(&address).await?;
+    let client_name = client.unique_name().unwrap().to_owned();
+    let mut calls = MessageStream::from(&client);
+    let caller = connect(&address).await?;
+    let mut replies = MessageStream::from(&caller);
+    let file = File::open("/dev/null")?;
+    let fd = Fd::from(&file);
+    let call = |member| {
+        Message::method_call("/org/zbus/Fds", member)
+            .destination(&client_name)
+            .interface("org.zbus.Fds")
+    };
+    let batch = [call("WithFd").build(&fd)?, call("Waits").build(&())?];
+    let [with_fd, waiting] = &batch;
+    let serial = waiting.primary_header().serial_num();
+
+    // There is room for one call. The client can't take the first call, so the second one takes the
+    // room, though the bus gets both at once. The client doesn't answer it.
+    caller.send_all(&batch).await?;
+    expect_error(&mut replies, with_fd, "Failed").await?;
+    loop {
+        let msg = calls.next().await.context("the stream ended")??;
+        if msg.message_type() == message::Type::MethodCall {
+            let header = msg.header();
+            let member = header.member().unwrap();
+            ensure!(member == "Waits", "the client got the `{member}` call");
+            break;
+        }
+    }
+    let beyond = call("WithFd").build(&fd)?;
+    caller.send(&beyond).await?;
+    expect_error(&mut replies, &beyond, "LimitsExceeded").await?;
+    let same_serial = call("WithFd").serial(serial).build(&fd)?;
+    caller.send(&same_serial).await?;
+    expect_error(&mut replies, &same_serial, "AccessDenied").await?;
+
+    Ok(())
+}
+
 async fn client_without_fds_in_a_batch_(address: String) -> anyhow::Result<()> {
     let (client, _) = client_on_socket(&address).await?;
     let client_name = client.unique_name().unwrap().to_owned();
@@ -769,7 +827,10 @@ async fn client_without_fds_in_a_batch_(address: String) -> anyhow::Result<()> {
         .msg_type(message::Type::Signal)
         .interface("org.zbus.Fds")
         .build()?;
-    let mut signals = MessageStream::for_match_rule(rule, &client, None).await?;
+    let signals = MessageStream::for_match_rule(rule.clone(), &client, None).await?;
+    let (monitor, _) = client_on_socket(&address).await?;
+    let monitored = MessageStream::from(&monitor);
+    become_monitor(&monitor, &[rule]).await?;
 
     // Signals for the client, one with a file descriptor between two without, which the sender
     // sends at once, for the bus to forward them together.
@@ -784,15 +845,18 @@ async fn client_without_fds_in_a_batch_(address: String) -> anyhow::Result<()> {
     ];
     sender.send_all(&msgs).await?;
 
-    // The client gets the two without.
-    for expected in ["Before", "After"] {
-        let msg = signals.next().await.context("the stream ended")??;
-        let header = msg.header();
-        let member = header.member().map(|member| member.as_str());
-        ensure!(
-            member == Some(expected),
-            "got {member:?} rather than `{expected}`"
-        );
+    // The client and the monitor get the two without.
+    for mut stream in [signals, monitored] {
+        let mut members = Vec::new();
+        while members.len() < 2 {
+            let msg = stream.next().await.context("the stream ended")??;
+            let header = msg.header();
+            // The monitor gets the answer to its call, too.
+            if header.interface().map(|name| name.as_str()) == Some("org.zbus.Fds") {
+                members.extend(header.member().map(|member| member.to_string()));
+            }
+        }
+        ensure!(members == ["Before", "After"], "got {members:?}");
     }
 
     Ok(())
@@ -1087,6 +1151,32 @@ async fn stall(conn: &Connection) -> anyhow::Result<MessageStream> {
         .build()?;
 
     Ok(MessageStream::for_match_rule(rule, conn, Some(NonZeroUsize::MIN)).await?)
+}
+
+/// Take the reply to `call` out of `replies`, which must be the error `name` of the bus.
+async fn expect_error(
+    replies: &mut MessageStream,
+    call: &Message,
+    name: &str,
+) -> anyhow::Result<()> {
+    let serial = call.primary_header().serial_num();
+    let reply = loop {
+        let msg = replies.next().await.context("the stream ended")??;
+        if msg.header().reply_serial() == Some(serial) {
+            break msg;
+        }
+    };
+    let header = reply.header();
+    ensure!(
+        header.sender().unwrap() == busd::fdo::BUS_NAME
+            && header
+                .error_name()
+                .and_then(|error| error.strip_prefix("org.freedesktop.DBus.Error."))
+                == Some(name),
+        "the caller got {reply:?} rather than `{name}`"
+    );
+
+    Ok(())
 }
 
 /// A client on a socket that zbus doesn't negotiate passing file descriptors over.

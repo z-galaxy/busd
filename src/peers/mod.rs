@@ -28,12 +28,12 @@ mod forward;
 #[cfg(target_os = "linux")]
 pub(crate) mod handover;
 mod outbox;
+mod pending_calls;
 mod routing;
 mod serve;
 mod stats;
 
 pub(crate) use chores::{Chore, Chores};
-use forward::no_reply;
 use outbox::Outbox;
 pub use routing::Routing;
 use serve::Served;
@@ -89,10 +89,9 @@ impl Peers {
         let uid = crate::process::getuid();
         let chores = Chores::default();
         let (calls, queue) = fdo::Calls::new(chores.clone());
-        // The bus is of the user of its process, as with dbus-broker.
         let itself = Itself {
             recipient: Recipient::bus(calls),
-            served: Served::bus(users.user(uid)),
+            served: Served::bus(),
             policy: PeerPolicy::unrestricted(),
         };
         let peers = Self {
@@ -131,7 +130,7 @@ impl Peers {
         self.inner.chores.start()
     }
 
-    /// The users of the peers, and of the bus itself.
+    /// The users of the peers.
     pub fn users(&self) -> &Users {
         &self.inner.users
     }
@@ -285,17 +284,14 @@ impl Peers {
     pub async fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
         let waiting = {
             let mut routing = self.routing_mut();
-            let Some(peer) = routing.remove_peer(peer_name.as_str()) else {
+            // A monitor makes no calls and answers none, as with a peer that goes. The calls that
+            // waited on the peer are answered here, as the bus answers the call that makes the
+            // monitor, rather than by the task that served the peer, which only gets to it later,
+            // so that the bus has sent all that the peer's change of role takes by the time it
+            // answered.
+            let Some((peer, waiting)) = routing.remove_peer(peer_name.as_str()) else {
                 return false;
             };
-            // A monitor makes no calls and answers none, as with a peer that goes. This is done
-            // here, as the bus answers the call that makes the monitor, rather than by the task
-            // that served the peer, which only gets to it later, so that the bus has sent all that
-            // the peer's change of role takes by the time it answered.
-            for other in routing.peers.values() {
-                other.pending_calls().forget(peer.client().id());
-            }
-            let waiting = peer.pending_calls().take();
             // From now on, the task that served the peer serves the monitor, once it is done with
             // the peer's messages that it took. Turning the peer into a monitor tells the task so.
             let monitor = peer.become_monitor(match_rules);
@@ -305,17 +301,9 @@ impl Peers {
 
             waiting
         };
-        let errors: Vec<_> = waiting
-            .filter_map(|(caller, serial)| match no_reply(&caller, serial) {
-                Ok(error) => Some(error),
-                Err(e) => {
-                    warn!("Failed to build the error for the call of {caller}: {e}");
-
-                    None
-                }
-            })
-            .collect();
-        self.send_from_bus(&errors).await;
+        if let Err(e) = self.finish_clean_up(&[], &waiting).await {
+            warn!("Failed to answer the calls that waited on `{peer_name}`: {e}");
+        }
 
         true
     }
@@ -391,7 +379,7 @@ struct Inner {
     routing: RefCell<Routing>,
     /// The bus itself, as forwarding has it.
     itself: Itself,
-    /// The users of the peers, and of the bus itself.
+    /// The users of the peers.
     users: Users,
     /// The uid of the user that the bus itself runs as.
     uid: u32,

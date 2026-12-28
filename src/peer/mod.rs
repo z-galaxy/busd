@@ -6,8 +6,6 @@ mod monitor;
 pub use monitor::*;
 mod recipient;
 pub use recipient::*;
-mod pending_calls;
-pub use pending_calls::*;
 
 use crate::trace;
 use anyhow::{Context, Result};
@@ -30,10 +28,7 @@ pub struct Peer {
     client: Client,
     /// The most match rules that the peer had at a time, since this instance of the bus has it.
     peak_match_rules: usize,
-    /// The calls to the peer that wait for its reply.
-    pending_calls: Rc<PendingCalls>,
-    /// The peer, as the caller of the calls that wait for replies.
-    caller: Rc<Caller>,
+    user: Rc<User>,
     /// The credentials of the client, as its socket reported them when the client connected, or
     /// when the bus took the client over.
     credentials: Rc<ConnectionCredentials>,
@@ -88,19 +83,9 @@ impl Peer {
         &self.client
     }
 
-    /// The calls to the peer that wait for its reply.
-    pub fn pending_calls(&self) -> &Rc<PendingCalls> {
-        &self.pending_calls
-    }
-
-    /// The peer, as the caller of the calls that wait for replies.
-    pub fn caller(&self) -> &Rc<Caller> {
-        &self.caller
-    }
-
     /// The user of the peer.
-    pub fn user(&self) -> &User {
-        self.caller.user()
+    pub fn user(&self) -> &Rc<User> {
+        &self.user
     }
 
     /// The gids of the client of the peer, as its credentials tell; none where they can't be told.
@@ -183,7 +168,7 @@ impl Peer {
     /// Turn the peer into a monitor with `match_rules`. The monitor is the same client, and keeps
     /// what the client had as a peer, such as a write under way, which continues.
     ///
-    /// What only the peer had, such as its calls that wait for its reply, is dropped.
+    /// What only the peer had, such as its policy, is dropped.
     pub fn become_monitor(self, match_rules: MatchRules) -> Monitor {
         // This tells the task that served the peer that the client is not a peer anymore.
         self.client.notify_canceled();
@@ -263,12 +248,10 @@ impl Peer {
         policy: PeerPolicy,
         greeted: bool,
     ) -> (Self, Stream) {
-        let unique_name = client.unique_name().clone();
         let peer = Self {
             peak_match_rules: client.match_rules().len(),
             client,
-            pending_calls: Rc::new(PendingCalls::new(user.clone())),
-            caller: Caller::new(unique_name, user),
+            user,
             credentials,
             policy,
             greeted,

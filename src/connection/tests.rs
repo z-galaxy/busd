@@ -577,7 +577,7 @@ fn messages_are_written_with_their_fds() {
             signal(10, 3),
         ];
 
-        assert!(within(connection.send(&msgs)).await.is_empty());
+        within(connection.send(&msgs)).await;
         let mut read = Vec::new();
         for msg in &msgs {
             let msg_read = next(&mut client).await;
@@ -592,24 +592,20 @@ fn messages_are_written_with_their_fds() {
     });
 }
 
-/// The messages with file descriptors are given back rather than sent to a client that didn't
-/// negotiate passing them, and the others go.
+/// A client that didn't negotiate passing file descriptors takes no message that has any, and one
+/// that did takes every message.
 #[test]
 #[timeout(30000)]
-fn fds_for_a_client_without_fd_passing() {
+fn messages_that_a_client_takes() {
     crate::testing::block_on(async {
-        let (bus, client) = pair();
-        let connection = Connection::new(bus, name(), false, LONG_TIMEOUT);
         let (_ours, theirs) = fd_pair();
-        let msgs = [signal(10, 1), signal_with_fds(&[&theirs]), signal(10, 2)];
+        for fd_passing in [false, true] {
+            let (bus, _client) = pair();
+            let connection = Connection::new(bus, name(), fd_passing, LONG_TIMEOUT);
 
-        let dropped = within(connection.send(&msgs)).await;
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].data().bytes(), msgs[1].data().bytes());
-        let sent = concat(&[msgs[0].clone(), msgs[2].clone()]);
-        let (read, fds) = recv_exact(&client, sent.len()).await;
-        assert_eq!(read, sent);
-        assert!(fds.is_empty());
+            assert!(connection.takes(&signal(10, 1)));
+            assert_eq!(connection.takes(&signal_with_fds(&[&theirs])), fd_passing);
+        }
     });
 }
 
@@ -634,7 +630,7 @@ fn sends_stay_apart_and_in_order() {
         read_fill(&client, filled).await;
         assert_eq!(read_exact(&client, sent.len()).await, sent);
         for task in sending {
-            assert!(within(task).await.unwrap().is_empty());
+            within(task).await.unwrap();
         }
     });
 }
@@ -660,12 +656,10 @@ fn timeout_disconnects() {
             start_send(&connection, vec![second.clone()]).await,
         ];
         for task in sending {
-            assert!(within(task).await.unwrap().is_empty());
+            within(task).await.unwrap();
         }
         // Nothing more is written.
-        assert!(within(connection.send(&[signal(10, b'c')]))
-            .await
-            .is_empty());
+        within(connection.send(&[signal(10, b'c')])).await;
         // `is_disconnecting` and `unwritten_len` exist on Linux alone, because only the hand-over
         // uses them, and Linux alone has the hand-over.
         #[cfg(target_os = "linux")]
@@ -698,9 +692,7 @@ fn failed_send_disconnects() {
         };
 
         for byte in [1, 2] {
-            assert!(within(connection.send(&[signal(10, byte)]))
-                .await
-                .is_empty());
+            within(connection.send(&[signal(10, byte)])).await;
         }
         // `is_disconnecting` and `unwritten_len` exist on Linux alone, because only the hand-over
         // uses them, and Linux alone has the hand-over.
@@ -734,16 +726,16 @@ fn sends_whose_messages_another_send_wrote() {
 
         read_fill(&client, filled).await;
         for task in sending {
-            assert!(within(task).await.unwrap().is_empty());
+            within(task).await.unwrap();
         }
         assert!(
             !last.is_finished(),
             "the socket took all of the last message"
         );
         let sent = concat(&msgs);
-        let (read, rejected) = join(read_exact(&client, sent.len()), within(last)).await;
+        let (read, last) = join(read_exact(&client, sent.len()), within(last)).await;
         assert_eq!(read, sent);
-        assert!(rejected.unwrap().is_empty());
+        last.unwrap();
     });
 }
 
@@ -785,11 +777,10 @@ fn send_whose_message_another_waiting_send_wrote() {
             );
         }
 
-        assert!(within(first).await.is_empty());
+        within(first).await;
         let sent = concat(&[small.clone(), long.clone()]);
-        let (read, rejected) = join(read_exact(&client, sent.len()), within(second)).await;
+        let (read, ()) = join(read_exact(&client, sent.len()), within(second)).await;
         assert_eq!(read, sent);
-        assert!(rejected.is_empty());
     });
 }
 
@@ -824,11 +815,10 @@ fn send_whose_message_a_later_send_wrote() {
             );
         }
 
-        assert!(within(first).await.unwrap().is_empty());
+        within(first).await.unwrap();
         let sent = concat(&[waiting.clone(), long.clone()]);
-        let (read, rejected) = join(read_exact(&client, sent.len()), within(second)).await;
+        let (read, ()) = join(read_exact(&client, sent.len()), within(second)).await;
         assert_eq!(read, sent);
-        assert!(rejected.is_empty());
     });
 }
 
@@ -1255,9 +1245,7 @@ fn zbus_client() {
 
         let (ours, theirs) = fd_pair();
         let msg = signal_with_fds(&[&theirs]);
-        assert!(within(connection.send(slice::from_ref(&msg)))
-            .await
-            .is_empty());
+        within(connection.send(slice::from_ref(&msg))).await;
         let received = within(stream.next()).await.unwrap().unwrap();
         assert_eq!(received.data().bytes(), msg.data().bytes());
         assert_end_of(received.data().fds()[0].as_fd(), &ours);
@@ -1340,18 +1328,14 @@ mod linux {
             let sending = start_send(&connection, vec![msgs[0].clone()]).await;
 
             connection.pause();
-            assert!(within(sending).await.unwrap().is_empty());
+            within(sending).await.unwrap();
             assert_eq!(connection.unwritten_len(), msgs[0].data().len());
-            assert!(within(connection.send(slice::from_ref(&msgs[1])))
-                .await
-                .is_empty());
+            within(connection.send(slice::from_ref(&msgs[1]))).await;
             let unwritten = msgs[0].data().len() + msgs[1].data().len();
             assert_eq!(connection.unwritten_len(), unwritten);
 
             read_fill(&client, filled).await;
-            assert!(within(connection.send(slice::from_ref(&msgs[2])))
-                .await
-                .is_empty());
+            within(connection.send(slice::from_ref(&msgs[2]))).await;
             assert_eq!(connection.unwritten_len(), 0);
             let sent = concat(&msgs);
             assert_eq!(read_exact(&client, sent.len()).await, sent);
@@ -1692,12 +1676,7 @@ pub(super) async fn poll_once(reader: &mut Reader) -> Poll<Option<zbus::Result<M
 
 /// Send `msgs` on `connection` in its own task, once the send has queued them, written what the
 /// socket took at once, and found that it has to wait for more room.
-///
-/// The task gives back what the send gives back.
-pub(super) async fn start_send(
-    connection: &Rc<Connection>,
-    msgs: Vec<Message>,
-) -> Task<Vec<Message>, Local> {
+pub(super) async fn start_send(connection: &Rc<Connection>, msgs: Vec<Message>) -> Task<(), Local> {
     let connection = connection.clone();
     let mut send = Box::pin(async move { connection.send(&msgs).await });
     assert!(poll!(send.as_mut()).is_pending(), "the send didn't wait");

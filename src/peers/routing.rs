@@ -8,6 +8,7 @@ use zbus::{
     OwnedMatchRule,
 };
 
+use super::pending_calls::{PendingCall, PendingCalls};
 #[cfg(target_os = "linux")]
 use crate::peer::Client;
 use crate::{
@@ -16,20 +17,18 @@ use crate::{
     policy::Policy,
 };
 
-/// What the bus routes messages by: its peers, its monitors and the owners of its names.
+/// What the bus routes messages by: its peers, its monitors, the owners of its names and the calls
+/// that wait for replies.
 #[derive(Debug, Default)]
 pub struct Routing {
     /// The peers, by their unique names.
-    ///
-    /// They are hashed, with foldhash, so that finding the peer that a message goes to takes one
-    /// hash of the name and one comparison with the name of the peer, rather than kept in a tree,
-    /// which would compare the name with the keys of each node on the way, every comparison
-    /// through the `:busd.` that the unique names of all clients start with.
-    pub(super) peers: HashMap<OwnedUniqueName, Peer, foldhash::fast::RandomState>,
+    pub(super) peers: PeersByName,
     /// The owners of the well-known names, and those that queue for them.
     pub(super) name_registry: NameRegistry,
     /// The monitors, by their unique names.
     pub(super) monitors: BTreeMap<OwnedUniqueName, Monitor>,
+    /// The calls that wait for replies, each of a peer to a peer.
+    pub(super) pending_calls: PendingCalls,
     /// Whether the bus is handing over to its next instance, so that it pauses the clients that
     /// connect, and takes none of their messages.
     #[cfg(target_os = "linux")]
@@ -122,15 +121,28 @@ impl Routing {
         self.peers.insert(name, peer);
     }
 
-    /// Remove the peer `name`, along with its match rules.
-    pub(super) fn remove_peer(&mut self, name: &str) -> Option<Peer> {
+    /// Remove the peer `name`, along with its match rules and the records of its calls that wait
+    /// for replies and of those that wait for its replies.
+    ///
+    /// Returns the peer and the calls of other peers that waited for its replies, which the bus has
+    /// to answer with errors now.
+    pub(super) fn remove_peer(&mut self, name: &str) -> Option<(Peer, Vec<PendingCall>)> {
         let peer = self.peers.remove(name)?;
         let rules = peer.client().match_rules().len();
         self.match_rule_counts.total = self.match_rule_counts.total.saturating_sub(rules);
+        let waiting = self.pending_calls.remove_peer(peer.client().id());
 
-        Some(peer)
+        Some((peer, waiting))
     }
 }
+
+/// The peers of the bus, by their unique names.
+///
+/// They are hashed, with foldhash, so that finding the peer that a message goes to takes one hash
+/// of the name and one comparison with the name of the peer, rather than kept in a tree, which
+/// would compare the name with the keys of each node on the way, every comparison through the
+/// `:busd.` that the unique names of all clients start with.
+pub(super) type PeersByName = HashMap<OwnedUniqueName, Peer, foldhash::fast::RandomState>;
 
 /// How many match rules the peers have between them, and the most they had.
 #[derive(Clone, Copy, Debug, Default)]

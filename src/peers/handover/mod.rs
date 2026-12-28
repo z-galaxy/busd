@@ -6,7 +6,6 @@ use std::{
     iter, mem,
     num::NonZeroU32,
     pin::pin,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -19,13 +18,13 @@ use zbus::{
 };
 use zruntime::spawn_local;
 
-use super::{Peers, Routing, Served};
+use super::{pending_calls::PendingCall, Peers, Routing, Served};
 use crate::{
     connection::{Handover, Reader},
     debug,
     match_rules::MatchRules,
-    name_registry::{NameOwner, NameRegistry},
-    peer::{unique_name, Caller, Client, HandedOver, Monitor, Peer, Stream},
+    name_registry::{NameOwner, NameOwnerChanged, NameRegistry},
+    peer::{unique_name, Client, HandedOver, Monitor, Peer, Stream},
     runtime, warn,
 };
 
@@ -138,8 +137,8 @@ impl Peers {
         }
     }
 
-    /// Take the peers, monitors and names out of the bus as it hands them over, with the hand-over
-    /// of each client's connection, and take no more calls.
+    /// Take the peers, monitors, names and calls that wait for replies out of the bus as it hands
+    /// them over, with the hand-over of each client's connection, and take no more calls.
     ///
     /// The connections of the clients are handed over all at once, each with the bytes that the bus
     /// read from the client and didn't take, and what the bus sent the client and the client didn't
@@ -163,11 +162,6 @@ impl Peers {
                 id: peer.client().id() as u64,
                 greeted: peer.greeted(),
                 match_rules: peer.client().match_rules().clone(),
-                pending_calls: peer
-                    .pending_calls()
-                    .records()
-                    .map(|(caller_id, caller, serial)| (caller_id as u64, caller, serial.get()))
-                    .collect(),
             });
             handed_over.push(peer.into_client());
         }
@@ -197,6 +191,11 @@ impl Peers {
             })
             .collect();
         routing.name_registry = NameRegistry::default();
+        let pending_calls = routing
+            .pending_calls
+            .take()
+            .map(PendingCallState::from)
+            .collect();
         // The bus takes no more calls.
         self.inner.itself.recipient.hand_over();
         let clients = handed_over
@@ -212,13 +211,15 @@ impl Peers {
             peers,
             monitors,
             names,
+            pending_calls,
         };
 
         (snapshot, clients)
     }
 
     /// Serve the peers and monitors of `snapshot` on the connections of `clients`, and give the
-    /// peers their names, as the instance of the bus that handed them over did.
+    /// peers their names and the calls that wait for their replies, as the instance of the bus that
+    /// handed them over did.
     ///
     /// The peers and the monitors whose connections are missing are gone, as when the service
     /// manager didn't take their sockets, or let go of them, so the bus cleans up after them as
@@ -239,7 +240,12 @@ impl Peers {
             peers,
             monitors,
             names,
+            pending_calls,
         } = snapshot;
+        let pending_calls = pending_calls
+            .into_iter()
+            .map(PendingCall::try_from)
+            .collect::<Result<Vec<_>>>()?;
         // The bus reads nothing of the clients, and so forwards nothing, until all of its peers,
         // monitors and names are back.
         let mut restored = Vec::new();
@@ -247,10 +253,9 @@ impl Peers {
         for state in peers {
             let id = usize::try_from(state.id)?;
             let unique_name = unique_name(id);
-            let records = pending_call_records(state.pending_calls)?;
             let Some(client) = clients.remove(&id) else {
                 debug!("Peer `{unique_name}` went while the bus handed over");
-                gone.push((unique_name, records, Vec::new()));
+                gone.push(unique_name);
 
                 continue;
             };
@@ -261,10 +266,10 @@ impl Peers {
                 match_rules: state.match_rules,
             };
             match Peer::handed_over(client, send_timeout, &self.inner.users).await {
-                Ok((peer, stream)) => restored.push((peer, stream, records)),
+                Ok(peer) => restored.push(peer),
                 Err(e) => {
                     warn!("Disconnecting `{unique_name}`, as serving it failed: {e}");
-                    gone.push((unique_name, records, Vec::new()));
+                    gone.push(unique_name);
                 }
             }
         }
@@ -291,6 +296,8 @@ impl Peers {
                 }
             }
         }
+        let mut names_changes = Vec::new();
+        let mut waiting = Vec::new();
         {
             let mut routing = self.routing_mut();
             for NameState { name, owners } in names {
@@ -304,30 +311,26 @@ impl Peers {
             }
             // The names of the peers that went pass on to those that queue for them before the bus
             // serves anyone, so that no call to one of those names finds its owner gone.
-            for (unique_name, _, names_changes) in &mut gone {
-                *names_changes = routing
-                    .name_registry
-                    .release_all(unique_name.inner().clone());
+            for unique_name in gone {
+                let names = &mut routing.name_registry;
+                names_changes.extend(names.release_all(unique_name.inner().clone()));
+                names_changes.push(NameOwnerChanged::vanished(unique_name));
             }
-            // The calls that wait on the peers, of the callers that are back too: the bus would
-            // forget the calls of the others as it cleans up after them.
-            let callers: HashMap<usize, Rc<Caller>> = routing
-                .peers
-                .values()
-                .map(|peer| (peer.client().id(), peer.caller().clone()))
-                .chain(
-                    restored
-                        .iter()
-                        .map(|(peer, _, _)| (peer.client().id(), peer.caller().clone())),
-                )
+            let peers: HashMap<_, _> = restored
+                .iter()
+                .map(|(peer, _)| (peer.client().id(), peer))
                 .collect();
-            for (mut peer, stream, records) in restored {
-                for (caller_id, _, serial) in records {
-                    if let Some(caller) = callers.get(&caller_id) {
-                        peer.pending_calls()
-                            .add_handed_over(caller_id, caller, serial);
+            for call in pending_calls {
+                match (peers.get(&call.caller), peers.get(&call.callee)) {
+                    (Some(caller), Some(callee)) => {
+                        routing.pending_calls.take_over(caller, callee, call.serial);
                     }
+                    (Some(_), None) => waiting.push(call),
+                    // Nobody is left to take the reply, or the error.
+                    (None, _) => (),
                 }
+            }
+            for (mut peer, stream) in restored {
                 // The connection writes what is left ahead of anything else that the bus sends the
                 // client meanwhile.
                 peer.client_mut().flush();
@@ -339,15 +342,8 @@ impl Peers {
             }
         }
         // The bus serves its clients from here on, so it goes on whatever comes.
-        for (unique_name, records, names_changes) in gone {
-            let waiting = records
-                .into_iter()
-                .map(|(_, caller, serial)| (caller, serial))
-                .collect();
-            let cleaned_up = self.finish_clean_up(&unique_name, names_changes, waiting);
-            if let Err(e) = cleaned_up.await {
-                warn!("Failed to clean up after `{unique_name}`: {e}");
-            }
+        if let Err(e) = self.finish_clean_up(&names_changes, &waiting).await {
+            warn!("Failed to clean up after the clients that went as the bus handed over: {e}");
         }
         if !clients.is_empty() {
             warn!(
@@ -442,12 +438,13 @@ pub struct ClientHandover {
     pub connection: Handover,
 }
 
-/// The peers, monitors and names of a bus, as it hands them over.
+/// The peers, monitors, names and calls that wait for replies of a bus, as it hands them over.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) peers: Vec<PeerState>,
     pub(crate) monitors: Vec<MonitorState>,
     pub(crate) names: Vec<NameState>,
+    pub(crate) pending_calls: Vec<PendingCallState>,
 }
 
 /// A peer, as the bus hands it over.
@@ -458,9 +455,6 @@ pub(crate) struct PeerState {
     /// Whether the peer called `Hello`.
     pub(crate) greeted: bool,
     pub(crate) match_rules: MatchRules,
-    /// The calls to the peer that wait for its reply: the number of the caller, its unique name,
-    /// and the serial of the call.
-    pub(crate) pending_calls: Vec<(u64, OwnedUniqueName, u32)>,
 }
 
 /// A monitor, as the bus hands it over.
@@ -478,6 +472,39 @@ pub(crate) struct MonitorState {
 pub(crate) struct NameState {
     pub(crate) name: OwnedWellKnownName,
     pub(crate) owners: Vec<(OwnedUniqueName, bool, bool)>,
+}
+
+/// A call that waits for its reply, as the bus hands it over.
+#[derive(Debug, Deserialize, Serialize, Type)]
+pub(crate) struct PendingCallState {
+    /// The number of the caller.
+    pub(crate) caller: u64,
+    /// The number of the callee.
+    pub(crate) callee: u64,
+    /// The serial of the call.
+    pub(crate) serial: u32,
+}
+
+impl From<PendingCall> for PendingCallState {
+    fn from(call: PendingCall) -> Self {
+        Self {
+            caller: call.caller as u64,
+            callee: call.callee as u64,
+            serial: call.serial.get(),
+        }
+    }
+}
+
+impl TryFrom<PendingCallState> for PendingCall {
+    type Error = anyhow::Error;
+
+    fn try_from(state: PendingCallState) -> Result<Self> {
+        Ok(Self {
+            caller: state.caller.try_into()?,
+            callee: state.callee.try_into()?,
+            serial: NonZeroU32::new(state.serial).context("A call with no serial")?,
+        })
+    }
 }
 
 impl Routing {
@@ -503,21 +530,6 @@ impl Client {
 
         self.paused().take()
     }
-}
-
-/// The records of the calls that wait on a peer, as the bus hands them over, `records`: the number
-/// of the caller of each, its unique name, and the serial of the call.
-fn pending_call_records(
-    records: Vec<(u64, OwnedUniqueName, u32)>,
-) -> Result<Vec<(usize, OwnedUniqueName, NonZeroU32)>> {
-    records
-        .into_iter()
-        .map(|(caller_id, caller, serial)| {
-            let serial = NonZeroU32::new(serial).context("A call with no serial")?;
-
-            Ok((usize::try_from(caller_id)?, caller, serial))
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -193,6 +193,44 @@ fn pending_call_gets_its_reply() {
     });
 }
 
+/// If the connection of the callee is missing from a hand-over, the next instance of the bus sends
+/// a `NoReply` error to the caller.
+#[test]
+#[timeout(30000)]
+fn pending_call_to_a_missing_client_gets_an_error() {
+    init_tracing();
+
+    busd::testing::block_on(async {
+        let (bus, address) = start().await;
+        let service = connect(&address).await;
+        request_name(&service, SERVICE).await;
+        let mut calls = MessageStream::from(&service);
+        let caller = connect(&address).await;
+        let call = zruntime::spawn({
+            let caller = caller.clone();
+            async move {
+                caller
+                    .call_method(Some(SERVICE), PATH, Some(INTERFACE), "Ping", &())
+                    .await
+            }
+        });
+        next_message(&mut calls, |msg| is_call(msg, "Ping")).await;
+
+        let mut handover = bus.hand_over().await;
+        let missing = id_of(&service);
+        handover.clients_mut().retain(|client| client.id != missing);
+        let bus = Running::take_over(handover).await;
+
+        let reply = within(call).await.unwrap();
+        assert!(
+            matches!(reply, Err(zbus::Error::FDO(ref e)) if matches!(**e, fdo::Error::NoReply(_))),
+            "the caller got {reply:?}"
+        );
+
+        bus.finish().await;
+    });
+}
+
 /// The next instance keeps the clients, and the calls that wait for their replies, as objects of
 /// their users, as the instance that handed them over did: with as many objects as those make for
 /// their user, it takes no other client of the user, until the call gets its reply.

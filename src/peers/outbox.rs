@@ -26,7 +26,8 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    /// Add the message at `i` in `batch` to the share of `recipient`, whose number is `id`.
+    /// Add the message at `i` in `batch`, which `recipient` takes, to the share of `recipient`,
+    /// whose number is `id`.
     ///
     /// A peer's number is its client's number, [`Client::id`]. A monitor keeps the number of the
     /// peer that it was, so no two recipients share a number.
@@ -56,45 +57,23 @@ impl Outbox {
     /// Send each recipient its share of `batch`, all of them at once, and empty the outbox for the
     /// next batch.
     ///
-    /// Returns the messages that their recipients can't take, for their file descriptors, along
-    /// with each recipient.
-    ///
     /// The outbox lets go of the recipients, and the messages of their shares, as soon as they are
     /// sent, rather than with the next batch, which may be a long time coming: a recipient holds
     /// the connection of its client, which stays open for as long as it is held, and a message the
     /// file descriptors that it carries.
-    pub(super) async fn send(&mut self, batch: &[Message]) -> Vec<(Recipient, Message)> {
-        let dropped = match &self.sends[..] {
-            [] => Vec::new(),
-            [(_, recipient, share)] => {
-                let dropped = recipient.send(share.of(batch)).await;
-
-                recipient.paired_with(dropped)
-            }
+    pub(super) async fn send(&mut self, batch: &[Message]) {
+        match &self.sends[..] {
+            [] => (),
+            [(_, recipient, share)] => recipient.send(share.of(batch)).await,
             sends => {
                 let all = sends
                     .iter()
                     .map(|(_, recipient, share)| recipient.send(share.of(batch)));
-                let all = join_all(all).await;
-
-                sends
-                    .iter()
-                    .zip(all)
-                    .flat_map(|((_, recipient, _), dropped)| recipient.paired_with(dropped))
-                    .collect()
+                join_all(all).await;
             }
-        };
+        }
         self.sends.clear();
         self.index.clear();
-
-        dropped
-    }
-}
-
-impl Recipient {
-    /// `msgs`, each paired with a clone of the recipient.
-    fn paired_with(&self, msgs: Vec<Message>) -> Vec<(Self, Message)> {
-        msgs.into_iter().map(|msg| (self.clone(), msg)).collect()
     }
 }
 
