@@ -10,7 +10,7 @@ use zruntime::unblock;
 use super::*;
 use crate::{
     bus::Bus,
-    policy::Policy,
+    config::Config,
     runtime,
     testing::{connect, unix_address, with, with_bus},
 };
@@ -452,15 +452,15 @@ pub(crate) struct BlockedReload {
 
 impl BlockedReload {
     /// A reload of the configuration that waits on its thread until it is let go of, through the
-    /// returned [`BlockedReload`], and then reads the open policy.
-    pub(crate) fn new() -> (impl FnMut() -> anyhow::Result<Policy> + Send, Self) {
+    /// returned [`BlockedReload`], and then reads a configuration without any policy.
+    pub(crate) fn new() -> (impl FnMut() -> anyhow::Result<Config> + Send, Self) {
         let (started, start) = mpsc::sync_channel(1);
         let (let_go, waiting) = mpsc::sync_channel(0);
         let reload = move || {
             started.send(()).unwrap();
             waiting.recv().unwrap();
 
-            Ok(Policy::default())
+            Ok(Config::default())
         };
 
         (reload, Self { start, let_go })

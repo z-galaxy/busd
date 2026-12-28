@@ -330,9 +330,11 @@ impl Peers {
     /// Read the configuration of the bus again, and go by its policy.
     ///
     /// If that fails, the bus goes on by the policy that it has, and the call fails, as with
-    /// dbus-broker: the reason is for the log alone. The policy is read off the thread of the bus,
-    /// which forwards the messages of its peers meanwhile. The calls to the bus that come in before
-    /// the reload is done wait for it, as they wait for any call before them.
+    /// dbus-broker: the reason is for the log alone. Another thread reads the configuration and the
+    /// ids of the users and groups of the system, and the bus forwards the messages of its peers
+    /// meanwhile. The thread of the bus then builds the policy and has the bus go by it, and
+    /// forwards no messages while it does that. The calls to the bus that come in before the reload
+    /// is done wait for it, as they wait for any call before them.
     async fn reload_config(&self) -> Result<()> {
         match self.reload().await {
             Some(Ok(())) => {

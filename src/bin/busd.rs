@@ -134,11 +134,7 @@ async fn run(
     }
 
     // `ReloadConfig` has the bus read its configuration again, for the policy of it.
-    bus.set_reload(move || {
-        let config = args.read_config(Path::new(SESSION_CONFIG))?;
-
-        Ok(Policy::of(&config))
-    });
+    bus.set_reload(move || args.read_config(Path::new(SESSION_CONFIG)));
 
     {
         let signaled = pin!(signals.recv());

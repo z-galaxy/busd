@@ -101,7 +101,7 @@
 //! - The deprecated `at_console` context is not supported; dbus-broker still supports it.
 //! - The names of users and groups are resolved from `/etc/passwd` and `/etc/group` alone.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{collections::HashMap, fmt, rc::Rc};
 
 use zbus::{message::Type, names::OwnedWellKnownName};
 
@@ -117,6 +117,9 @@ mod ids;
 pub use ids::Ids;
 
 /// The policy of a bus, as built from its configuration.
+///
+/// The policy shares each set of its rules with the peers that the set applies to, through an
+/// [`Rc`], so it stays on the thread that builds it.
 #[derive(Debug)]
 pub struct Policy {
     /// The connect rules, from the highest rank down.
@@ -124,11 +127,11 @@ pub struct Policy {
     /// The user that the bus runs as, whose clients may connect where no rule says otherwise.
     bus_uid: u32,
     /// The rules for everyone: those of the default and mandatory contexts.
-    everyone: Option<Arc<RuleSet>>,
+    everyone: Option<Rc<RuleSet>>,
     /// The rules of the `user` policies, by uid.
-    users: HashMap<u32, Arc<RuleSet>>,
+    users: HashMap<u32, Rc<RuleSet>>,
     /// The rules of the `group` policies, by gid.
-    groups: HashMap<u32, Arc<RuleSet>>,
+    groups: HashMap<u32, Rc<RuleSet>>,
 }
 
 impl Policy {
@@ -209,7 +212,7 @@ impl Policy {
         Self {
             connect: Vec::new(),
             bus_uid,
-            everyone: Some(Arc::new(RuleSet::unrestricted())),
+            everyone: Some(Rc::new(RuleSet::unrestricted())),
             users: HashMap::new(),
             groups: HashMap::new(),
         }
@@ -235,10 +238,10 @@ impl Policy {
             .into_iter()
             .flatten()
             .chain(groups);
-        let mut sets: Vec<Arc<RuleSet>> = Vec::new();
+        let mut sets: Vec<Rc<RuleSet>> = Vec::new();
         for set in applying {
             // A peer may have a gid more than once among its gids.
-            if !sets.iter().any(|known| Arc::ptr_eq(known, set)) {
+            if !sets.iter().any(|known| Rc::ptr_eq(known, set)) {
                 sets.push(set.clone());
             }
         }
@@ -258,7 +261,7 @@ impl Default for Policy {
 #[derive(Clone, Debug)]
 pub struct PeerPolicy {
     /// The sets of rules that apply to the peer.
-    sets: Vec<Arc<RuleSet>>,
+    sets: Vec<Rc<RuleSet>>,
     /// The verdict of every message that the peer sends, if they all get the same one.
     sends: Option<bool>,
     /// The verdict of every message that the peer receives, if they all get the same one.
@@ -268,7 +271,7 @@ pub struct PeerPolicy {
 impl PeerPolicy {
     /// The policy of the bus itself: it may own, send and receive everything.
     pub fn unrestricted() -> Self {
-        Self::new(vec![Arc::new(RuleSet::unrestricted())])
+        Self::new(vec![Rc::new(RuleSet::unrestricted())])
     }
 
     /// Whether the peer may own `name`.
@@ -333,7 +336,7 @@ impl PeerPolicy {
     }
 
     /// The policy of a peer that the rules of `sets` apply to.
-    fn new(sets: Vec<Arc<RuleSet>>) -> Self {
+    fn new(sets: Vec<Rc<RuleSet>>) -> Self {
         let sends = blanket_verdict(sets.iter().filter_map(|set| set.send.head));
         let receives = blanket_verdict(sets.iter().filter_map(|set| set.receive.head));
 
@@ -561,7 +564,7 @@ impl RuleSet {
     }
 
     /// The set, sorted and shared, or nothing if it has no rules.
-    fn finish(mut self) -> Option<Arc<Self>> {
+    fn finish(mut self) -> Option<Rc<Self>> {
         if self.own.is_empty() && self.send.head.is_none() && self.receive.head.is_none() {
             return None;
         }
@@ -569,12 +572,12 @@ impl RuleSet {
         self.send.sort();
         self.receive.sort();
 
-        Some(Arc::new(self))
+        Some(Rc::new(self))
     }
 }
 
 /// [`RuleSet::finish`] for each of `sets`, leaving out those without rules.
-fn finish_all(sets: HashMap<u32, RuleSet>) -> HashMap<u32, Arc<RuleSet>> {
+fn finish_all(sets: HashMap<u32, RuleSet>) -> HashMap<u32, Rc<RuleSet>> {
     sets.into_iter()
         .filter_map(|(id, set)| Some((id, set.finish()?)))
         .collect()

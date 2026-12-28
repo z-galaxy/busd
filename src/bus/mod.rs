@@ -32,7 +32,7 @@ mod systemd;
 #[cfg(target_os = "linux")]
 pub use systemd::STORE_KEY;
 
-use crate::{peer::SEND_TIMEOUT, peers::Peers, policy::Policy};
+use crate::{config::Config, peer::SEND_TIMEOUT, peers::Peers, policy::Policy};
 
 /// The bus.
 ///
@@ -119,16 +119,18 @@ impl Bus {
         self.peers.set_policy(policy);
     }
 
-    /// Have `ReloadConfig` set the policy that `read` returns, as [`Bus::set_policy`] does.
+    /// Have `ReloadConfig` set the policy of the configuration that `read` returns, as
+    /// [`Bus::set_policy`] does.
     ///
-    /// `read` reads the configuration of the bus again, on a thread of its own, as that may block:
-    /// the bus goes on forwarding the messages of its peers meanwhile, but the calls to the bus
-    /// itself wait for the reload, as the bus answers them one at a time. If `read` fails, so does
-    /// the call, and the bus goes on by the policy that it has. Until the bus is told how to read
-    /// its policy again, it has nothing to reload, and the call fails.
+    /// `read` reads the configuration of the bus again, on a thread of its own, as that may block.
+    /// On that thread, the bus also reads the ids of the users and groups that the policy may name.
+    /// It goes on forwarding the messages of its peers meanwhile, but the calls to the bus itself
+    /// wait for the reload, as the bus answers them one at a time. If `read` fails, so does the
+    /// call, and the bus goes on by the policy that it has. Until the bus is told how to read its
+    /// configuration again, it has nothing to reload, and the call fails.
     pub fn set_reload<F>(&mut self, read: F)
     where
-        F: FnMut() -> Result<Policy> + Send + 'static,
+        F: FnMut() -> Result<Config> + Send + 'static,
     {
         self.peers.set_reload(read);
     }
