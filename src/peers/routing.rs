@@ -8,7 +8,10 @@ use zbus::{
     OwnedMatchRule,
 };
 
-use super::pending_calls::{PendingCall, PendingCalls};
+use super::{
+    pending_calls::{PendingCall, PendingCalls},
+    Reload,
+};
 #[cfg(target_os = "linux")]
 use crate::peer::Client;
 use crate::{
@@ -42,6 +45,10 @@ pub struct Routing {
     pub(super) match_rule_counts: MatchRuleCounts,
     /// The policy of the bus, which each peer gets its part of as it is added.
     pub(super) policy: Rc<Policy>,
+    /// The closure for the next reload of `policy`. This is `None` until
+    /// [`Peers::set_reload`](super::Peers::set_reload) installs one, and while a reload uses it,
+    /// unless `set_reload` has already installed another one.
+    pub(super) reload: Option<Reload>,
 }
 
 impl Routing {
