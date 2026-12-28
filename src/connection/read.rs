@@ -7,19 +7,33 @@ use zbus::{
     Message, OwnedGuid,
 };
 use zocket::Socket;
-use zruntime::{net::unix::UnixStream, Local};
+use zruntime::{net::unix::UnixStream, yield_now, Local};
 
-use super::handshake::{write_answer, Server};
+use super::{
+    handshake::{write_answer, Server},
+    num_queued,
+};
 use crate::trace;
 
 /// The reader of a client's messages.
 ///
 /// It yields the messages that the client sends, in order, as the bus takes them. It reads only
-/// when the bus takes messages, and only once no whole message is left in its buffer. A read then
-/// takes as much as the socket holds, up to 4 KiB. The reader takes each whole message out of its
-/// buffer without reading again. A message longer than 4 KiB gets its own allocation, and the rest
-/// of the message is read straight into it. What the client sent and the bus didn't read waits in
-/// the socket.
+/// when the bus takes messages, and only once no whole message is left in its buffer. The buffer
+/// holds up to 4 KiB. The reader takes each whole message out of it without reading again. What the
+/// client sent and the bus didn't read waits in the socket.
+///
+/// A message longer than 4 KiB gets its own allocation, and the rest of the message is read
+/// straight into it. The allocation has room for the whole message from the start. But it takes up
+/// physical memory only as the message comes in.
+///
+/// # Clients that write as fast as the bus reads
+///
+/// The kernel goes on with a read for as long as the socket holds anything, up to the size of the
+/// read. If a client writes a few bytes at a time, but as fast as the kernel takes them out, a
+/// large read lasts far longer than the copy of its bytes. So the reader first reads up to 1 KiB,
+/// which most messages fit in. If that fills up, the reader asks the socket how many bytes it still
+/// holds, and reads those. If they leave a message unfinished, the other tasks of the bus have
+/// their turn before the reader goes on.
 ///
 /// # Flags
 ///
@@ -73,6 +87,11 @@ pub struct Reader {
     /// if the message is longer than that. The buffer holds nothing else then, and the message
     /// takes its allocation.
     size: usize,
+    /// How many bytes the socket still holds of those that it held when the reader last asked.
+    ///
+    /// `None` if the reader has to ask again. That is once a read that it made without asking
+    /// filled up.
+    queued: Option<usize>,
     /// The file descriptors that came and that no message took, in the order that they came in.
     fds: Vec<OwnedFd>,
     /// How many of `fds` came with each read whose file descriptors are still among them, oldest
@@ -94,6 +113,7 @@ impl Reader {
             start: 0,
             end: 0,
             size: BUFFER_SIZE,
+            queued: Some(0),
             fds: Vec::new(),
             fd_sets: VecDeque::new(),
             fds_dropped: false,
@@ -130,6 +150,7 @@ impl Reader {
             end: unread.len(),
             buffer: unread,
             size: BUFFER_SIZE,
+            queued: Some(0),
             fds,
             fd_sets,
             fds_dropped,
@@ -258,13 +279,19 @@ impl Reader {
         &mut self,
         take: fn(&mut Self) -> zbus::Result<Option<T>>,
     ) -> zbus::Result<Option<T>> {
+        let mut read = false;
         loop {
             if let Some(whole) = take(self)? {
                 return Ok(Some(whole));
             }
+            if read && self.queued == Some(0) {
+                // The client may write the rest as fast as the bus reads it.
+                yield_now().await;
+            }
             if self.read().await? == 0 {
                 return Ok(None);
             }
+            read = true;
         }
     }
 
@@ -346,14 +373,38 @@ impl Reader {
     /// then.
     fn fill(&mut self) -> io::Result<usize> {
         self.compact();
-        if self.buffer.len() < self.size {
-            self.buffer.resize(self.size, 0);
+        let short = self.queued == Some(0);
+        let queued = match self.queued {
+            Some(queued) => queued,
+            None => num_queued(&self.socket)?,
+        };
+        // This makes room for a byte at least. A read into no room would bring nothing, like a read
+        // at EOF.
+        let room = if short { SHORT_READ } else { queued }.clamp(1, self.size - self.end);
+        let filled = self.end + room;
+        if self.buffer.len() < filled {
+            self.buffer.resize(filled, 0);
         }
-        let received = Socket::new(&self.socket).recv(&mut self.buffer[self.end..self.size])?;
+        let received = match Socket::new(&self.socket).recv(&mut self.buffer[self.end..filled]) {
+            Ok(received) => received,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    // The socket is empty, even if it counts some bytes: see `num_queued`.
+                    self.queued = Some(0);
+                }
+
+                return Err(e);
+            }
+        };
         let read = received.bytes().len();
         let control_truncated = received.is_control_truncated();
         let mut fds = received.into_fds();
         self.end += read;
+        self.queued = if short && read == room {
+            None
+        } else {
+            Some(queued.saturating_sub(read))
+        };
         if self.fds_dropped {
             fds.clear();
         } else if control_truncated {
@@ -418,6 +469,7 @@ impl fmt::Debug for Reader {
             .field("socket", &self.socket)
             .field("buffered", &(self.end - self.start))
             .field("size", &self.size)
+            .field("queued", &self.queued)
             .field("fds", &self.fds.len())
             .field("fd_sets", &self.fd_sets)
             .field("fds_dropped", &self.fds_dropped)
@@ -443,12 +495,17 @@ const MIN_MESSAGE_SIZE: usize = 16;
 /// Where the flags of a message lie in its bytes.
 const FLAGS: usize = 2;
 
-/// How many bytes a [`Reader`] reads at a time, at most, as zbus reads.
+/// How many bytes the buffer of a [`Reader`] holds, unless a message is longer.
 ///
 /// Most messages are much smaller than this, so one read takes in several messages that come in
 /// quick succession. A longer message costs a copy of no more than this out of the buffer, before
 /// the rest of it is read straight into its own allocation.
 const BUFFER_SIZE: usize = 4 * 1024;
+
+/// How many bytes a [`Reader`] reads at most without asking the socket how many it holds.
+///
+/// Such a read may last for as long as the client takes to write as many, a byte at a time.
+pub(super) const SHORT_READ: usize = 1024;
 
 /// How many sets of file descriptors may wait for messages to take them, as zbus lets wait.
 ///

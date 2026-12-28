@@ -20,10 +20,20 @@ use zruntime::Task;
 #[cfg(target_os = "linux")]
 use {
     futures_util::FutureExt,
-    std::{env, process::Command},
+    std::{
+        env, fs,
+        process::Command,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        thread,
+    },
 };
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::testing::unread;
 use crate::testing::within;
 
 // The reads.
@@ -36,8 +46,10 @@ fn messages_whole_in_one_read() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
         let mut reader = Reader::new(bus);
-        let msgs = [signal(0, 0), signal(100, 1), signal(1000, 2)];
-        send_raw(&client, &concat(&msgs), &[]);
+        let msgs = [signal(0, 0), signal(100, 1), signal(300, 2)];
+        let bytes = concat(&msgs);
+        assert!(bytes.len() < read::SHORT_READ);
+        send_raw(&client, &bytes, &[]);
 
         for msg in &msgs {
             assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
@@ -95,6 +107,98 @@ fn messages_longer_than_the_buffer() {
         for (read, msg) in read.iter().zip(&msgs) {
             assert_eq!(read.data().bytes(), msg.data().bytes());
         }
+    });
+}
+
+/// A turn of the reader takes no more than one short read and what the socket then holds, even from
+/// a client that writes as fast as the bus reads.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn client_that_writes_as_fast_as_the_bus_reads() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus.clone());
+        send_raw(&client, &start_of_a_long_message(), &[]);
+        // Two threads fill the socket a byte at a time, and go on as the reader makes room.
+        let writes = Arc::new(AtomicBool::new(true));
+        let (full, both_full) = mpsc::channel();
+        let threads = [(); 2].map(|()| {
+            let socket = net::UnixStream::from(client.as_fd().try_clone_to_owned().unwrap());
+            let (writes, full) = (writes.clone(), full.clone());
+            thread::spawn(move || {
+                let mut full = Some(full);
+                while writes.load(Ordering::Relaxed) {
+                    if (&socket).write(&[0]).is_err() {
+                        if let Some(full) = full.take() {
+                            full.send(()).unwrap();
+                        }
+                    }
+                }
+            })
+        });
+        for _ in 0..threads.len() {
+            both_full.recv().unwrap();
+        }
+
+        let held = unread(&*bus).unwrap();
+        assert!(poll_once(&mut reader).await.is_pending());
+        writes.store(false, Ordering::Relaxed);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let taken = reader.into_unread().0.len();
+        assert!(
+            taken <= read::SHORT_READ + held,
+            "{taken} bytes in one turn"
+        );
+    });
+}
+
+/// The bytes that a client sends as urgent data come with the others. So the socket doesn't go on
+/// counting them.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn urgent_data_comes_with_the_rest() {
+    crate::testing::block_on(async {
+        let (bus, client) = std_pair();
+        let auth = format!("\0AUTH EXTERNAL {}\r\nBEGIN\r\n", id(uid()));
+        send_raw(&client, auth.as_bytes(), &[]);
+        let (mut reader, connection) =
+            Connection::accept(bus, &guid(), uid(), name(), LONG_TIMEOUT)
+                .await
+                .unwrap();
+
+        let msg = signal(10, 1);
+        let (last, rest) = msg.data().bytes().split_last().unwrap();
+        send_raw(&client, rest, &[]);
+        if !send_urgent(&client, *last) {
+            return;
+        }
+        assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+        assert_eq!(unread(&*connection.socket).unwrap(), 0);
+    });
+}
+
+/// A message longer than the reader reads at a time takes up physical memory only as its bytes
+/// come. Its allocation has room for all the bytes that its header tells, though.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn long_message_takes_memory_as_it_comes() {
+    if !in_own_process(module_path!(), "long_message_takes_memory_as_it_comes") {
+        return;
+    }
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        let before = resident_memory();
+        send_raw(&client, &start_of_a_long_message(), &[]);
+        assert!(poll_once(&mut reader).await.is_pending());
+
+        let taken = resident_memory() - before;
+        assert!(taken < LONG_MESSAGE / 10, "{taken} bytes of memory");
     });
 }
 
@@ -1620,6 +1724,16 @@ pub(super) fn name() -> OwnedUniqueName {
     OwnedUniqueName::try_from(":busd.1").unwrap()
 }
 
+/// The start of a message whose header tells that it is longer than [`LONG_MESSAGE`].
+#[cfg(target_os = "linux")]
+fn start_of_a_long_message() -> Vec<u8> {
+    let mut bytes = signal(0, 0).data().to_vec();
+    // The length of the body.
+    bytes[4..8].copy_from_slice(&u32::try_from(LONG_MESSAGE).unwrap().to_ne_bytes());
+
+    bytes
+}
+
 /// A signal with `len` times `byte` in its body.
 pub(super) fn signal(len: usize, byte: u8) -> Message {
     Message::signal("/org/busd/Test", "org.busd.Test", "Bytes")
@@ -1760,6 +1874,24 @@ pub(super) fn send_raw(client: &impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>])
     assert_eq!(sent, bytes.len(), "the socket took only part of the write");
 }
 
+/// Write `byte` to the socket of `client` as urgent data, and return whether the kernel takes any.
+///
+/// Linux can be built without urgent data on unix sockets.
+#[cfg(target_os = "linux")]
+fn send_urgent(client: &impl AsFd, byte: u8) -> bool {
+    let socket = client.as_fd().as_raw_fd();
+    // SAFETY: The call reads one byte, from `byte`. The socket stays open for as long as the call
+    // lasts.
+    let sent = unsafe { libc::send(socket, (&raw const byte).cast(), 1, libc::MSG_OOB) };
+    if sent == 1 {
+        return true;
+    }
+    let error = io::Error::last_os_error();
+    assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+
+    false
+}
+
 /// Write all of `bytes` to `client`, with `fds` along with the first byte, as the socket takes
 /// them.
 pub(super) async fn write_all(client: &UnixStream<Local>, bytes: &[u8], fds: &[BorrowedFd<'_>]) {
@@ -1836,6 +1968,23 @@ pub(super) async fn read_to_end(client: &UnixStream<Local>) -> Vec<u8> {
 /// It is far longer than the tests wait for what should happen at once, so that a send that waits
 /// for no reason fails the test.
 pub(super) const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a message is that a test only starts, in bytes.
+#[cfg(target_os = "linux")]
+const LONG_MESSAGE: usize = 100 * 1024 * 1024;
+
+/// How much memory the process has in use, in bytes.
+#[cfg(target_os = "linux")]
+fn resident_memory() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .unwrap();
+    let kib: usize = line.trim().trim_end_matches(" kB").parse().unwrap();
+
+    kib * 1024
+}
 
 /// Check that `write_end` has no read end open, which makes a write fail.
 #[cfg(target_os = "linux")]

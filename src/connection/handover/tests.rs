@@ -492,10 +492,10 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     let sent = [
         signal(100, 0),
         signal_with_fds(&[theirs(0)]),
-        signal(300, 2),
+        signal(1000, 2),
         signal(200, 3),
         signal_with_fds(&[theirs(1)]),
-        signal(1000, 5),
+        signal(300, 5),
         signal(10, 6),
         signal(2000, 7),
     ];

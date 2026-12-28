@@ -13,7 +13,7 @@ use std::{
     future::{Future, IntoFuture},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         raw::c_int,
         unix::net::UnixStream,
     },
@@ -39,6 +39,7 @@ use zruntime::{Event, Local, LocalRuntime, SharedRuntime, Task};
 pub use crate::bus::address_of;
 use crate::{
     bus::Bus,
+    connection::num_queued,
     peer::{MAX_MESSAGE_FDS, SEND_TIMEOUT},
     peers::{Peers, WeakPeers},
     process::getuid,
@@ -265,14 +266,7 @@ pub fn socket_path() -> PathBuf {
 
 /// How many bytes are in `socket`, yet to be read.
 pub fn unread(socket: impl AsFd) -> io::Result<usize> {
-    let mut unread: c_int = 0;
-    // SAFETY: `unread` is the `int` that the call writes, and `socket` stays open for as long as
-    // the call lasts.
-    if unsafe { libc::ioctl(socket.as_fd().as_raw_fd(), libc::FIONREAD, &raw mut unread) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    usize::try_from(unread).map_err(io::Error::other)
+    num_queued(socket)
 }
 
 /// A client on a socket of its own. It reads and writes only when a test has it do so.
