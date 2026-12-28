@@ -208,9 +208,10 @@ fn set_policy_applies_to_connected_peers() {
     busd::testing::block_on(with_bus("", set_policy_applies_to_connected_peers_));
 }
 
-/// `ReloadConfig` has the bus read its policy again and go by it, the peers that it has included.
-/// A bus that fails to read its policy goes on by the one that it has, and one that was not told
-/// how to read it has nothing to reload.
+/// `ReloadConfig` has the bus read its configuration again and go by the policy of it, the peers
+/// that it has included. The bus resolves the names of the users in the policy too. A bus that
+/// fails to read its configuration goes on by the policy that it has, and one that was not told how
+/// to read it has nothing to reload.
 #[test]
 #[instrument]
 #[timeout(30000)]
@@ -220,7 +221,7 @@ fn reload() {
     busd::testing::block_on(with_bus("", reload_));
 }
 
-/// The bus goes on forwarding the messages of its peers while it reads its policy again.
+/// The bus goes on forwarding the messages of its peers while it reads its configuration again.
 #[test]
 #[instrument]
 #[timeout(30000)]
@@ -230,7 +231,8 @@ fn forwards_during_a_reload() {
     busd::testing::block_on(with_bus("", forwards_during_a_reload_));
 }
 
-/// If the bus is told how to read its policy during a reload, the next reload reads it that way.
+/// If the bus is told how to read its configuration during a reload, the next reload reads it that
+/// way.
 #[test]
 #[instrument]
 #[timeout(30000)]
@@ -512,19 +514,22 @@ async fn reload_(bus: TestBus) -> anyhow::Result<()> {
     let result = dbus.reload_config().await;
     ensure_error(result, FAILED, "No server configuration to reload.")?;
 
-    // What the bus reads, one reload after the other: a policy that lets no one own a name, and
-    // then nothing that it can go by.
+    // What the bus reads, one reload after the other: a configuration whose policy lets root alone
+    // own a name, and then nothing that it can go by.
     let policies = format!(
         r#"<policy context="default">
             {SEND_AND_RECEIVE}
             <deny own="*"/>
+        </policy>
+        <policy user="root">
+            <allow own="org.busd.Policy.Root"/>
         </policy>"#
     );
-    let mut read = VecDeque::from([policy(&policies)]);
+    let mut read = VecDeque::from([config(&policies)]);
     bus.peers().set_reload(move || {
         let next = read.pop_front();
 
-        next.unwrap_or_else(|| Err(anyhow!("No policy to read")))
+        next.unwrap_or_else(|| Err(anyhow!("No configuration to read")))
     });
     let reply = request_name(&dbus, "org.busd.Policy.Before").await?;
     ensure!(
@@ -535,10 +540,25 @@ async fn reload_(bus: TestBus) -> anyhow::Result<()> {
     dbus.reload_config().await?;
     let result = request_name(&dbus, "org.busd.Policy.After").await;
     ensure_denied(result, OWN_REFUSED)?;
+    let root = bus.connect_as(1_000_001, 0).await?;
+    let result = request_name(&dbus_proxy(&root).await?, "org.busd.Policy.Root").await;
+    // The bus gets the uid of root from `/etc/passwd`, which may not have it, such as in the
+    // sandbox that a distribution builds its packages in. The policy of root then doesn't apply to
+    // uid 0.
+    let ids = zruntime::unblock(Ids::read).await;
+    if ids.uid("root") == Some(0) {
+        let reply = result?;
+        ensure!(
+            reply == RequestNameReply::PrimaryOwner,
+            "expected `PrimaryOwner`, got {reply:?}"
+        );
+    } else {
+        ensure_denied(result, OWN_REFUSED)?;
+    }
 
     let result = dbus.reload_config().await;
     ensure_error(result, FAILED, "Config invalid. Reload ignored.")?;
-    // The reload that failed put back the way to read the policy: the next one reads again.
+    // The reload that failed put back the way to read the configuration: the next one reads again.
     let result = dbus.reload_config().await;
     ensure_error(result, FAILED, "Config invalid. Reload ignored.")?;
     let result = request_name(&dbus, "org.busd.Policy.Still").await;
@@ -558,14 +578,14 @@ async fn forwards_during_a_reload_(bus: TestBus) -> anyhow::Result<()> {
     dbus_proxy(&receiver).await?.add_match_rule(ours).await?;
     let mut msgs = MessageStream::from(&receiver);
 
-    // The bus reads its policy for as long as the test holds the read up.
+    // The bus reads its configuration for as long as the test holds the read up.
     let (started, starts) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     bus.peers().set_reload(move || {
         started.send(()).ok();
         released.recv().ok();
 
-        Ok(Policy::default())
+        Ok(Config::default())
     });
     let reloading = zruntime::spawn({
         let conn = sender.clone();
@@ -587,9 +607,9 @@ async fn forwards_during_a_reload_(bus: TestBus) -> anyhow::Result<()> {
 async fn set_reload_during_a_reload_(bus: TestBus) -> anyhow::Result<()> {
     let conn = bus.connect().await?;
     let dbus = dbus_proxy(&conn).await?;
-    // The bus reads its policy the first way for as long as the test holds the read up. The test
-    // lets the read go at the end of the block, and drops `release` there, so that reading the
-    // policy the first way again wouldn't wait.
+    // The bus reads its configuration the first way for as long as the test holds the read up. The
+    // test lets the read go at the end of the block, and drops `release` there, so that reading the
+    // configuration the first way again wouldn't wait.
     let reloading = {
         let (started, starts) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
@@ -597,7 +617,7 @@ async fn set_reload_during_a_reload_(bus: TestBus) -> anyhow::Result<()> {
             started.send(()).ok();
             released.recv().ok();
 
-            Ok(Policy::default())
+            Ok(Config::default())
         });
         let reloading = zruntime::spawn({
             let conn = conn.clone();
@@ -605,7 +625,8 @@ async fn set_reload_during_a_reload_(bus: TestBus) -> anyhow::Result<()> {
         });
         zruntime::unblock(move || starts.recv()).await?;
         // The second way, which the bus is told during the read, fails.
-        bus.peers().set_reload(|| Err(anyhow!("No policy to read")));
+        bus.peers()
+            .set_reload(|| Err(anyhow!("No configuration to read")));
         release.send(()).ok();
 
         reloading
@@ -878,13 +899,18 @@ fn other_uid() -> u32 {
 
 /// The policy of the `<policy>` elements of `policies`, for a bus of the user that runs the test.
 fn policy(policies: &str) -> anyhow::Result<Policy> {
-    let config = Config::parse(&format!(
+    let config = config(policies)?;
+
+    Ok(Policy::new(&config, &Ids::default(), our_uid()))
+}
+
+/// The configuration that has the `<policy>` elements of `policies`.
+fn config(policies: &str) -> anyhow::Result<Config> {
+    Config::parse(&format!(
         r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
         "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
         <busconfig>{policies}</busconfig>"#
-    ))?;
-
-    Ok(Policy::new(&config, &Ids::default(), our_uid()))
+    ))
 }
 
 /// Run `test` against a bus of its own, which goes by the `<policy>` elements of `policies`.

@@ -14,10 +14,11 @@ use zruntime::{spawn_local, unblock};
 #[cfg(target_os = "linux")]
 use crate::debug;
 use crate::{
+    config::Config,
     fdo,
     match_rules::MatchRules,
     peer::{Peer, Recipient, Stream},
-    policy::{PeerPolicy, Policy},
+    policy::{Ids, PeerPolicy, Policy},
     user::{Charge, Users, MAX_OBJECTS},
     warn,
 };
@@ -145,39 +146,45 @@ impl Peers {
         routing.policy = policy;
     }
 
-    /// Have [`Peers::reload`] set the policy that `read` returns: `read` reads the configuration of
-    /// the bus again, and may block, as it runs on a thread of its own.
+    /// Have [`Peers::reload`] set the policy of the configuration that `read` returns: `read` reads
+    /// the configuration of the bus again, and may block, as it runs on a thread of its own.
     pub fn set_reload<F>(&self, read: F)
     where
-        F: FnMut() -> Result<Policy> + Send + 'static,
+        F: FnMut() -> Result<Config> + Send + 'static,
     {
         *self.inner.reload.borrow_mut() = Some(Reload(Box::new(read)));
     }
 
-    /// Read the policy of the bus again, as [`Peers::set_reload`] told how to, and have the bus go
-    /// by it, as [`Peers::set_policy`] does: nothing if the bus was not told how to.
+    /// Read the configuration of the bus again, as [`Peers::set_reload`] told how to, and have the
+    /// bus go by its policy, as [`Peers::set_policy`] does: nothing if the bus was not told how to.
     ///
-    /// The policy is read on a thread of its own, so the bus goes on forwarding the messages of
-    /// its peers meanwhile. If reading fails, the bus goes on by the policy that it has. The bus
-    /// reloads when it answers `ReloadConfig`. It answers that call as any call to it, one at a
-    /// time, so a reload waits for the one before it. The next reload reads the policy the same
-    /// way, whatever the result of the read, unless [`Peers::set_reload`] is called first, even
-    /// during the read.
+    /// Another thread reads the configuration, and then the ids of the users and groups of the
+    /// system, which the policy may name. The bus goes on forwarding the messages of its peers
+    /// meanwhile. The thread of the bus then builds the policy, which shares its rules with the
+    /// peers there, and has the bus go by it. The bus forwards no messages while it does that. If
+    /// reading fails, the bus goes on by the policy that it has.
+    ///
+    /// The bus reloads when it answers `ReloadConfig`. It answers that call as any call to it, one
+    /// at a time, so a reload waits for the one before it. The next reload reads the configuration
+    /// the same way, whatever the result of the read, unless [`Peers::set_reload`] is called first,
+    /// even during the read.
     pub async fn reload(&self) -> Option<Result<()>> {
         let Reload(mut read) = self.inner.reload.borrow_mut().take()?;
-        let (read, policy) = unblock(move || {
-            let policy = read();
+        let (read, result) = unblock(move || {
+            // The policy may name users and groups, whose ids are read from files too.
+            let result = read().map(|config| (config, Ids::read()));
 
-            (read, policy)
+            (read, result)
         })
         .await;
         // The closure goes back to its cell, unless `set_reload` gave the bus another closure
         // during the read.
         self.inner.reload.borrow_mut().get_or_insert(Reload(read));
-        let policy = match policy {
-            Ok(policy) => policy,
+        let (config, ids) = match result {
+            Ok(inputs) => inputs,
             Err(e) => return Some(Err(e)),
         };
+        let policy = Policy::new(&config, &ids, self.inner.uid);
         self.set_policy(Rc::new(policy));
 
         Some(Ok(()))
@@ -388,7 +395,7 @@ struct Inner {
     users: Users,
     /// The uid of the user that the bus itself runs as.
     uid: u32,
-    /// How the bus reads its policy again, if it was told how: see [`Peers::set_reload`].
+    /// How the bus reads its configuration again, if it was told how: see [`Peers::set_reload`].
     reload: RefCell<Option<Reload>>,
     /// What the bus does on its own, besides forwarding the messages of its peers.
     chores: Chores,
@@ -418,8 +425,8 @@ struct Itself {
     policy: PeerPolicy,
 }
 
-/// How the bus reads its policy again: see [`Peers::set_reload`].
-struct Reload(Box<dyn FnMut() -> Result<Policy> + Send>);
+/// How the bus reads its configuration again: see [`Peers::set_reload`].
+struct Reload(Box<dyn FnMut() -> Result<Config> + Send>);
 
 impl fmt::Debug for Reload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
