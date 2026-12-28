@@ -1,13 +1,16 @@
 #![cfg(feature = "testing")]
 
-use std::{future::poll_fn, path::Path, sync::Arc, task::Poll, thread};
+use std::{future::poll_fn, mem, path::Path, sync::Arc, task::Poll, thread};
 
-use anyhow::ensure;
-use busd::testing::{init_tracing, path_of, unread, with_bus, RawClient};
+use anyhow::{anyhow, ensure};
+use busd::{
+    peers::MAX_BATCH,
+    testing::{call_bus, init_tracing, path_of, unread, with_bus, RawClient},
+};
 use ntest::timeout;
 use tracing::instrument;
-use zbus::{names::OwnedUniqueName, Message};
-use zruntime::unblock;
+use zbus::{message, names::OwnedUniqueName, Message};
+use zruntime::{spawn_local, unblock};
 
 /// The turn of a client ends after a while, even if the client sends messages as fast as the bus
 /// forwards them. The bus looks for messages of the others then. So the message of another client
@@ -21,6 +24,30 @@ fn message_while_others_keep_the_bus_busy() {
     busd::testing::block_on(with_bus(message_while_others_keep_the_bus_busy_));
 }
 
+/// When a client goes, the bus releases its names in batches, and lets the others have their turn
+/// after each.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn others_have_their_turn_as_a_client_with_many_names_goes() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(
+        others_have_their_turn_as_a_client_with_many_names_goes_,
+    ));
+}
+
+/// The bus releases the names of a client that goes a few at a time. The client is still there for
+/// the others meanwhile, with the names that are left. The signals tell of each change.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn client_that_goes_has_the_names_that_are_left() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(client_that_goes_has_the_names_that_are_left_));
+}
+
 async fn message_while_others_keep_the_bus_busy_(address: String) -> anyhow::Result<()> {
     let ((client, name), others) = client_and_others(&address).await?;
     let others = others
@@ -29,6 +56,110 @@ async fn message_while_others_keep_the_bus_busy_(address: String) -> anyhow::Res
         .collect::<anyhow::Result<_>>()?;
 
     expect_soon(client, signal_to_itself(&name)?, others).await
+}
+
+async fn others_have_their_turn_as_a_client_with_many_names_goes_(
+    address: String,
+) -> anyhow::Result<()> {
+    let ((owner, _), observer) = unblock(move || owner_and_observer(&path_of(&address))).await?;
+    drop(owner);
+
+    expect_batches(observer).await
+}
+
+async fn client_that_goes_has_the_names_that_are_left_(address: String) -> anyhow::Result<()> {
+    // The bus releases the names in their order. It releases these in the last two batches.
+    const LATE: &str = "org.zbus.Busy9";
+    const LAST: &str = "org.zbus.Last";
+
+    let ((owner, owner_name), observer, (heir, heir_name)) = unblock(move || {
+        let path = path_of(&address);
+        let (owner, observer) = owner_and_observer(&path)?;
+        let heir = connect(&path)?;
+        // The owner queues for a name of the heir, and the heir for one of the owner.
+        for (client, name) in [(&heir.0, LAST), (&owner.0, LAST), (&heir.0, LATE)] {
+            request_name(client, name)?;
+        }
+        subscribe(&observer, &format!("arg0='{}'", owner.1))?;
+
+        anyhow::Ok((owner, observer, heir))
+    })
+    .await?;
+    let get_owner = call_bus("GetNameOwner", &LATE)?;
+    let has_owner = call_bus("NameHasOwner", &owner_name)?;
+    let call = Message::method_call("/org/zbus/Busy", "Call")
+        .destination(LATE)
+        .build(&())?;
+    let calls = [&get_owner, &has_owner, &call].map(Message::clone);
+    drop(owner);
+
+    // The observer makes its calls once the bus has released the first batch of the names. The bus
+    // answers the last call at the end of the clean-up.
+    let mut msgs = Vec::new();
+    let msgs = spawn_local(poll_fn(move |cx| {
+        while unread(&observer)? > 0 {
+            if msgs.is_empty() {
+                heir.send(&call_bus("ReleaseName", &LAST)?)?;
+                for call in &calls {
+                    observer.send(call)?;
+                }
+            }
+            let msg = Message::from_parts(observer.read_message()?, &mut vec![])?;
+            let is_last = msg.message_type() == message::Type::Error;
+            msgs.push(msg);
+            if is_last {
+                return Poll::Ready(anyhow::Ok(mem::take(&mut msgs)));
+            }
+        }
+        cx.waker().wake_by_ref();
+
+        Poll::Pending
+    }))
+    .await
+    .unwrap()?;
+
+    let position_of_reply = |call: &Message| {
+        let serial = Some(call.primary_header().serial_num());
+
+        msgs.iter()
+            .position(|msg| msg.header().reply_serial() == serial)
+            .expect("no reply")
+    };
+    let owner_name = owner_name.as_str();
+    let heir_name = heir_name.as_str();
+    let reply = position_of_reply(&get_owner);
+    assert_eq!(msgs[reply].body().deserialize::<&str>()?, owner_name);
+    let reply = position_of_reply(&has_owner);
+    assert!(msgs[reply].body().deserialize::<bool>()?);
+    let error = msgs[position_of_reply(&call)].header();
+    assert_eq!(
+        error.error_name().map(|name| name.as_str()),
+        Some("org.freedesktop.DBus.Error.NoReply")
+    );
+
+    let mut changes = Vec::new();
+    for msg in &msgs {
+        if msg.message_type() == message::Type::Signal {
+            changes.push(msg.body().deserialize::<(String, String, String)>()?);
+        }
+    }
+    let owners_of = |name| {
+        changes
+            .iter()
+            .filter(|(changed, ..)| changed == name)
+            .map(|(_, old, new)| (old.as_str(), new.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owners_of(LATE), [(owner_name, heir_name)]);
+    assert_eq!(owners_of(LAST), [(heir_name, owner_name), (owner_name, "")]);
+    assert_eq!(owners_of(owner_name), [(owner_name, "")]);
+    // The client itself goes last.
+    assert_eq!(
+        changes.last().map(|(name, ..)| name.as_str()),
+        Some(owner_name)
+    );
+
+    Ok(())
 }
 
 /// A client, and [`NUM_OTHERS`] others, each with its unique name.
@@ -40,6 +171,20 @@ async fn client_and_others(address: &str) -> anyhow::Result<(NamedClient, Vec<Na
         Ok((connect(&path)?, others?))
     })
     .await
+}
+
+/// A client that owns [`NUM_EXPECTED`] names, and a client that the bus tells of each change of
+/// the owners of such names.
+fn owner_and_observer(path: &Path) -> anyhow::Result<(NamedClient, RawClient)> {
+    let owner = connect(path)?;
+    for i in 0..NUM_EXPECTED {
+        request_name(&owner.0, &format!("org.zbus.Busy{i}"))?;
+    }
+    let (observer, _) = connect(path)?;
+    // This leaves out the signals of the unique names of the clients.
+    subscribe(&observer, "arg0namespace='org.zbus'")?;
+
+    Ok((owner, observer))
 }
 
 /// Have `client` send `msg` [`NUM_MESSAGES`] times, as fast as the bus takes them.
@@ -98,11 +243,43 @@ async fn expect_soon(
     Ok(())
 }
 
+/// Check that `client` never gets more than [`MAX_BATCH`] messages between two turns of a task that
+/// is always ready. The bus sends it [`NUM_EXPECTED`] in all.
+///
+/// The caller must not await anything after what has the bus send the messages. Otherwise, the bus
+/// could send several batches before the task starts.
+async fn expect_batches(client: RawClient) -> anyhow::Result<()> {
+    let mut num_received = 0;
+    spawn_local(poll_fn(move |cx| {
+        let mut num_in_turn = 0;
+        while unread(&client)? > 0 {
+            client.read_message()?;
+            num_in_turn += 1;
+        }
+        if num_in_turn > MAX_BATCH {
+            return Poll::Ready(Err(anyhow!("{num_in_turn} messages in one turn")));
+        }
+        num_received += num_in_turn;
+        if num_received >= NUM_EXPECTED {
+            return Poll::Ready(Ok(()));
+        }
+        cx.waker().wake_by_ref();
+
+        Poll::Pending
+    }))
+    .await
+    .unwrap()
+}
+
 /// How many messages a client sends to keep the bus busy.
 const NUM_MESSAGES: usize = 10_000;
 
 /// How many clients keep the bus busy while another one sends a message.
 const NUM_OTHERS: usize = 4;
+
+/// How many messages the bus sends the client of [`expect_batches`]: several batches. They fit in
+/// the socket of the client.
+const NUM_EXPECTED: usize = 5 * MAX_BATCH;
 
 /// A signal of the client `name` to itself.
 fn signal_to_itself(name: &OwnedUniqueName) -> zbus::Result<Message> {
@@ -120,6 +297,24 @@ fn connect(path: &Path) -> anyhow::Result<NamedClient> {
     client.read_message()?;
 
     Ok((client, name))
+}
+
+/// Have `client` own `name`, or queue for it.
+fn request_name(client: &RawClient, name: &str) -> anyhow::Result<()> {
+    let call = call_bus("RequestName", &(name, 0u32))?;
+    client.send(&call)?;
+
+    client.ensure_replied(&call)
+}
+
+/// Have the bus tell `client` of the changes of the owners of the names that `names`, a part of a
+/// match rule, matches.
+fn subscribe(client: &RawClient, names: &str) -> anyhow::Result<()> {
+    let rule = format!("member='NameOwnerChanged',{names}");
+    let call = call_bus("AddMatch", &rule)?;
+    client.send(&call)?;
+
+    client.ensure_replied(&call)
 }
 
 /// A client, and its unique name.

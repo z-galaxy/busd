@@ -20,7 +20,6 @@ use crate::{
     peer::{Peer, Stream},
     policy::{Ids, PeerPolicy, Policy},
     user::{Resources, Users},
-    warn,
 };
 
 mod chores;
@@ -305,9 +304,7 @@ impl Peers {
 
             waiting
         };
-        if let Err(e) = self.finish_clean_up(&[], &waiting) {
-            warn!("Failed to answer the calls that waited on `{peer_name}`: {e}");
-        }
+        self.fail_calls(&waiting);
 
         true
     }

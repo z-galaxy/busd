@@ -40,6 +40,9 @@ impl Peers {
     /// for the bus to have answered them. The calls that the tasks didn't take stay with the
     /// connections of their clients, and go to the next instance with those connections.
     ///
+    /// The pause also waits for the clients that go meanwhile, until the bus has released their
+    /// names.
+    ///
     /// From now on, the bus writes to a client only what its socket takes at once
     /// ([`Client::pause`]). What is left to write goes along with the hand-over of its connection,
     /// and the next instance writes it to the client first. So a client that doesn't read holds up
@@ -339,10 +342,9 @@ impl Peers {
                 self.insert_monitor(&mut routing, monitor, reader);
             }
         }
-        // The bus serves its clients from here on, so it goes on whatever comes.
-        if let Err(e) = self.finish_clean_up(&names_changes, &waiting) {
-            warn!("Failed to clean up after the clients that went as the bus handed over: {e}");
-        }
+        // Clean up after the clients that went as the bus handed over.
+        self.signal_name_changes(&names_changes);
+        self.fail_calls(&waiting);
         if !clients.is_empty() {
             warn!(
                 "Closing {} sockets that were handed over for no client",

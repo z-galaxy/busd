@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     iter,
 };
 use zbus::{
@@ -19,10 +19,10 @@ pub struct NameRegistry {
     /// name, to preserve the peak: `release_all` removes it, when the peer disconnects or becomes
     /// a monitor.
     owned: HashMap<OwnedUniqueName, Owned>,
-    /// The well-known names that each peer owns or queues for, each once, by its unique name: what
-    /// the policy knows the peer by. A peer without any has no entry. It is kept up to date as
-    /// names change hands, so that telling the names of a peer takes no pass over the names.
-    names_of: HashMap<OwnedUniqueName, Vec<OwnedWellKnownName>>,
+    /// The well-known names that each peer owns or queues for, by its unique name: what the policy
+    /// knows the peer by. A peer without any has no entry. It is kept up to date as names change
+    /// hands, so that telling the names of a peer takes no pass over the names.
+    names_of: HashMap<OwnedUniqueName, BTreeSet<OwnedWellKnownName>>,
     /// The most names that had an owner at a time.
     peak_names: usize,
     /// The most names that one owner had at a time.
@@ -40,7 +40,7 @@ impl Default for NameRegistry {
         Self {
             names: HashMap::new(),
             owned: HashMap::new(),
-            names_of: HashMap::from([(bus, vec![name])]),
+            names_of: HashMap::from([(bus, BTreeSet::from([name]))]),
             peak_names: 0,
             peak_names_per_owner: 0,
         }
@@ -145,13 +145,14 @@ impl NameRegistry {
                         .retain(|waiting| waiting.unique_name != unique_name);
                     // The one that it took the name from is first in line to get it back, unless
                     // it asked not to queue.
-                    if !replaced.do_not_queue {
+                    if replaced.do_not_queue {
+                        self.remove_name_of(&old_owner, &name);
+                    } else {
                         entry.waiting_list.push_front(replaced);
                     }
                     self.note_lost(&old_owner);
                     self.note_gained(&unique_name);
-                    self.index(&old_owner, &name);
-                    self.index(&unique_name, &name);
+                    self.add_name_of(&unique_name, &name);
 
                     (
                         RequestNameReply::PrimaryOwner,
@@ -178,7 +179,7 @@ impl NameRegistry {
                             false,
                         )),
                     }
-                    self.index(&unique_name, &name);
+                    self.add_name_of(&unique_name, &name);
 
                     (RequestNameReply::InQueue, None)
                 } else {
@@ -198,7 +199,7 @@ impl NameRegistry {
                     },
                 );
                 self.note_gained(&unique_name);
-                self.index(&unique_name, &name);
+                self.add_name_of(&unique_name, &name);
 
                 (
                     RequestNameReply::PrimaryOwner,
@@ -236,7 +237,7 @@ impl NameRegistry {
                         self.note_gained(new_owner);
                     }
                     // The one that the name passes on to queued for it, so it has the name already.
-                    self.index(&owner, &name);
+                    self.remove_name_of(&owner, &name);
 
                     (
                         ReleaseNameReply::Released,
@@ -250,7 +251,7 @@ impl NameRegistry {
                     for (i, waiting) in entry.waiting_list.iter().enumerate() {
                         if *waiting.unique_name == owner {
                             entry.waiting_list.remove(i);
-                            self.index(&owner, &name);
+                            self.remove_name_of(&owner, &name);
 
                             return (ReleaseNameReply::Released, None);
                         }
@@ -263,26 +264,46 @@ impl NameRegistry {
         }
     }
 
+    /// Release all of the names that `owner` owns or queues for, and return those that changed
+    /// owners.
+    ///
+    /// This also forgets the most names that `owner` had at a time.
     pub fn release_all(&mut self, owner: UniqueName<'_>) -> Vec<NameOwnerChanged> {
-        // Find all names registered and queued by the given owner. The list is cloned because
-        // releasing the names changes it.
-        let names = self.names_of(owner.as_str()).to_vec();
-        // Now release our claim or waiting list tickets from all these names.
-        let mut all_changed = vec![];
-        for name in names {
-            let (_, changed) = self.release_name(name.inner().clone(), owner.clone());
-            if let Some(changed) = changed {
-                all_changed.push(changed);
-            }
-        }
+        let changes = self.release_some(&owner, usize::MAX);
         self.owned.remove(owner.as_str());
 
-        all_changed
+        changes
+    }
+
+    /// Release up to `max_names` names that `owner` owns or queues for, and return those that
+    /// changed owners.
+    ///
+    /// The registry still tells the most names that `owner` had at a time, even once none are left.
+    /// [`NameRegistry::release_all`] has it forget that.
+    pub fn release_some(
+        &mut self,
+        owner: &UniqueName<'_>,
+        max_names: usize,
+    ) -> Vec<NameOwnerChanged> {
+        // The names are cloned because releasing them changes the set.
+        let names: Vec<_> = self
+            .names_of(owner.as_str())
+            .iter()
+            .take(max_names)
+            .cloned()
+            .collect();
+
+        names
+            .into_iter()
+            .filter_map(|name| self.release_name(name.into_inner(), owner.clone()).1)
+            .collect()
     }
 
     /// The well-known names that `peer` owns or queues for: what the policy knows it by.
-    pub fn names_of(&self, peer: &str) -> &[OwnedWellKnownName] {
-        self.names_of.get(peer).map_or(&[], Vec::as_slice)
+    pub fn names_of(&self, peer: &str) -> &BTreeSet<OwnedWellKnownName> {
+        static NONE: BTreeSet<OwnedWellKnownName> = BTreeSet::new();
+
+        self.names_of.get(peer).unwrap_or(&NONE)
     }
 
     /// The unique name of the owner of `name`, if it has one.
@@ -314,7 +335,7 @@ impl NameRegistry {
         self.names.insert(name.clone(), entry);
         self.note_gained(&owner_name);
         for peer in &peers {
-            self.index(peer, &name);
+            self.add_name_of(peer, &name);
         }
     }
 
@@ -356,40 +377,26 @@ impl NameRegistry {
         }
     }
 
-    /// Note whether `peer` owns or queues for `name`, as that may have changed.
+    /// Note that `peer` owns or queues for `name`.
     ///
-    /// Only `name` is looked at, as the other names of `peer` did not change. The entry of the bus
-    /// itself is left as [`NameRegistry::default`] made it: the bus has its name without it being
-    /// in `names`, and asks for no other.
-    fn index(&mut self, peer: &UniqueName<'_>, name: &WellKnownName<'_>) {
+    /// The entry of the bus itself is left as [`NameRegistry::default`] made it: the bus has its
+    /// name without it being in `names`, and asks for no other.
+    fn add_name_of(&mut self, peer: &UniqueName<'_>, name: &WellKnownName<'_>) {
         if peer == fdo::BUS_NAME {
             return;
         }
-        let has = self.names.get(name.as_str()).is_some_and(|entry| {
-            *entry.owner.unique_name == *peer
-                || entry
-                    .waiting_list
-                    .iter()
-                    .any(|waiting| *waiting.unique_name == *peer)
-        });
-        let Some(names) = self.names_of.get_mut(peer.as_str()) else {
-            if has {
-                let names = vec![name.to_owned().into()];
-                self.names_of.insert(peer.to_owned().into(), names);
-            }
+        let names = self.names_of.entry(peer.to_owned().into()).or_default();
+        names.insert(name.to_owned().into());
+    }
 
+    /// Note that `peer` neither owns nor queues for `name` any more.
+    fn remove_name_of(&mut self, peer: &UniqueName<'_>, name: &WellKnownName<'_>) {
+        let Some(names) = self.names_of.get_mut(peer.as_str()) else {
             return;
         };
-        let noted = names.iter().position(|noted| noted == name);
-        match (has, noted) {
-            (true, None) => names.push(name.to_owned().into()),
-            (false, Some(i)) => {
-                names.swap_remove(i);
-                if names.is_empty() {
-                    self.names_of.remove(peer.as_str());
-                }
-            }
-            (true, Some(_)) | (false, None) => (),
+        names.remove(name.as_str());
+        if names.is_empty() {
+            self.names_of.remove(peer.as_str());
         }
     }
 }

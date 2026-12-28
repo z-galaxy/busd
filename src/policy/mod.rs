@@ -101,7 +101,11 @@
 //! - The deprecated `at_console` context is not supported; dbus-broker still supports it.
 //! - The names of users and groups are resolved from `/etc/passwd` and `/etc/group` alone.
 
-use std::{collections::HashMap, fmt, rc::Rc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    rc::Rc,
+};
 
 use zbus::{message::Type, names::OwnedWellKnownName};
 
@@ -298,7 +302,7 @@ impl PeerPolicy {
     }
 
     /// Whether the peer may send the message of `facts` to a peer that has `names`.
-    pub fn may_send(&self, facts: &Facts<'_>, names: &[OwnedWellKnownName]) -> bool {
+    pub fn may_send(&self, facts: &Facts<'_>, names: &BTreeSet<OwnedWellKnownName>) -> bool {
         if let Some(verdict) = self.sends {
             return verdict;
         }
@@ -312,7 +316,7 @@ impl PeerPolicy {
     }
 
     /// Whether the peer may receive the message of `facts` from a peer that has `names`.
-    pub fn may_receive(&self, facts: &Facts<'_>, names: &[OwnedWellKnownName]) -> bool {
+    pub fn may_receive(&self, facts: &Facts<'_>, names: &BTreeSet<OwnedWellKnownName>) -> bool {
         if let Some(verdict) = self.receives {
             return verdict;
         }
@@ -647,7 +651,12 @@ impl MessageRules {
 
     /// Make `best` the verdict of the highest-ranking rule that matches `facts` and one of
     /// `names`, the names of the other party, if it outranks `best`.
-    fn find(&self, facts: &Facts<'_>, names: &[OwnedWellKnownName], best: &mut Option<Verdict>) {
+    fn find(
+        &self,
+        facts: &Facts<'_>,
+        names: &BTreeSet<OwnedWellKnownName>,
+        best: &mut Option<Verdict>,
+    ) {
         find_first(&self.anyone, facts, best);
         for name in names {
             if let Some(rules) = self.exact.get(name.as_str()) {
