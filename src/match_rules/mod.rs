@@ -8,7 +8,6 @@ use zbus::{
 };
 
 use crate::{
-    fdo,
     name_registry::NameRegistry,
     user::{Charge, Resources, User},
 };
@@ -79,12 +78,9 @@ impl MatchRules {
                 Ok(false)
             }
             Entry::Vacant(entry) => {
-                let charge = user
-                    .charge(user, Self::RESOURCES)
-                    .ok_or_else(fdo::quota_exceeded)?;
                 entry.insert(Added {
                     times: 1,
-                    _charge: charge,
+                    _charge: user.charge(user, Self::RESOURCES)?,
                 });
 
                 Ok(true)

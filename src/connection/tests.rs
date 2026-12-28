@@ -36,7 +36,7 @@ use {
 use super::*;
 use crate::{
     testing::{unread, within},
-    user::Users,
+    user::{Resource, Users},
 };
 
 // The reads.
@@ -695,10 +695,10 @@ fn long_messages_count_for_their_user() {
         for _ in 0..2 {
             send_raw(&client, &bytes[..5_000], &[]);
             assert!(poll_once(&mut reader).await.is_pending());
-            assert!(user.charge(&user, Resources::bytes(1)).is_none());
+            assert!(user.charge(&user, Resources::bytes(1)).is_err());
             send_raw(&client, &bytes[5_000..], &[]);
             assert_eq!(next(&mut reader).await.data().bytes(), with_sender);
-            assert!(user.charge(&user, Resources::bytes(1)).is_some());
+            assert!(user.charge(&user, Resources::bytes(1)).is_ok());
         }
 
         let _byte = user.charge(&user, Resources::bytes(1)).unwrap();
@@ -725,10 +725,10 @@ fn waiting_fds_count_for_their_user() {
         for _ in 0..2 {
             send_raw(&client, start, &[theirs.as_fd(); 2]);
             assert!(poll_once(&mut reader).await.is_pending());
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, Resources::fds(1)).is_err());
             send_raw(&client, rest, &[]);
             assert_eq!(next(&mut reader).await.data().fds().len(), 2);
-            assert!(user.charge(&user, Resources::fds(1)).is_some());
+            assert!(user.charge(&user, Resources::fds(1)).is_ok());
         }
 
         // One read brings a message with a file descriptor, and the start of another one along with
@@ -740,11 +740,11 @@ fn waiting_fds_count_for_their_user() {
         assert_eq!(next(&mut reader).await.data().fds().len(), 1);
         {
             let _fd = user.charge(&user, Resources::fds(1)).unwrap();
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, Resources::fds(1)).is_err());
         }
         send_raw(&client, last, &[]);
         assert_eq!(next(&mut reader).await.data().fds().len(), 1);
-        assert!(user.charge(&user, Resources::fds(2)).is_some());
+        assert!(user.charge(&user, Resources::fds(2)).is_ok());
 
         let _fd = user.charge(&user, Resources::fds(1)).unwrap();
         send_raw(&client, start, &[theirs.as_fd(); 2]);
@@ -1150,7 +1150,8 @@ fn messages_count_for_the_user_of_the_client() {
         let connection = connection_of(bus, &user);
 
         send(&connection, slice::from_ref(&msg));
-        assert_eq!(connection.queue(&msg, &user), Err(Refusal::QuotaExceeded));
+        let refusal = out_of(&user, Resource::Bytes);
+        assert_eq!(connection.queue(&msg, &user), Err(refusal));
         read_fill(&client, filled).await;
         let read = read_exact(&client, msg.data().len()).await;
         assert_eq!(read, msg.data().bytes());
@@ -1173,7 +1174,8 @@ fn read_messages_make_room_at_once() {
         let user = user_with_room_for(1, &msg);
         let (mut reader, connection) = halves_of(bus, &user);
         send(&connection, slice::from_ref(&msg));
-        assert_eq!(connection.queue(&msg, &user), Err(Refusal::QuotaExceeded));
+        let refusal = out_of(&user, Resource::Bytes);
+        assert_eq!(connection.queue(&msg, &user), Err(refusal));
 
         // The task has no turn, as nothing awaits here.
         read_fill_now(&client, filled);
@@ -1211,12 +1213,13 @@ fn fds_count_until_the_client_reads_them() {
             }
             assert_eq!(connection.unwritten_len(), after.data().len());
             let bytes = Resources::bytes(resources(&with_fds).num_bytes);
-            assert!(user.charge(&user, bytes).is_some());
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, bytes).is_ok());
+            let refusal = out_of(&user, Resource::Fds);
+            assert_eq!(connection.queue(&with_fds, &user), Err(refusal));
 
             assert_eq!(next(&mut client).await.data().fds().len(), 2);
             assert_eq!(next(&mut client).await.data().bytes(), after.data().bytes());
-            assert!(user.charge(&user, Resources::fds(2)).is_some());
+            assert!(user.charge(&user, Resources::fds(2)).is_ok());
         }
     });
 }
@@ -1310,7 +1313,7 @@ fn closed_connection_with_unread_fds() {
                     yield_now().await;
                 }
                 assert_eq!(connection.strong_count(), 1);
-                assert!(user.charge(&user, Resources::fds(1)).is_none());
+                assert!(user.charge(&user, Resources::fds(1)).is_err());
 
                 if reads {
                     let read = within(read_to_end(&client)).await;
@@ -1326,7 +1329,7 @@ fn closed_connection_with_unread_fds() {
                 .await;
                 // Nothing counts for the user any more.
                 let all = Resources::fds(Connection::RESOURCES.num_fds + 2);
-                assert!(user.charge(&user, all).is_some());
+                assert!(user.charge(&user, all).is_ok());
             });
         }
     }
@@ -1346,7 +1349,8 @@ fn messages_count_on_behalf_of_their_sender() {
         let connection = connection_of(bus, &user);
 
         assert_eq!(connection.queue(&msg, &sender), Ok(()));
-        assert_eq!(connection.queue(&msg, &sender), Err(Refusal::QuotaExceeded));
+        let refusal = out_of(&user, Resource::Bytes);
+        assert_eq!(connection.queue(&msg, &sender), Err(refusal));
         assert_eq!(connection.queue(&msg, &user), Ok(()));
     });
 }
@@ -1482,7 +1486,7 @@ fn client_that_goes_with_messages_left() {
             }
         })
         .await;
-        assert!(user.charge(&user, Resources::MAX_PER_USER).is_some());
+        assert!(user.charge(&user, Resources::MAX_PER_USER).is_ok());
     });
 }
 
@@ -2191,8 +2195,8 @@ mod linux {
                 }
 
                 for _ in 0..3 {
-                    assert!(user.charge(&user, Resources::bytes(1)).is_some());
-                    assert!(user.charge(&user, Resources::bytes(2)).is_none());
+                    assert!(user.charge(&user, Resources::bytes(1)).is_ok());
+                    assert!(user.charge(&user, Resources::bytes(2)).is_err());
                     let unread = reader.into_unread();
                     assert_eq!(unread.bytes, bytes[..num_read]);
                     reader = Reader::taken_over(bus.clone(), Outgoing::new(), user.clone(), unread)
@@ -2203,7 +2207,7 @@ mod linux {
                 send_raw(&client, &bytes[num_read..], &[]);
                 let expected = sender::add_sender(bytes, &name()).unwrap();
                 assert_eq!(next(&mut reader).await.data().bytes(), expected);
-                assert!(user.charge(&user, Resources::bytes(2)).is_some());
+                assert!(user.charge(&user, Resources::bytes(2)).is_ok());
             }
         });
     }
@@ -2225,10 +2229,10 @@ mod linux {
             };
             let mut reader = Reader::taken_over(bus, Outgoing::new(), user.clone(), start);
 
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, Resources::fds(1)).is_err());
             send_raw(&client, rest, &[]);
             assert_eq!(next(&mut reader).await.data().fds().len(), 2);
-            assert!(user.charge(&user, Resources::fds(1)).is_some());
+            assert!(user.charge(&user, Resources::fds(1)).is_ok());
         });
     }
 
@@ -2458,6 +2462,15 @@ fn user_with_room_for(num_msgs: usize, msg: &Message) -> User {
     }
 
     Users::new(max).user(uid())
+}
+
+/// The refusal to keep a message for a client of `user` because the bus keeps as many `resource`
+/// for the user as it may.
+fn out_of(user: &User, resource: Resource) -> Refusal {
+    Refusal::QuotaExceeded(QuotaExceeded {
+        uid: user.uid(),
+        resource,
+    })
 }
 
 /// The charge of a connection of [`user`].

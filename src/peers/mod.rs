@@ -4,7 +4,7 @@ use std::{
     rc::{self, Rc},
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use zbus::{fdo::ConnectionCredentials, names::UniqueName, Message, OwnedGuid};
 #[cfg(target_os = "linux")]
 use zruntime::Event;
@@ -218,9 +218,7 @@ impl Peers {
         uid: u32,
     ) -> Result<()> {
         let user = self.users().user(uid);
-        let charge = user
-            .charge(&user, Connection::RESOURCES)
-            .ok_or_else(|| anyhow!("the bus keeps as much for the user {uid} as it may"))?;
+        let charge = user.charge(&user, Connection::RESOURCES)?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow

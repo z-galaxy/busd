@@ -427,8 +427,8 @@ fn unwritten_messages_count_for_their_sender_in_the_next_instance() {
                 ..Resources::MAX_PER_USER
             });
             let _taken_over = Connection::taken_over(handover, name(), &user).unwrap();
-            assert!(user.charge(&sender, Resources::bytes(1)).is_none());
-            assert!(user.charge(&user, Resources::bytes(1)).is_some());
+            assert!(user.charge(&sender, Resources::bytes(1)).is_err());
+            assert!(user.charge(&user, Resources::bytes(1)).is_ok());
         }
     });
 }
@@ -522,11 +522,11 @@ fn partly_read_messages_count_in_the_next_instance() {
         };
         let user = Users::new(max).user(uid());
         let (mut reader, _connection) = Connection::taken_over(handover, name(), &user).unwrap();
-        assert!(user.charge(&user, Resources::bytes(1)).is_none());
+        assert!(user.charge(&user, Resources::bytes(1)).is_err());
 
         send_raw(&client, rest, &[]);
         assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
-        assert!(user.charge(&user, Resources::bytes(1)).is_some());
+        assert!(user.charge(&user, Resources::bytes(1)).is_ok());
     });
 }
 
@@ -731,7 +731,7 @@ fn fds_in_flight_are_handed_over() {
             connection.queue(&first, &sender).unwrap();
             connection.queue(&last, &user).unwrap();
             connection.flush();
-            assert_eq!(user.charge(&sender, first_bytes).is_none(), partly);
+            assert_eq!(user.charge(&sender, first_bytes).is_err(), partly);
 
             let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
             let undelivered = &handover.undelivered;
@@ -743,15 +743,15 @@ fn fds_in_flight_are_handed_over() {
             let connection = Rc::new(connection);
             connection.flush();
             assert_eq!(connection.unwritten_len(), unwritten);
-            assert!(user.charge(&user, Resources::fds(7)).is_none());
-            assert!(user.charge(&sender, Resources::fds(1)).is_none());
-            assert_eq!(user.charge(&sender, first_bytes).is_none(), partly);
+            assert!(user.charge(&user, Resources::fds(7)).is_err());
+            assert!(user.charge(&sender, Resources::fds(1)).is_err());
+            assert_eq!(user.charge(&sender, first_bytes).is_err(), partly);
 
             let mut client = reader_of(Rc::new(client));
             for msg in [&first, &last] {
                 assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
             }
-            assert!(user.charge(&user, Resources::fds(8)).is_some());
+            assert!(user.charge(&user, Resources::fds(8)).is_ok());
         }
     });
 }

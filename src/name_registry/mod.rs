@@ -100,14 +100,11 @@ impl NameOwner {
     ///
     /// Fails if the bus keeps as much for `user` as it may.
     fn new(unique_name: OwnedUniqueName, flags: RequestNameFlags, user: &User) -> Result<Self> {
-        let charge = user
-            .charge(user, Self::RESOURCES)
-            .ok_or_else(fdo::quota_exceeded)?;
         let mut owner = Self {
             unique_name,
             allow_replacement: false,
             do_not_queue: false,
-            _charge: charge,
+            _charge: user.charge(user, Self::RESOURCES)?,
         };
         owner.set_flags(flags);
 

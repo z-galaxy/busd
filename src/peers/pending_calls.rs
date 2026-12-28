@@ -10,7 +10,7 @@ use foldhash::fast::RandomState;
 use crate::{
     capacity,
     peer::Peer,
-    user::{Charge, Resources},
+    user::{Charge, QuotaExceeded, Resources},
 };
 
 /// The method calls that wait for replies.
@@ -58,11 +58,7 @@ impl PendingCalls {
         let Entry::Vacant(record) = self.calls_of(call.callee).received.entry(call) else {
             return Err(Refusal::SerialPending);
         };
-        let charge = callee
-            .user()
-            .charge(caller.user(), Self::RESOURCES)
-            .ok_or(Refusal::QuotaExceeded)?;
-        record.insert(charge);
+        record.insert(callee.user().charge(caller.user(), Self::RESOURCES)?);
         self.add_made(call);
 
         Ok(call)
@@ -184,7 +180,13 @@ pub(super) enum Refusal {
     SerialPending,
     /// The bus keeps as much for the user of the callee, on behalf of that of the caller, as it
     /// may already.
-    QuotaExceeded,
+    QuotaExceeded(QuotaExceeded),
+}
+
+impl From<QuotaExceeded> for Refusal {
+    fn from(error: QuotaExceeded) -> Self {
+        Self::QuotaExceeded(error)
+    }
 }
 
 #[cfg(test)]

@@ -685,7 +685,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
             })
             .await;
             let user = peers.users().user(uid);
-            assert!(user.charge(&user, connection).is_none());
+            assert!(user.charge(&user, connection).is_err());
             peers.pause(Duration::from_millis(100)).await.unwrap();
             // A bus that still had the client would answer this, and keep the connection.
             let (answer, ended) = unblock(move || {
@@ -713,7 +713,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
         added.unwrap();
         let user = peers.users().user(uid);
         assert!(
-            user.charge(&user, connection).is_some(),
+            user.charge(&user, connection).is_ok(),
             "the client is still charged to its user"
         );
     });

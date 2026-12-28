@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use zbus::{
+    fdo::Error,
     message::{Flags, Header, Type},
     names::{BusName, OwnedUniqueName},
     Message,
@@ -19,7 +20,9 @@ use crate::{
     name_registry::NameRegistry,
     peer::{Monitor, Peer, BUS_ID},
     policy::{self, PeerPolicy},
-    trace, warn,
+    trace,
+    user::QuotaExceeded,
+    warn,
 };
 
 impl Peers {
@@ -77,13 +80,7 @@ impl Peers {
         self.inner.itself.calls.queue(&to_bus).await;
         let errors = rejected
             .into_iter()
-            .map(|(msg, rejection)| {
-                let (name, description) = rejection.error();
-
-                Message::error(&msg.header(), name)
-                    .sender(fdo::BUS_NAME)
-                    .build(&description)
-            })
+            .map(|(msg, rejection)| fdo::error(&msg.header(), &rejection.into()))
             .collect::<zbus::Result<Vec<_>>>()?;
         self.send_from_bus(&errors);
 
@@ -128,7 +125,7 @@ pub(super) enum Rejection {
     /// may: see [`User::charge`].
     ///
     /// [`User::charge`]: crate::user::User::charge
-    QuotaExceeded,
+    QuotaExceeded(QuotaExceeded),
     /// No peer has the destination, and no service can be started for it.
     ServiceUnknown,
     /// No peer has the destination, and the call asks for no service to be started for it.
@@ -141,38 +138,29 @@ pub(super) enum Rejection {
     SendDenied,
 }
 
-impl Rejection {
-    /// The name of the error, and its description, as dbus-broker has them.
-    fn error(self) -> (&'static str, &'static str) {
-        match self {
-            Self::SerialPending => (
-                "org.freedesktop.DBus.Error.AccessDenied",
-                "Pending reply with that serial already exists",
-            ),
-            Self::QuotaExceeded => (
-                "org.freedesktop.DBus.Error.LimitsExceeded",
-                fdo::QUOTA_EXCEEDED,
-            ),
-            Self::ServiceUnknown => (
-                "org.freedesktop.DBus.Error.ServiceUnknown",
-                "The name is not activatable",
-            ),
-            Self::NameHasNoOwner => (
-                "org.freedesktop.DBus.Error.NameHasNoOwner",
-                "Destination does not exist",
-            ),
-            Self::UnexpectedFds => (
-                "org.freedesktop.DBus.Error.Failed",
-                "Peer does not support file descriptor passing.",
-            ),
-            Self::ReceiveDenied => (
-                "org.freedesktop.DBus.Error.AccessDenied",
-                "Receiver is not authorized to receive message",
-            ),
-            Self::SendDenied => (
-                "org.freedesktop.DBus.Error.AccessDenied",
-                "Sender is not authorized to send message",
-            ),
+/// The error of the bus, with the name and the description that dbus-broker gives it.
+impl From<Rejection> for Error {
+    fn from(rejection: Rejection) -> Self {
+        match rejection {
+            Rejection::SerialPending => {
+                Self::AccessDenied("Pending reply with that serial already exists".to_string())
+            }
+            Rejection::QuotaExceeded(error) => error.into(),
+            Rejection::ServiceUnknown => {
+                Self::ServiceUnknown("The name is not activatable".to_string())
+            }
+            Rejection::NameHasNoOwner => {
+                Self::NameHasNoOwner("Destination does not exist".to_string())
+            }
+            Rejection::UnexpectedFds => {
+                Self::Failed("Peer does not support file descriptor passing.".to_string())
+            }
+            Rejection::ReceiveDenied => {
+                Self::AccessDenied("Receiver is not authorized to receive message".to_string())
+            }
+            Rejection::SendDenied => {
+                Self::AccessDenied("Sender is not authorized to send message".to_string())
+            }
         }
     }
 }
@@ -181,7 +169,7 @@ impl From<pending_calls::Refusal> for Rejection {
     fn from(refusal: pending_calls::Refusal) -> Self {
         match refusal {
             pending_calls::Refusal::SerialPending => Self::SerialPending,
-            pending_calls::Refusal::QuotaExceeded => Self::QuotaExceeded,
+            pending_calls::Refusal::QuotaExceeded(error) => Self::QuotaExceeded(error),
         }
     }
 }
@@ -190,7 +178,7 @@ impl From<connection::Refusal> for Rejection {
     fn from(refusal: connection::Refusal) -> Self {
         match refusal {
             connection::Refusal::UnexpectedFds => Self::UnexpectedFds,
-            connection::Refusal::QuotaExceeded => Self::QuotaExceeded,
+            connection::Refusal::QuotaExceeded(error) => Self::QuotaExceeded(error),
         }
     }
 }

@@ -582,15 +582,9 @@ impl Reader {
     fn charge(&self, amounts: Resources) -> io::Result<Charge> {
         self.write_outgoing();
 
-        self.user.charge(&self.user, amounts).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::QuotaExceeded,
-                format!(
-                    "the bus keeps as much for the user {} as it may",
-                    self.user.uid()
-                ),
-            )
-        })
+        self.user
+            .charge(&self.user, amounts)
+            .map_err(|e| io::Error::new(io::ErrorKind::QuotaExceeded, e))
     }
 
     /// Write what is left to write to the client, as far as the client's socket takes it at once.

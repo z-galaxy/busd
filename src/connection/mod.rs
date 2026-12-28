@@ -32,7 +32,7 @@ use zruntime::{net::unix::UnixStream, spawn_local, yield_now, Local, Task};
 
 use crate::{
     debug, runtime,
-    user::{Charge, Resources, User},
+    user::{Charge, QuotaExceeded, Resources, User},
     warn,
 };
 use write::{refuses_fds, Chunk, Outgoing};
@@ -225,7 +225,7 @@ impl Connection {
         if outgoing.disconnecting {
             return Ok(());
         }
-        let charge = charge.ok_or(Refusal::QuotaExceeded)?;
+        let charge = charge?;
         outgoing.chunks.push_back((chunk, charge));
 
         Ok(())
@@ -443,7 +443,13 @@ pub enum Refusal {
     UnexpectedFds,
     /// The bus keeps as much for the client's user, on behalf of the user of the sender, as it
     /// may.
-    QuotaExceeded,
+    QuotaExceeded(QuotaExceeded),
+}
+
+impl From<QuotaExceeded> for Refusal {
+    fn from(error: QuotaExceeded) -> Self {
+        Self::QuotaExceeded(error)
+    }
 }
 
 #[cfg(test)]

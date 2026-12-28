@@ -67,7 +67,7 @@ impl Outbox {
     pub(super) fn queue_own(&self, client: &Client, msg: &Message) {
         match self.queue(client, msg, client.user()) {
             Ok(()) | Err(Refusal::UnexpectedFds) => (),
-            Err(Refusal::QuotaExceeded) => {
+            Err(Refusal::QuotaExceeded(_)) => {
                 warn!(
                     "Disconnecting `{}`, as the bus can't keep {msg:?} for it",
                     client.unique_name()
