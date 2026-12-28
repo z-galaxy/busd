@@ -19,7 +19,8 @@ use crate::warn;
 ///   client has yet to read, to the same user: see [`Connection::queue`];
 /// - each match rule of the client, to the same user: see [`MatchRules`];
 /// - each name that the client owns or queues for, to the same user: see [`NameOwner`];
-/// - each call that waits for its reply, as an object of the user of the callee.
+/// - each call that waits for its reply, to the user of the callee, on behalf of that of the
+///   caller.
 ///
 /// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
 /// [`Reader`]: crate::connection::Reader
@@ -225,11 +226,6 @@ impl Resources {
         num_fds: 0,
         num_match_rules: 0,
         num_objects: 0,
-    };
-    /// One object, and nothing else.
-    pub const OBJECT: Self = Self {
-        num_objects: 1,
-        ..Self::NONE
     };
     /// How much the bus keeps for each user at most, by default. The amounts are those of
     /// dbus-broker.
@@ -513,7 +509,7 @@ mod tests {
         // An object that another instance of the bus handed over counts, as any other, beyond the
         // share of `other`.
         {
-            let taken_over = user.charge_taken_over(other.uid(), Resources::OBJECT);
+            let taken_over = user.charge_taken_over(other.uid(), objects(1));
             assert_eq!(taken_over.actor(), 2);
             assert_eq!(shares(&user), [(1, 1), (2, 1)]);
         }
@@ -697,7 +693,7 @@ mod tests {
 
     /// Charge an object to `user` on behalf of `actor`, if it may have one more.
     fn charge(user: &User, actor: &User) -> Option<Charge> {
-        user.charge(actor, Resources::OBJECT)
+        user.charge(actor, objects(1))
     }
 
     /// How many objects the bus keeps for `user` on behalf of each user, by uid, which come to all

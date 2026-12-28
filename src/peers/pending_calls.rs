@@ -22,10 +22,10 @@ use crate::{
 /// which a caller that tells replies apart by their serial alone would take it for. The records
 /// also let the bus answer the calls that wait on a peer that goes, with an error.
 ///
-/// Each record is an object that the bus keeps for the user of the callee, on behalf of the user of
-/// the caller, as with dbus-broker, for as long as it is kept, so that a caller can't have the bus
-/// keep records without end, of calls to a peer that never answers. The bus keeps no records of
-/// the calls to itself, which it answers itself, as they come in, as dbus-broker keeps none.
+/// As in dbus-broker, each record is charged to the user of the callee, on behalf of the user of
+/// the caller, for as long as it is kept. So a caller can't have the bus keep records without end,
+/// of calls to a peer that never answers. The bus keeps no records of the calls to itself, which it
+/// answers itself, as they come in, as dbus-broker keeps none.
 ///
 /// The caller and the callee of each call are both peers. Once a peer went, or became a monitor,
 /// the bus removes the records of the peer, a few at a time.
@@ -46,8 +46,8 @@ impl PendingCalls {
     /// # Errors
     ///
     /// Fails if a call of `caller` to `callee` with the same serial waits already. Otherwise, it
-    /// fails if the user of `caller` has as many of the objects of the user of `callee` as it may.
-    /// dbus-broker looks at the two in this order too.
+    /// fails if the bus keeps as much for the user of `callee`, on behalf of that of `caller`, as
+    /// it may. dbus-broker looks at the two in this order too.
     pub(super) fn add(
         &mut self,
         caller: &Peer,
@@ -60,7 +60,7 @@ impl PendingCalls {
         };
         let charge = callee
             .user()
-            .charge(caller.user(), Resources::OBJECT)
+            .charge(caller.user(), Self::RESOURCES)
             .ok_or(Refusal::QuotaExceeded)?;
         record.insert(charge);
         self.add_made(call);
@@ -76,7 +76,7 @@ impl PendingCalls {
     pub(super) fn take_over(&mut self, caller: &Peer, callee: &Peer, serial: NonZeroU32) {
         let charge = callee
             .user()
-            .charge_taken_over(caller.uid(), Resources::OBJECT);
+            .charge_taken_over(caller.uid(), Self::RESOURCES);
         let call = PendingCall::new(caller, callee, serial);
         self.calls_of(call.callee).received.insert(call, charge);
         self.add_made(call);
@@ -124,6 +124,13 @@ impl PendingCalls {
     fn calls_of(&mut self, id: usize) -> &mut CallsOfPeer {
         self.0.entry(id).or_default()
     }
+
+    /// What the bus keeps for each call: an object, and about as much memory as this.
+    const RESOURCES: Resources = Resources {
+        num_bytes: 256,
+        num_objects: 1,
+        ..Resources::NONE
+    };
 }
 
 /// The calls of a peer that wait for their replies.
@@ -175,8 +182,8 @@ impl PendingCall {
 pub(super) enum Refusal {
     /// A call of the same caller with the same serial waits on the callee already.
     SerialPending,
-    /// The user of the caller has as many of the objects of the user of the callee as it may
-    /// already.
+    /// The bus keeps as much for the user of the callee, on behalf of that of the caller, as it
+    /// may already.
     QuotaExceeded,
 }
 
@@ -247,7 +254,7 @@ mod tests {
         let user = Users::new(Resources::MAX_PER_USER).user(1);
         let mut pending = PendingCalls::default();
         for call in calls {
-            let charge = user.charge(&user, Resources::OBJECT).unwrap();
+            let charge = user.charge(&user, PendingCalls::RESOURCES).unwrap();
             pending.calls_of(call.callee).received.insert(*call, charge);
             pending.add_made(*call);
         }

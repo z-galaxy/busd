@@ -1,7 +1,7 @@
 //! The limits on what the bus keeps for each user.
 #![cfg(feature = "testing")]
 
-use std::{collections::HashSet, fs::File, num::NonZeroUsize, os::fd::AsFd, slice};
+use std::{collections::HashSet, fs::File, num::NonZeroUsize, os::fd::AsFd, pin::pin, slice};
 
 use anyhow::{ensure, Context};
 use busd::{
@@ -12,7 +12,10 @@ use busd::{
     },
     user::Resources,
 };
-use futures_util::StreamExt;
+use futures_util::{
+    future::{select, Either},
+    StreamExt,
+};
 use ntest::timeout;
 use tracing::instrument;
 use zbus::{
@@ -177,6 +180,21 @@ fn names() {
         ..Resources::MAX_PER_USER
     };
     busd::testing::block_on(with_max_per_user(max, names_));
+}
+
+/// The bus refuses calls once those that wait for replies take as much memory as it may keep for
+/// the user of the callee, even if the callee reads all of them.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn waiting_calls() {
+    init_tracing();
+
+    let max = Resources {
+        num_bytes: 64 * 1024,
+        ..Resources::MAX_PER_USER
+    };
+    busd::testing::block_on(with_max_per_user(max, waiting_calls_));
 }
 
 async fn connections_(bus: TestBus) -> anyhow::Result<()> {
@@ -485,6 +503,50 @@ async fn names_(bus: TestBus) -> anyhow::Result<()> {
     first.request_name(b, flags).await?;
 
     Ok(())
+}
+
+async fn waiting_calls_(bus: TestBus) -> anyhow::Result<()> {
+    let caller = bus.connect().await?;
+    let mut answers = MessageStream::from(&caller);
+    let callee = bus.connect().await?;
+    let mut calls = MessageStream::from(&callee);
+
+    let mut num_waiting = 0;
+    let refused = loop {
+        let call = Message::method_call(PATH, "Call")
+            .destination(callee.unique_name().unwrap())
+            .interface(INTERFACE)
+            .build(&())?;
+        caller.send(&call).await?;
+        // The callee gets the call, and never answers it, or the caller gets an error.
+        let taken = pin!(next_of_type(&mut calls, message::Type::MethodCall));
+        let refused = pin!(next_of_type(&mut answers, message::Type::Error));
+        match select(taken, refused).await {
+            Either::Left((call, _)) => call?,
+            Either::Right((error, _)) => break error?,
+        };
+        num_waiting += 1;
+        ensure!(num_waiting < 1024, "the bus kept all of the calls");
+    };
+    ensure!(num_waiting > 0, "the bus kept none of the calls");
+    let header = refused.header();
+    let error = header.error_name();
+    ensure!(
+        error.is_some_and(|error| error == "org.freedesktop.DBus.Error.LimitsExceeded"),
+        "the caller got {error:?}"
+    );
+
+    Ok(())
+}
+
+/// The next message of type `ty` in `messages`.
+async fn next_of_type(messages: &mut MessageStream, ty: message::Type) -> anyhow::Result<Message> {
+    loop {
+        let msg = messages.next().await.context("the stream ended")??;
+        if msg.message_type() == ty {
+            return Ok(msg);
+        }
+    }
 }
 
 /// A client of the user `uid(1)`, and the stream of the messages that it gets. The client reads
