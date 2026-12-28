@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use zbus::names::OwnedUniqueName;
-use zruntime::{Event, EventListener};
 #[cfg(target_os = "linux")]
-use zruntime::{Local, Task};
+use zruntime::{spawn_local, Local, Task};
+use zruntime::{Event, EventListener};
 
 use crate::{connection::Connection, match_rules::MatchRules, user::Charge};
 #[cfg(target_os = "linux")]
@@ -19,7 +19,6 @@ use super::Recipient;
 #[derive(Debug)]
 pub struct Client {
     connection: Rc<Connection>,
-    recipient: Recipient,
     id: usize,
     unique_name: OwnedUniqueName,
     match_rules: MatchRules,
@@ -45,10 +44,10 @@ impl Client {
         &self.connection
     }
 
-    /// The recipient through which the bus sends messages to the client. It stays the same when a
-    /// peer becomes a monitor.
-    pub fn recipient(&self) -> &Recipient {
-        &self.recipient
+    /// The recipient through which the bus sends messages to the client. It shares the connection
+    /// of the client, which stays the same when a peer becomes a monitor.
+    pub fn recipient(&self) -> Recipient {
+        Recipient::client(self.connection.clone())
     }
 
     /// The client's number. No other client that the bus ever has shares it, and it stays the
@@ -93,13 +92,20 @@ impl Client {
         self.notify_canceled();
     }
 
-    /// Write to the client what the previous instance of the bus left unwritten, if anything, in a
-    /// task of its own, as [`Recipient::flush`] does. The write stops when the bus pauses the
-    /// client to hand over in turn ([`Client::pause`]), whether the client is a peer or the monitor
-    /// that the peer became, or when the bus lets go of the client.
+    /// Start a task that writes what the previous instance of the bus left unwritten, if anything,
+    /// ahead of what the bus sends the client from now on.
+    ///
+    /// If the write fails or times out, the bus disconnects the client. The task goes on when a
+    /// peer becomes a monitor. It stops when the bus pauses the client ([`Client::pause`]) or drops
+    /// it. A pause leaves what the task didn't write for the next send to the client, or for the
+    /// hand-over of the connection.
     #[cfg(target_os = "linux")]
     pub(crate) fn flush(&mut self) {
-        self.flushing = self.recipient.flush();
+        if self.connection.unwritten_len() == 0 {
+            return;
+        }
+        let connection = self.connection.clone();
+        self.flushing = Some(spawn_local(async move { connection.flush().await }));
     }
 
     /// The reader of the client's messages, if the task that served the client gave it back when
@@ -122,21 +128,8 @@ impl Client {
     /// the next instance: the bus closes it, which disconnects the client.
     #[cfg(target_os = "linux")]
     pub(crate) fn hand_over(self) -> Option<Handover> {
-        let (connection, reader) = {
-            // The client's recipient shares the connection, and so does the task that writes what
-            // the previous instance left unwritten, while that task runs. Both go at the end of
-            // this scope.
-            let Self {
-                connection,
-                recipient: _recipient,
-                flushing: _flushing,
-                paused,
-                ..
-            } = self;
-
-            (connection, paused?)
-        };
-        let connection = match Rc::try_unwrap(connection) {
+        let reader = self.paused?;
+        let connection = match Rc::try_unwrap(self.connection) {
             Ok(connection) => connection,
             Err(connection) => {
                 warn!(
@@ -163,7 +156,6 @@ impl Client {
         charge: Charge,
     ) -> Self {
         Self {
-            recipient: Recipient::client(connection.clone()),
             unique_name: connection.unique_name().clone(),
             connection,
             id,

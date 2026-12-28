@@ -679,7 +679,7 @@ fn client_that_the_bus_disconnects_once_it_paused_is_left_out() {
                 .routing()
                 .peers
                 .get(name.as_str())
-                .map(|peer| peer.client().recipient().clone())
+                .map(|peer| peer.client().recipient())
                 .unwrap();
 
             // The receiver shut its end down, so the send to it fails.
@@ -721,7 +721,7 @@ fn client_whose_connection_is_still_held_is_disconnected() {
             .routing()
             .peers
             .get(name.as_str())
-            .map(|peer| peer.client().recipient().clone())
+            .map(|peer| peer.client().recipient())
             .unwrap();
 
         let (snapshot, clients) = peers.hand_over();

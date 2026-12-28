@@ -1,8 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
 use zbus::Message;
-#[cfg(target_os = "linux")]
-use zruntime::{spawn_local, Local, Task};
 
 use crate::{connection::Connection, fdo::Calls};
 
@@ -27,7 +25,7 @@ use crate::{connection::Connection, fdo::Calls};
 ///
 /// While the bus hands over to its next instance, it doesn't wait for room: the connection of the
 /// client keeps what the socket doesn't take, which goes on with the hand-over of the connection,
-/// and the next instance writes that to the client first, with `Recipient::flush`.
+/// and the next instance writes that to the client first, with `Client::flush`.
 #[derive(Debug, Clone)]
 pub struct Recipient(Kind);
 
@@ -59,39 +57,8 @@ impl Recipient {
         }
     }
 
-    /// Write what the connection of the client took to send and didn't write yet, such as what the
-    /// instance of the bus that handed the client over sent it and it didn't take, ahead of what
-    /// the bus sends the client after it, in a task of its own: none if nothing is left to write,
-    /// nor for the bus itself.
-    ///
-    /// A client that this fails to, or that doesn't take it within its time limit, gets
-    /// disconnected, as when a send to it fails, or times out. Dropping the task stops the write:
-    /// what it didn't write is left for the next send to the client to write first, or for the
-    /// hand-over of the connection to hand over.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn flush(&self) -> Option<Task<(), Local>> {
-        let Kind::Client(connection) = &self.0 else {
-            return None;
-        };
-        if connection.unwritten_len() == 0 {
-            return None;
-        }
-        let connection = connection.clone();
-
-        Some(spawn_local(async move { connection.flush().await }))
-    }
-
-    /// Whether the recipient can take the file descriptors of `msg`, if any. A client that didn't
-    /// negotiate passing them takes none, and the bus itself takes all.
-    pub fn takes(&self, msg: &Message) -> bool {
-        match &self.0 {
-            Kind::Client(connection) => connection.takes(msg),
-            Kind::Bus(_) => true,
-        }
-    }
-
-    /// Send `msgs`, whose file descriptors the recipient [`takes`](Self::takes), in order, in one
-    /// go: with as few writes as the socket takes.
+    /// Send `msgs`, whose file descriptors the recipient takes ([`Connection::takes`]), in order,
+    /// in one go: with as few writes as the socket takes.
     ///
     /// A client that a send to fails, or doesn't take the messages within its time limit, gets
     /// disconnected: the end of its connection has the bus remove it, along with its names.

@@ -56,7 +56,7 @@ impl PendingCalls {
         };
         let charge =
             Charge::new(users, callee.uid(), caller.uid()).ok_or(Refusal::QuotaExceeded)?;
-        if !callee.client().recipient().takes(call) {
+        if !callee.client().connection().takes(call) {
             return Err(Refusal::UnexpectedFds);
         }
         record.insert(charge);
