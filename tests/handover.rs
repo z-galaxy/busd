@@ -258,14 +258,13 @@ fn users_keep_their_objects() {
 
         // The two clients and the call are all of the objects that the next instance keeps for
         // their user, the user of the tests.
-        let mut next = Bus::take_over(bus.hand_over().await, None, SEND_TIMEOUT, Rc::default())
-            .await
-            .unwrap();
-        next.set_max_per_user(Resources {
+        let max = Resources {
             num_objects: 3,
             ..Resources::MAX_PER_USER
-        });
-        let bus = Running::new(next);
+        };
+        let handover = bus.hand_over().await;
+        let next = Bus::take_over(handover, None, SEND_TIMEOUT, Rc::default(), max);
+        let bus = Running::new(next.await.unwrap());
         let refused = connection::Builder::address(address.as_str()).build().await;
         assert!(refused.is_err(), "the bus took another client of the user");
 
@@ -314,9 +313,15 @@ fn policy_from_the_first_message() {
             .sleep(Duration::ZERO)
             .await;
         let policy = Rc::new(owns_no_name());
-        let bus = Bus::take_over(handover, None, SEND_TIMEOUT, policy)
-            .await
-            .unwrap();
+        let bus = Bus::take_over(
+            handover,
+            None,
+            SEND_TIMEOUT,
+            policy,
+            Resources::MAX_PER_USER,
+        )
+        .await
+        .unwrap();
         let (bus, _) = serve(bus);
 
         let refused = within(late).await.unwrap().map_err(fdo::Error::from);
@@ -718,9 +723,15 @@ fn bus_on_a_given_socket_hands_over() {
 
         let handover = bus.hand_over().await;
         assert!(handover.listener().is_none());
-        let bus = Bus::take_over(handover, Some(activator_copy), SEND_TIMEOUT, Rc::default())
-            .await
-            .unwrap();
+        let bus = Bus::take_over(
+            handover,
+            Some(activator_copy),
+            SEND_TIMEOUT,
+            Rc::default(),
+            Resources::MAX_PER_USER,
+        )
+        .await
+        .unwrap();
         let (bus, _) = serve(bus);
 
         let dbus = DBusProxy::new(&client).await.unwrap();
@@ -2032,9 +2043,15 @@ impl Running {
     /// Run the instance of the bus that takes over from the one that handed `handover` over, and
     /// gives each client `send_timeout` to take a message, those that it takes over included.
     async fn take_over_with(handover: Handover, send_timeout: Duration) -> Self {
-        let bus = Bus::take_over(handover, None, send_timeout, Rc::default()).await;
+        let bus = Bus::take_over(
+            handover,
+            None,
+            send_timeout,
+            Rc::default(),
+            Resources::MAX_PER_USER,
+        );
 
-        Self::new(bus.unwrap())
+        Self::new(bus.await.unwrap())
     }
 
     /// Stop the bus and clean up after it.

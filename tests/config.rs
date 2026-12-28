@@ -1,8 +1,8 @@
 use std::{path::PathBuf, str::FromStr};
 
 use busd::config::{
-    Access, BusType, Config, ConnectOperation, MessageMatch, MessageType, Name, NameOwnership,
-    Operation, Policy, ReceiveOperation, Rule, SendOperation,
+    Access, BusType, Config, ConnectOperation, Limits, MessageMatch, MessageType, Name,
+    NameOwnership, Operation, Policy, ReceiveOperation, Rule, SendOperation,
 };
 use zbus::Address;
 
@@ -118,6 +118,12 @@ fn config_read_file_session_conf_ok() {
                 Address::from_str("unix:path=/run/user/1000/bus").expect("should parse address")
             ),
             keep_umask: true,
+            limits: Limits {
+                max_connections_per_user: 100_000,
+                max_match_rules_per_connection: 50_000,
+                max_outgoing_bytes: 1_000_000_000,
+                max_outgoing_unix_fds: 250_000_000,
+            },
             policies: vec![Policy::DefaultContext(vec![
                 Rule {
                     access: Access::Allow,

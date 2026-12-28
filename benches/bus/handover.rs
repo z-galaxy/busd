@@ -20,6 +20,7 @@ use std::{
 use busd::{
     bus::{Bus, STORE_KEY},
     peer::SEND_TIMEOUT,
+    user::Resources,
 };
 use futures_util::future::{select, try_join_all, Either};
 use zbus::connection;
@@ -77,8 +78,14 @@ impl RestartingBus {
                     // activation.
                     Some(systemd) => {
                         let passed = Passed::new(systemd.passed(Vec::new()));
-                        Bus::for_systemd(passed, store.as_mut(), Some(&bus_address), Rc::default())
-                            .await
+                        Bus::for_systemd(
+                            passed,
+                            store.as_mut(),
+                            Some(&bus_address),
+                            Rc::default(),
+                            Resources::MAX_PER_USER,
+                        )
+                        .await
                     }
                 };
                 let mut bus = bus.expect("a bus");
@@ -170,9 +177,15 @@ impl Drop for RestartingBus {
 async fn restart_in_process(bus: Bus) -> Bus {
     let handover = bus.hand_over().await.expect("the bus hands over");
 
-    Bus::take_over(handover, None, SEND_TIMEOUT, Rc::default())
-        .await
-        .expect("the next instance takes over")
+    Bus::take_over(
+        handover,
+        None,
+        SEND_TIMEOUT,
+        Rc::default(),
+        Resources::MAX_PER_USER,
+    )
+    .await
+    .expect("the next instance takes over")
 }
 
 /// The next instance of `bus`, which hands its clients over through `store`, the store of
@@ -189,9 +202,15 @@ async fn restart_through(
         .expect("the bus hands over");
     let passed = Passed::new(systemd.passed(systemd.stored()));
     let mut store = systemd.store();
-    let bus = Bus::for_systemd(passed, Some(&mut store), Some(address), Rc::default())
-        .await
-        .expect("the next instance starts");
+    let bus = Bus::for_systemd(
+        passed,
+        Some(&mut store),
+        Some(address),
+        Rc::default(),
+        Resources::MAX_PER_USER,
+    )
+    .await
+    .expect("the next instance starts");
 
     (bus, store)
 }

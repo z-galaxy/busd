@@ -102,8 +102,8 @@ impl Bus {
     /// answers a call to a connection of a user beyond the maximum with a `LimitsExceeded` error.
     /// The calls of other users only get a share of the maximum: see [`User::charge`].
     ///
-    /// The maximum is [`Resources::MAX_PER_USER`] unless set otherwise, and applies to every user
-    /// at once.
+    /// The maximum is [`Resources::MAX_PER_USER`] unless set otherwise, or given to
+    /// `Bus::take_over`, and applies to every user at once.
     ///
     /// [`Users`]: crate::user::Users
     /// [`User::charge`]: crate::user::User::charge
@@ -121,15 +121,15 @@ impl Bus {
         self.peers.set_policy(policy);
     }
 
-    /// Have `ReloadConfig` set the policy of the configuration that `read` returns, as
-    /// [`Bus::set_policy`] does.
+    /// Have `ReloadConfig` set the policy and the limits of the configuration that `read` returns:
+    /// see [`Bus::set_policy`] and [`Bus::set_max_per_user`].
     ///
     /// `read` reads the configuration of the bus again, on a thread of its own, as that may block.
     /// On that thread, the bus also reads the ids of the users and groups that the policy may name.
     /// It goes on forwarding the messages of its peers meanwhile, but the calls to the bus itself
     /// wait for the reload, as the bus answers them one at a time. If `read` fails, so does the
-    /// call, and the bus goes on by the policy that it has. Until the bus is told how to read its
-    /// configuration again, it has nothing to reload, and the call fails.
+    /// call, and the bus goes on by the policy and the limits that it has. Until the bus is told
+    /// how to read its configuration again, it has nothing to reload, and the call fails.
     pub fn set_reload<F>(&mut self, read: F)
     where
         F: FnMut() -> Result<Config> + Send + 'static,

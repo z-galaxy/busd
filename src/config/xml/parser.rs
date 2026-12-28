@@ -18,11 +18,15 @@
 //!
 //! As dbus-broker does, busd ignores what the configuration doesn't take, with a warning: unknown
 //! or misplaced elements, along with all that they hold, misplaced text, unknown or invalid
-//! attributes, and policies and rules whose attributes don't say what they are about. An attribute
-//! that is ignored doesn't narrow its rule, which then means more than it says. The bus makes no
-//! use of `<auth>`, `<limit>` and the `log` of a rule, so busd skips them without checking what
-//! they say. It still fails on an `<apparmor>` or a `<selinux>`, which it doesn't support, on a
-//! `<type>` that it doesn't know, and on an `<include>` that names no file.
+//! attributes, policies and rules whose attributes don't say what they are about, and limits that
+//! it doesn't know. An attribute that is ignored doesn't narrow its rule, which then means more
+//! than it says. The bus makes no use of `<auth>`, of some limits and of the `log` of a rule, so
+//! busd skips them without checking what they say. It still fails on an `<apparmor>` or a
+//! `<selinux>`, which it doesn't support, on a `<type>` that it doesn't know, and on an `<include>`
+//! that names no file.
+//!
+//! busd also ignores a `<limit>` that doesn't hold a number, with a warning. The limit then keeps
+//! the value that a `<limit>` before it set, or else its default. dbus-broker sets it to 0.
 //!
 //! It is lenient about the XML too, where the configuration is unambiguous all the same: whatever
 //! follows the root element is ignored; the XML declaration is skipped unchecked, as any processing
@@ -48,7 +52,7 @@ use winnow::{
 };
 
 use super::{Document, Element, IncludeElement, IncludeOption, RuleAttributes};
-use crate::config::{Access, BusType, MessageType, Policy, Rule};
+use crate::config::{limits::Limit, Access, BusType, MessageType, Policy, Rule};
 
 /// The document of `text`, the XML of a configuration file, and a warning about each part of it
 /// that is ignored and shouldn't go unnoticed.
@@ -185,11 +189,11 @@ fn element<'i>(
     }
 
     let element = match tag.name {
-        // The bus makes no use of these two, whatever they hold.
+        // The bus makes no use of it, whatever it holds.
         "auth" => skip(input, &tag).map(|()| Element::Auth),
-        "limit" => skip(input, &tag).map(|()| Element::Limit),
         "include" => include(input, &tag).map(Element::Include),
         "includedir" => text_element(input, &tag).map(|path| Element::Includedir(path.into())),
+        "limit" => return limit(input, &tag),
         "listen" => text_element(input, &tag).map(Element::Listen),
         "pidfile" => text_element(input, &tag).map(|path| Element::Pidfile(path.into())),
         "policy" => return Ok(policy(input, &tag)?.map(Element::Policy)),
@@ -255,6 +259,41 @@ fn include<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<IncludeElement> 
     include.file_path = file_path.into();
 
     Ok(include)
+}
+
+/// The `<limit>` whose start tag is `tag`, read through its end tag, or `None` if it is ignored.
+fn limit<'i>(input: &mut Input<'i>, tag: &Tag<'i>) -> PResult<Option<Element>> {
+    let mut name = None;
+    for attribute in &tag.attributes {
+        match attribute.name {
+            "name" => name = Some(attribute),
+            _ => unknown_attribute(input, tag, attribute),
+        }
+    }
+    let Some(name) = name else {
+        malformed(input, tag, "missing attribute `name`")?;
+
+        return Ok(None);
+    };
+    let Some(Some(limit)) = name.parse(input, tag, limit_name) else {
+        skip(input, tag)?;
+
+        return Ok(None);
+    };
+    let value = text(input, tag)?;
+    // Text often has whitespace after a number, such as a line break. `number` takes none.
+    let limit = number(value.trim_end_matches(is_whitespace))
+        .inspect_err(|expected| {
+            let message = format!(
+                "invalid value `{}` of the limit `{}` ignored: expected {expected}",
+                value.escape_debug(),
+                name.value,
+            );
+            warn(input, message, tag.offset);
+        })
+        .map(|value| Element::Limit(limit, value));
+
+    Ok(limit.ok())
 }
 
 /// The `<policy>` whose start tag is `tag`, read through its end tag: whom it applies to, and its
@@ -834,6 +873,38 @@ fn number(value: &str) -> Result<u64, &'static str> {
         .trim_start_matches(is_whitespace)
         .parse()
         .map_err(|_| "a number from 0 to 18446744073709551615")
+}
+
+/// The limit that `value` names, or `None` if the bus makes no use of the limit. On failure, what
+/// it expects.
+fn limit_name(value: &str) -> Result<Option<Limit>, &'static str> {
+    let limit = match value {
+        "max_connections_per_user" => Limit::MaxConnectionsPerUser,
+        "max_match_rules_per_connection" => Limit::MaxMatchRulesPerConnection,
+        "max_outgoing_bytes" => Limit::MaxOutgoingBytes,
+        "max_outgoing_unix_fds" => Limit::MaxOutgoingUnixFds,
+        // Those that only dbus-daemon goes by.
+        "auth_timeout"
+        | "max_completed_connections"
+        | "max_connections_per_container"
+        | "max_container_metadata_bytes"
+        | "max_containers"
+        | "max_containers_per_user"
+        | "max_incoming_bytes"
+        | "max_incoming_unix_fds"
+        | "max_incomplete_connections"
+        | "max_message_size"
+        | "max_message_unix_fds"
+        | "max_names_per_connection"
+        | "max_pending_service_starts"
+        | "max_replies_per_connection"
+        | "pending_fd_timeout"
+        | "reply_timeout"
+        | "service_start_timeout" => return Ok(None),
+        _ => return Err("the name of a limit"),
+    };
+
+    Ok(Some(limit))
 }
 
 /// The boolean of `value`. On failure, what it expects.

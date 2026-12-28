@@ -8,10 +8,12 @@ use crate::warn;
 use anyhow::{Error, Result};
 use zbus::{address::Transport, Address};
 
+pub mod limits;
 pub mod policy;
 pub mod rule;
 mod xml;
 
+pub use limits::Limits;
 pub use policy::Policy;
 pub use rule::{
     Access, ConnectOperation, MessageMatch, NameOwnership, Operation, ReceiveOperation, Rule,
@@ -40,6 +42,10 @@ pub struct Config {
     /// addresses.
     // TODO: warn when multiple `<listen>` elements are defined, as we only support one
     pub listen: Option<Address>,
+
+    /// The limits on what the bus keeps for its clients. If the configuration gives the same limit
+    /// more than once, the last one counts.
+    pub limits: Limits,
 
     /// The bus daemon will write its pid to the specified file.
     pub pidfile: Option<PathBuf>,
@@ -86,9 +92,7 @@ impl TryFrom<Document> for Config {
                     // NO-OP: removed during `Document::resolve_includedirs`
                 }
                 Element::KeepUmask => config.keep_umask = true,
-                Element::Limit => {
-                    // NO-OP: deprecated and ignored
-                }
+                Element::Limit(limit, value) => config.limits.set(limit, value),
                 Element::Listen(listen) => {
                     let address = Address::from_str(&listen)?;
                     match address.transport() {

@@ -148,8 +148,9 @@ impl Peers {
         routing.policy = policy;
     }
 
-    /// Have [`Peers::reload`] set the policy of the configuration that `read` returns: `read` reads
-    /// the configuration of the bus again, and may block, as it runs on a thread of its own.
+    /// Have [`Peers::reload`] set the policy and the limits of the configuration that `read`
+    /// returns: `read` reads the configuration of the bus again, and may block, as it runs on a
+    /// thread of its own.
     pub fn set_reload<F>(&self, read: F)
     where
         F: FnMut() -> Result<Config> + Send + 'static,
@@ -158,13 +159,13 @@ impl Peers {
     }
 
     /// Read the configuration of the bus again, as [`Peers::set_reload`] told how to, and have the
-    /// bus go by its policy, as [`Peers::set_policy`] does: nothing if the bus was not told how to.
+    /// bus go by its policy and its limits. This does nothing if the bus was not told how to.
     ///
     /// Another thread reads the configuration, and then the ids of the users and groups of the
     /// system, which the policy may name. The bus goes on forwarding the messages of its peers
     /// meanwhile. The thread of the bus then builds the policy, which shares its rules with the
     /// peers there, and has the bus go by it. The bus forwards no messages while it does that. If
-    /// reading fails, the bus goes on by the policy that it has.
+    /// reading fails, the bus goes on by the policy and the limits that it has.
     ///
     /// The bus reloads when it answers `ReloadConfig`. It answers that call as any call to it, one
     /// at a time, so a reload waits for the one before it. The next reload reads the configuration
@@ -187,6 +188,7 @@ impl Peers {
         };
         let policy = Policy::new(&config, &ids, self.inner.uid);
         self.set_policy(Rc::new(policy));
+        self.users().set_max(config.limits.max_per_user());
 
         Some(Ok(()))
     }
