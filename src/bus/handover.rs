@@ -106,7 +106,7 @@ impl Bus {
     /// what the previous instance left unwritten as soon as it serves them, within that time. It
     /// goes by `policy` from the start too, as [`Bus::set_policy`] sets it, so that the policy has
     /// its say on the first message of each client of `handover`. Its other settings, such as
-    /// [`Bus::set_max_objects_per_user`], are those of a new bus, and apply to the clients that it
+    /// [`Bus::set_max_per_user`], are those of a new bus, and apply to the clients that it
     /// took over too, once set on the returned bus. The objects that it took over count, even
     /// beyond a maximum that is lower than the previous one.
     ///

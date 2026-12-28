@@ -32,7 +32,7 @@ use crate::{
     match_rules::MatchRules,
     peer::SEND_TIMEOUT,
     peers::MAX_BATCH_BYTES,
-    user::Charge,
+    user::{Charge, Resources},
 };
 
 /// A client that sends a last signal and shuts its writes down, once the bus settled, but before it
@@ -660,7 +660,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
         let bus = Bus::for_address(Some(&address())).await.unwrap();
         let peers = bus.peers().clone();
         // The client is the one object of its user.
-        peers.users().set_max_objects(1);
+        peers.users().set_max(Resources::OBJECT);
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let uid = crate::process::getuid();
@@ -687,7 +687,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
                 ours
             })
             .await;
-            assert!(Charge::new(peers.users(), uid, uid).is_none());
+            assert!(Charge::new(peers.users(), uid, uid, Resources::OBJECT).is_none());
             peers.pause(Duration::from_millis(100)).await.unwrap();
             // A bus that still had the client would answer this, and keep the connection.
             let (answer, ended) = unblock(move || {
@@ -714,7 +714,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
         let (added, ()) = join(adding, cutting_off).await;
         added.unwrap();
         assert!(
-            Charge::new(peers.users(), uid, uid).is_some(),
+            Charge::new(peers.users(), uid, uid, Resources::OBJECT).is_some(),
             "the client is still charged to its user"
         );
     });

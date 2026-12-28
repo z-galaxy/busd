@@ -116,6 +116,9 @@ argument parsing via clap). Key modules:
   a batch sends to each recipient. `chores.rs` counts the bus's own work, such as the calls to the
   bus that it has yet to answer, which a hand-over waits for, `stats.rs` gathers the statistics, and
   `handover/mod.rs` builds and restores the state that goes to the next instance.
+- **`user.rs`** — the accounts of the users: how many bytes, file descriptors, match rules and
+  objects the bus keeps for the clients of each user, up to a maximum of each, and on behalf of
+  which users.
 - **`name_registry/`** — ownership of well-known bus names.
 - **`match_rules.rs`** — match-rule parsing and signal delivery.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one

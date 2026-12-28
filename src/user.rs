@@ -1,82 +1,93 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ops::{AddAssign, Index, SubAssign},
+    rc::Rc,
+};
 
-/// The users of the bus, by uid, and the objects that the bus keeps for each of them.
+/// The users of the bus, by uid, and what the bus keeps for each of them.
 ///
-/// The bus accounts the objects that it keeps for its peers by user, as dbus-broker does, so that a
-/// uid can't have the bus keep more of them by opening more connections.
+/// Like dbus-broker, the bus accounts what it keeps for its peers by user. So a uid can't have the
+/// bus keep more by opening more connections.
 ///
 /// A handle: cheap to clone, and all clones refer to the same accounts. Each [`Charge`] holds one,
-/// to take its object off the account of its user as it goes.
+/// to take its amounts off the account of its user when it is dropped.
 #[derive(Clone, Debug)]
 pub struct Users(Rc<RefCell<Accounts>>);
 
 impl Users {
-    /// No users yet, each of which the bus may keep `max_objects` objects for.
-    pub fn new(max_objects: usize) -> Self {
+    /// No users yet. The bus may keep up to `max` for each of them.
+    pub fn new(max: Resources) -> Self {
         Self(Rc::new(RefCell::new(Accounts {
             by_uid: HashMap::default(),
-            max_objects,
+            max,
         })))
     }
 
-    /// Let the bus keep `max` objects for each user, from now on.
-    pub fn set_max_objects(&self, max: usize) {
-        self.0.borrow_mut().max_objects = max;
+    /// Let the bus keep up to `max` for each user, from now on.
+    pub fn set_max(&self, max: Resources) {
+        self.0.borrow_mut().max = max;
     }
 }
 
-/// An object that the bus keeps for a user, on behalf of the same user or of another, which counts
-/// against the objects of the first user for as long as it is kept.
+/// What the bus keeps for a user, on behalf of the same user or of another one.
+///
+/// It counts against the maximum of the first user until the charge is dropped.
 #[derive(Debug)]
 pub struct Charge {
     users: Users,
     user: u32,
     actor: u32,
+    amounts: Resources,
 }
 
 impl Charge {
-    /// Charge an object to the uid `user`, on behalf of the uid `actor`, unless `actor` has as many
-    /// of the objects of `user` as it may already.
+    /// Charge `amounts` to the uid `user`, on behalf of the uid `actor`, unless `actor` already has
+    /// as much of a resource of `user` as it may.
     ///
-    /// A user may have the bus keep as many objects of its own as it has left. Another user may
-    /// only have it keep a share of those, as with dbus-broker: once the object is charged, `user`
-    /// has to have `share * n` objects or more left, where `share` is how many of its objects
-    /// `actor` has, and `n` the number of users that have any, both counting the new object in. So
-    /// `actor` has at most 1/(n + 1) of the objects of `user` that no other user has: those left
-    /// and its own.
-    pub fn new(users: &Users, user: u32, actor: u32) -> Option<Self> {
-        let (charge, allowed) = Self::count(users, user, actor);
+    /// This charges all of `amounts`, or nothing. The same rule applies to each resource that
+    /// `amounts` has any of.
+    ///
+    /// A user may have the bus keep as much on its own behalf as it has left. As in dbus-broker,
+    /// another user may only have it keep a share of that: once the amount is charged, `user` has
+    /// to have `share * n` or more left. Here `share` is what the bus keeps for `user` on behalf of
+    /// `actor`, and `n` is the number of users that the bus keeps anything for `user` on behalf of.
+    /// Both count the new amount in. So `actor` has at most 1/(n + 1) of what no other user has of
+    /// `user`: of what is left, and what `actor` has itself.
+    pub fn new(users: &Users, user: u32, actor: u32, amounts: Resources) -> Option<Self> {
+        let (charge, allowed) = Self::count(users, user, actor, amounts);
 
-        // Dropping the charge takes its object off the account again.
+        // Dropping the charge takes its amounts off the account again.
         allowed.then_some(charge)
     }
 
-    /// Charge an object to the uid `user`, on behalf of the uid `actor`, that another instance of
-    /// the bus handed over, whatever the objects of `user` that `actor` has already.
+    /// Charge `amounts` to the uid `user`, on behalf of the uid `actor`, for what another instance
+    /// of the bus handed over, whatever `actor` has of the resources of `user` already.
     ///
-    /// That instance kept all of the objects that it hands over at once, but it charged them in
-    /// another order, and with others that went meanwhile, which the share that [`Charge::new`]
-    /// allows `actor` depends on.
+    /// That instance kept all that it hands over at once, but it charged it in another order, and
+    /// with other charges that went meanwhile. The share that [`Charge::new`] allows `actor`
+    /// depends on those.
     #[cfg(target_os = "linux")]
-    pub(crate) fn taken_over(users: &Users, user: u32, actor: u32) -> Self {
-        let (charge, _allowed) = Self::count(users, user, actor);
+    pub(crate) fn taken_over(users: &Users, user: u32, actor: u32, amounts: Resources) -> Self {
+        let (charge, _allowed) = Self::count(users, user, actor, amounts);
 
         charge
     }
 
-    /// The uid of the user that the object is charged to.
+    /// The uid of the user that this is charged to.
     pub fn user(&self) -> u32 {
         self.user
     }
 
-    /// Charge an object to the uid `user`, on behalf of the uid `actor`, and tell whether `actor`
-    /// may have it.
-    fn count(users: &Users, user: u32, actor: u32) -> (Self, bool) {
-        let allowed = users.0.borrow_mut().add(user, actor);
+    /// Charge `amounts` to the uid `user`, on behalf of the uid `actor`, and tell whether `actor`
+    /// may have them.
+    fn count(users: &Users, user: u32, actor: u32, amounts: Resources) -> (Self, bool) {
+        let allowed = users.0.borrow_mut().add(user, actor, amounts);
         let charge = Self {
             users: users.clone(),
             user,
             actor,
+            amounts,
         };
 
         (charge, allowed)
@@ -85,49 +96,145 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.users.0.borrow_mut().remove(self.user, self.actor);
+        self.users
+            .0
+            .borrow_mut()
+            .remove(self.user, self.actor, self.amounts);
     }
 }
 
-/// How many objects the bus keeps for each user at most, by default: as many as dbus-broker keeps
-/// for each (`--max-objects`), of its peers, the names that they own, the calls to them that wait
-/// for replies, and others.
-///
-/// The bus counts the peers of each user, and the calls to them that wait for replies.
-pub const MAX_OBJECTS: usize = 16 * 1024 * 1024;
+/// An amount of each [`Resource`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub num_bytes: usize,
+    pub num_fds: usize,
+    pub num_match_rules: usize,
+    pub num_objects: usize,
+}
+
+impl Resources {
+    /// Nothing of any resource.
+    pub const NONE: Self = Self {
+        num_bytes: 0,
+        num_fds: 0,
+        num_match_rules: 0,
+        num_objects: 0,
+    };
+    /// One object, and nothing else.
+    pub const OBJECT: Self = Self {
+        num_objects: 1,
+        ..Self::NONE
+    };
+    /// How much the bus keeps for each user at most, by default. The amounts are those of
+    /// dbus-broker.
+    pub const MAX_PER_USER: Self = Self {
+        num_bytes: 512 * 1024 * 1024,
+        num_fds: 4096,
+        num_match_rules: 16 * 1024,
+        num_objects: 16 * 1024 * 1024,
+    };
+
+    /// This many bytes, and nothing else.
+    pub const fn bytes(num_bytes: usize) -> Self {
+        Self {
+            num_bytes,
+            ..Self::NONE
+        }
+    }
+}
+
+impl Index<Resource> for Resources {
+    type Output = usize;
+
+    fn index(&self, resource: Resource) -> &usize {
+        let Self {
+            num_bytes,
+            num_fds,
+            num_match_rules,
+            num_objects,
+        } = self;
+
+        // The amounts are in the order of `Resource`. A `match` compiles to a jump table on x86-64.
+        // That takes longer, and each charge looks several amounts up.
+        [num_bytes, num_fds, num_match_rules, num_objects][resource as usize]
+    }
+}
+
+impl AddAssign for Resources {
+    fn add_assign(&mut self, other: Self) {
+        self.num_bytes += other.num_bytes;
+        self.num_fds += other.num_fds;
+        self.num_match_rules += other.num_match_rules;
+        self.num_objects += other.num_objects;
+    }
+}
+
+impl SubAssign for Resources {
+    fn sub_assign(&mut self, other: Self) {
+        self.num_bytes -= other.num_bytes;
+        self.num_fds -= other.num_fds;
+        self.num_match_rules -= other.num_match_rules;
+        self.num_objects -= other.num_objects;
+    }
+}
+
+/// What the bus keeps for its users.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    /// The bytes of memory that it takes.
+    Bytes,
+    /// File descriptors.
+    Fds,
+    /// The match rules of the peers.
+    MatchRules,
+    /// The peers, and the calls to them that wait for replies.
+    Objects,
+}
+
+impl Resource {
+    /// Every resource.
+    const ALL: [Self; 4] = [Self::Bytes, Self::Fds, Self::MatchRules, Self::Objects];
+}
 
 /// The accounts of the users.
 #[derive(Debug)]
 struct Accounts {
-    /// The account of each user that the bus keeps any objects for.
+    /// The account of each user that the bus keeps anything for.
     by_uid: HashMap<u32, Account, foldhash::fast::RandomState>,
-    /// How many objects the bus keeps for each user at most.
-    max_objects: usize,
+    /// How much the bus keeps for each user at most.
+    max: Resources,
 }
 
 impl Accounts {
-    /// Add an object charged to `user` on behalf of `actor`, and tell whether `actor` may have it,
-    /// as [`Charge::new`] has it.
-    fn add(&mut self, user: u32, actor: u32) -> bool {
+    /// Add `amounts` charged to `user` on behalf of `actor`, and tell whether `actor` may have
+    /// them, as [`Charge::new`] has it.
+    fn add(&mut self, user: u32, actor: u32, amounts: Resources) -> bool {
         let account = self.by_uid.entry(user).or_default();
-        account.used += 1;
+        account.used += amounts;
         let share = account.shares.entry(actor).or_default();
-        *share += 1;
+        *share += amounts;
         let share = *share;
-        let Some(left) = self.max_objects.checked_sub(account.used) else {
-            return false;
-        };
+        let num_actors = account.shares.len();
 
-        actor == user || share.saturating_mul(account.shares.len()) <= left
+        Resource::ALL.into_iter().all(|resource| {
+            if amounts[resource] == 0 {
+                return true;
+            }
+            let Some(left) = self.max[resource].checked_sub(account.used[resource]) else {
+                return false;
+            };
+
+            actor == user || share[resource].saturating_mul(num_actors) <= left
+        })
     }
 
-    /// Remove an object charged to `user` on behalf of `actor`.
-    fn remove(&mut self, user: u32, actor: u32) {
+    /// Remove `amounts` charged to `user` on behalf of `actor`.
+    fn remove(&mut self, user: u32, actor: u32, amounts: Resources) {
         let Some(account) = self.by_uid.get_mut(&user) else {
             unreachable!("a charge without an account");
         };
-        account.used -= 1;
-        if account.used == 0 {
+        account.used -= amounts;
+        if account.used == Resources::NONE {
             self.by_uid.remove(&user);
 
             return;
@@ -135,22 +242,23 @@ impl Accounts {
         let Some(share) = account.shares.get_mut(&actor) else {
             unreachable!("a charge without a share");
         };
-        *share -= 1;
-        if *share == 0 {
+        *share -= amounts;
+        if *share == Resources::NONE {
             account.shares.remove(&actor);
         }
     }
 }
 
-/// The account of the objects that the bus keeps for a user.
+/// The account of what the bus keeps for a user.
 #[derive(Debug, Default)]
 struct Account {
-    /// How many objects the bus keeps for the user.
-    used: usize,
-    /// How many of them the bus keeps on behalf of each user, the user itself included, by uid.
+    /// How much the bus keeps for the user.
+    used: Resources,
+    /// How much of that the bus keeps on behalf of each user, the user itself included, by uid.
     ///
-    /// Only the users that have any are in here, so that its length counts them.
-    shares: HashMap<u32, usize, foldhash::fast::RandomState>,
+    /// Only the users that the bus keeps anything on behalf of are in here, so that its length
+    /// counts them.
+    shares: HashMap<u32, Resources, foldhash::fast::RandomState>,
 }
 
 #[cfg(test)]
@@ -159,20 +267,20 @@ mod tests {
 
     #[test]
     fn own_objects() {
-        let users = Users::new(3);
+        let users = users(3);
 
         let mut charges = charge_all(&users, 1, 1);
         assert_eq!(charges.len(), 3);
         charges.pop();
-        assert!(Charge::new(&users, 1, 1).is_some());
+        assert!(charge(&users, 1, 1).is_some());
     }
 
     #[test]
     fn shares_of_other_users() {
-        let users = Users::new(12);
+        let users = users(12);
         let (user, first, second) = (1, 2, 3);
         // An object of its own, as each peer of a user is.
-        let own = Charge::new(&users, user, user).unwrap();
+        let own = charge(&users, user, user).unwrap();
 
         // With 2 users that have any, the user itself and the first one, the first takes one more
         // as long as `share * 2` objects are left then: 10, 9 and 8 are, for its first three, which
@@ -187,7 +295,7 @@ mod tests {
         // The user itself takes all of those that are left.
         let owns = charge_all(&users, user, user);
         assert_eq!(owns.len(), 6);
-        assert!(Charge::new(&users, user, first).is_none());
+        assert!(charge(&users, user, first).is_none());
 
         // The objects of the first that go are left for the others, and it no longer counts.
         drop(firsts);
@@ -200,28 +308,28 @@ mod tests {
 
     #[test]
     fn first_share() {
-        let users = Users::new(3);
+        let users = users(3);
         let (user, other) = (1, 2);
-        let _own = Charge::new(&users, user, user).unwrap();
+        let _own = charge(&users, user, user).unwrap();
 
         // The first object of the other user needs `1 * 2` objects left, as the other one counts in
         // with the user itself, but only one would be.
-        assert!(Charge::new(&users, user, other).is_none());
+        assert!(charge(&users, user, other).is_none());
         assert_eq!(shares(&users, user), [(user, 1)]);
     }
 
     #[test]
     #[cfg(target_os = "linux")]
     fn taken_over_whatever_the_share() {
-        let users = Users::new(3);
+        let users = users(3);
         let (user, other) = (1, 2);
-        let _own = Charge::new(&users, user, user).unwrap();
-        assert!(Charge::new(&users, user, other).is_none());
+        let _own = charge(&users, user, user).unwrap();
+        assert!(charge(&users, user, other).is_none());
 
         // An object that another instance of the bus handed over counts, as any other, beyond the
         // share of `other`.
         {
-            let _taken_over = Charge::taken_over(&users, user, other);
+            let _taken_over = Charge::taken_over(&users, user, other, Resources::OBJECT);
             assert_eq!(shares(&users, user), [(user, 1), (other, 1)]);
         }
         assert_eq!(shares(&users, user), [(user, 1)]);
@@ -231,17 +339,96 @@ mod tests {
     /// those after them.
     #[test]
     fn maximum_of_each_user() {
-        let users = Users::new(1);
+        let users = users(1);
         let _first = charge_all(&users, 1, 1);
 
-        users.set_max_objects(2);
+        users.set_max(objects(2));
         assert_eq!(charge_all(&users, 1, 1).len(), 1);
         assert_eq!(charge_all(&users, 2, 2).len(), 2);
     }
 
+    /// Each resource has an amount of its own.
+    #[test]
+    fn amounts_by_resource() {
+        let amounts = Resources {
+            num_bytes: 1,
+            num_fds: 2,
+            num_match_rules: 3,
+            num_objects: 4,
+        };
+
+        assert_eq!(amounts[Resource::Bytes], 1);
+        assert_eq!(amounts[Resource::Fds], 2);
+        assert_eq!(amounts[Resource::MatchRules], 3);
+        assert_eq!(amounts[Resource::Objects], 4);
+    }
+
+    /// A charge takes all of its amounts, or none of them.
+    #[test]
+    fn all_amounts_or_none() {
+        let amounts = |num_bytes, num_fds| Resources {
+            num_bytes,
+            num_fds,
+            ..Resources::NONE
+        };
+        let users = Users::new(amounts(100, 1));
+        let _first = Charge::new(&users, 1, 1, amounts(40, 1)).unwrap();
+
+        // There are bytes left, but no file descriptors.
+        assert!(Charge::new(&users, 1, 1, amounts(40, 1)).is_none());
+        assert_eq!(used(&users, 1), amounts(40, 1));
+        // File descriptors don't matter to a charge that has none.
+        {
+            let _second = Charge::new(&users, 1, 1, amounts(60, 0)).unwrap();
+            assert_eq!(used(&users, 1), amounts(100, 1));
+        }
+        assert_eq!(used(&users, 1), amounts(40, 1));
+    }
+
+    /// The share of a user gets smaller with each user that has anything, whatever the resource.
+    #[test]
+    fn users_of_any_resource_count() {
+        let users = Users::new(Resources {
+            num_objects: 100,
+            ..Resources::bytes(100)
+        });
+        let (user, first, second) = (1, 2, 3);
+
+        // The first user alone gets half of the bytes.
+        assert!(Charge::new(&users, user, first, Resources::bytes(51)).is_none());
+        assert!(Charge::new(&users, user, first, Resources::bytes(50)).is_some());
+        // With another user that has only an object, it gets a third.
+        let _object = charge(&users, user, second).unwrap();
+        assert!(Charge::new(&users, user, first, Resources::bytes(34)).is_none());
+        assert!(Charge::new(&users, user, first, Resources::bytes(33)).is_some());
+    }
+
+    /// The accounts of users that may each have `max` objects.
+    fn users(max: usize) -> Users {
+        Users::new(objects(max))
+    }
+
+    /// This many objects.
+    fn objects(num_objects: usize) -> Resources {
+        Resources {
+            num_objects,
+            ..Resources::NONE
+        }
+    }
+
     /// Charge objects to `user` on behalf of `actor` until it may have no more.
     fn charge_all(users: &Users, user: u32, actor: u32) -> Vec<Charge> {
-        std::iter::from_fn(|| Charge::new(users, user, actor)).collect()
+        std::iter::from_fn(|| charge(users, user, actor)).collect()
+    }
+
+    /// Charge an object to `user` on behalf of `actor`, if it may have one more.
+    fn charge(users: &Users, user: u32, actor: u32) -> Option<Charge> {
+        Charge::new(users, user, actor, Resources::OBJECT)
+    }
+
+    /// How much the bus keeps for `user`.
+    fn used(users: &Users, user: u32) -> Resources {
+        users.0.borrow().by_uid[&user].used
     }
 
     /// How many objects the bus keeps for `user` on behalf of each user, by uid, which come to all
@@ -252,11 +439,11 @@ mod tests {
         let mut shares: Vec<_> = account
             .shares
             .iter()
-            .map(|(actor, share)| (*actor, *share))
+            .map(|(actor, share)| (*actor, share.num_objects))
             .collect();
         shares.sort_unstable();
         assert_eq!(
-            account.used,
+            account.used.num_objects,
             shares.iter().map(|(_, share)| share).sum::<usize>()
         );
 

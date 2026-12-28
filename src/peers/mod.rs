@@ -19,7 +19,7 @@ use crate::{
     match_rules::MatchRules,
     peer::{Peer, Recipient, Stream},
     policy::{Ids, PeerPolicy, Policy},
-    user::{Charge, Users, MAX_OBJECTS},
+    user::{Charge, Resources, Users},
     warn,
 };
 
@@ -87,7 +87,7 @@ impl Peers {
     /// If the calling thread runs no `LocalRuntime`, which runs the task that answers the calls to
     /// the bus.
     pub fn new(guid: OwnedGuid) -> Self {
-        let users = Users::new(MAX_OBJECTS);
+        let users = Users::new(Resources::MAX_PER_USER);
         let uid = crate::process::getuid();
         let chores = Chores::default();
         let (calls, queue) = fdo::Calls::new(chores.clone());
@@ -218,7 +218,7 @@ impl Peers {
         send_timeout: Duration,
         uid: u32,
     ) -> Result<()> {
-        let charge = Charge::new(&self.inner.users, uid, uid)
+        let charge = Charge::new(&self.inner.users, uid, uid, Resources::OBJECT)
             .ok_or_else(|| anyhow!("the bus keeps as many objects for the user {uid} as it may"))?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.

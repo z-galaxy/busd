@@ -19,7 +19,7 @@ use anyhow::{ensure, Context};
 use busd::{
     bus::Bus,
     testing::{connect, init_tracing, path_of, read_line, unix_address, with},
-    user::MAX_OBJECTS,
+    user::Resources,
 };
 use futures_util::{
     future::{join, try_join_all},
@@ -1118,7 +1118,7 @@ where
     F: FnOnce(String) -> T,
     T: Future<Output = anyhow::Result<()>>,
 {
-    with_bus_of(send_timeout, MAX_OBJECTS, test).await;
+    with_bus_of(send_timeout, Resources::MAX_PER_USER.num_objects, test).await;
 }
 
 /// Run `test` as [`with_bus`] does, against a bus that keeps `max_objects` objects for each user
@@ -1130,7 +1130,10 @@ where
 {
     let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
     bus.set_send_timeout(send_timeout);
-    bus.set_max_objects_per_user(max_objects);
+    bus.set_max_per_user(Resources {
+        num_objects: max_objects,
+        ..Resources::MAX_PER_USER
+    });
 
     with(bus, |bus| test(bus.address().to_owned())).await;
 }

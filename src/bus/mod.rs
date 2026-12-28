@@ -32,7 +32,7 @@ mod systemd;
 #[cfg(target_os = "linux")]
 pub use systemd::STORE_KEY;
 
-use crate::{config::Config, peer::SEND_TIMEOUT, peers::Peers, policy::Policy};
+use crate::{config::Config, peer::SEND_TIMEOUT, peers::Peers, policy::Policy, user::Resources};
 
 /// The bus.
 ///
@@ -95,18 +95,17 @@ impl Bus {
         self.send_timeout = timeout;
     }
 
-    /// Set how many objects the bus keeps for each user at most: its connections, and the calls to
-    /// them that wait for replies.
+    /// Set how much the bus keeps for each user at most.
     ///
-    /// The bus closes a connection of a user beyond them, and answers a call to a connection of a
-    /// user beyond them with a `LimitsExceeded` error. The calls of other users only get a share of
-    /// them, as [`Charge::new`] has it. It is [`MAX_OBJECTS`] unless set otherwise, and applies to
-    /// every user at once.
+    /// The connections of a user, and the calls to them that wait for replies, are objects of the
+    /// user. The bus closes a connection of a user beyond the maximum, and answers a call to a
+    /// connection of a user beyond it with a `LimitsExceeded` error. The calls of other users only
+    /// get a share of the maximum: see [`Charge::new`]. The maximum is [`Resources::MAX_PER_USER`]
+    /// unless set otherwise, and applies to every user at once.
     ///
     /// [`Charge::new`]: crate::user::Charge::new
-    /// [`MAX_OBJECTS`]: crate::user::MAX_OBJECTS
-    pub fn set_max_objects_per_user(&mut self, max: usize) {
-        self.peers.users().set_max_objects(max);
+    pub fn set_max_per_user(&mut self, max: Resources) {
+        self.peers.users().set_max(max);
     }
 
     /// Set the policy that the bus goes by: who may connect, own which names, and send and receive

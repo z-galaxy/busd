@@ -13,7 +13,10 @@ use std::{rc::Rc, time::Duration};
 use zbus::{fdo::ConnectionCredentials, names::BusName, OwnedGuid, OwnedMatchRule};
 
 #[cfg(target_os = "linux")]
-use crate::{connection, user::Users};
+use crate::{
+    connection,
+    user::{Resources, Users},
+};
 use crate::{
     connection::{Connection, Reader},
     match_rules::MatchRules,
@@ -206,7 +209,7 @@ impl Peer {
         // write to the client before anything else.
         let (reader, connection) = Connection::taken_over(handover, unique_name(id), send_timeout)?;
         trace!("handed over: {:?}", connection);
-        let charge = Charge::taken_over(users, uid, uid);
+        let charge = Charge::taken_over(users, uid, uid, Resources::OBJECT);
         let client = Client::new(Rc::new(connection), id, match_rules, charge);
 
         // The bus gives the peer its policy as it adds the peer.

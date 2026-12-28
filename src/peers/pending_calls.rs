@@ -9,7 +9,7 @@ use zbus::Message;
 
 use crate::{
     peer::Peer,
-    user::{Charge, Users},
+    user::{Charge, Resources, Users},
 };
 
 /// The method calls that wait for replies.
@@ -54,8 +54,8 @@ impl PendingCalls {
         let Entry::Vacant(record) = self.0.entry(PendingCall::new(caller, callee, serial)) else {
             return Err(Refusal::SerialPending);
         };
-        let charge =
-            Charge::new(users, callee.uid(), caller.uid()).ok_or(Refusal::QuotaExceeded)?;
+        let charge = Charge::new(users, callee.uid(), caller.uid(), Resources::OBJECT)
+            .ok_or(Refusal::QuotaExceeded)?;
         if !callee.client().connection().takes(call) {
             return Err(Refusal::UnexpectedFds);
         }
@@ -76,7 +76,7 @@ impl PendingCalls {
         callee: &Peer,
         serial: NonZeroU32,
     ) {
-        let charge = Charge::taken_over(users, callee.uid(), caller.uid());
+        let charge = Charge::taken_over(users, callee.uid(), caller.uid(), Resources::OBJECT);
         self.0
             .insert(PendingCall::new(caller, callee, serial), charge);
     }
@@ -186,12 +186,12 @@ mod tests {
 
     /// The records of `calls`, each an object of the same user.
     fn pending(calls: &[PendingCall]) -> PendingCalls {
-        let users = Users::new(calls.len());
+        let users = Users::new(Resources::MAX_PER_USER);
 
         PendingCalls(
             calls
                 .iter()
-                .map(|call| (*call, Charge::new(&users, 1, 1).unwrap()))
+                .map(|call| (*call, Charge::new(&users, 1, 1, Resources::OBJECT).unwrap()))
                 .collect(),
         )
     }

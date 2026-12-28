@@ -32,6 +32,7 @@ use busd::{
     peers::Peers,
     policy::{Ids, Policy},
     testing::{self, init_tracing, unix_address, within, WAIT},
+    user::Resources,
 };
 use futures_util::{
     future::{select, Either},
@@ -260,7 +261,10 @@ fn users_keep_their_objects() {
         let mut next = Bus::take_over(bus.hand_over().await, None, SEND_TIMEOUT, Rc::default())
             .await
             .unwrap();
-        next.set_max_objects_per_user(3);
+        next.set_max_per_user(Resources {
+            num_objects: 3,
+            ..Resources::MAX_PER_USER
+        });
         let bus = Running::new(next);
         let refused = connection::Builder::address(address.as_str()).build().await;
         assert!(refused.is_err(), "the bus took another client of the user");
