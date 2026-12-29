@@ -1,6 +1,5 @@
 use std::{
     fmt::Display,
-    future::poll_fn,
     io::{Read, Write},
     os::{
         fd::{AsRawFd, BorrowedFd, OwnedFd},
@@ -16,7 +15,7 @@ use ntest::timeout;
 use serde_bytes::Bytes;
 use zbus::{message::Flags, wire::Fd, Guid, MessageStream};
 use zocket::Socket;
-use zruntime::Task;
+use zruntime::{yield_now, Task};
 #[cfg(target_os = "linux")]
 use {
     futures_util::FutureExt,
@@ -1801,21 +1800,6 @@ pub(super) async fn start_send(connection: &Rc<Connection>, msgs: Vec<Message>) 
     yield_now().await;
 
     task
-}
-
-/// Let the other tasks of the runtime run before going on.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    })
-    .await;
 }
 
 /// Fill the socket of `bus` with [`FILL`] until a write would block, and return how many bytes
