@@ -27,7 +27,8 @@ pub struct Environment {
     pub machine: Machine,
     /// What the compiler calls itself: the first line of `rustc --version`.
     pub rustc: String,
-    /// The revision of this checkout, as `git describe --always --dirty --abbrev=7` names it.
+    /// The revision of this checkout, as `git describe --tags --long --always --dirty --abbrev=7`
+    /// names it.
     pub rev: String,
     /// The revision of this checkout, with the full hash of its commit.
     pub full_rev: String,

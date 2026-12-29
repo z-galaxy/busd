@@ -21,7 +21,6 @@ exclude = [
     "AGENTS.md",
     "CLAUDE.md",
     "LICENSE",
-    "release-plz.toml",
 ]
 
 [lib]

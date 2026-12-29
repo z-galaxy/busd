@@ -68,12 +68,15 @@ impl Revision {
     }
 }
 
-/// The revision of this checkout, as `git describe --always --dirty` names it, with `abbrev`
-/// digits of the hash of its commit, if git can tell.
+/// The revision of this checkout, as `git describe --tags --long --always --dirty` names it, with
+/// `abbrev` digits of the hash of its commit, if git can tell.
 pub fn describe(abbrev: u8) -> Option<String> {
     let abbrev = format!("--abbrev={abbrev}");
 
-    git(&["describe", "--always", "--dirty", &abbrev]).ok()
+    git(&[
+        "describe", "--tags", "--long", "--always", "--dirty", &abbrev,
+    ])
+    .ok()
 }
 
 /// The cargo that builds busd: the one that runs this benchmark, as cargo says in `$CARGO`, or
