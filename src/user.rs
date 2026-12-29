@@ -1,9 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    fmt, mem,
     ops::{AddAssign, Index, SubAssign},
     rc::{Rc, Weak},
 };
+
+use crate::warn;
 
 /// The users of the bus, by uid.
 ///
@@ -69,11 +72,27 @@ impl User {
     /// of `actor`, and `n` is the number of users that the bus keeps anything for the user on
     /// behalf of. Both count the new amount in. So `actor` has at most 1/(n + 1) of what no other
     /// user has: of what is left, and what `actor` has itself.
+    ///
+    /// The first refusal is logged, for as long as the bus keeps anything on behalf of `actor`.
     pub fn charge(&self, actor: &User, amounts: Resources) -> Option<Charge> {
-        let (charge, allowed) = self.count(actor, amounts);
+        let (charge, exceeded) = self.count(actor, amounts);
+        let Some(resource) = exceeded else {
+            return Some(charge);
+        };
+        let (user, actor) = (self.uid(), actor.uid());
+        if self.0.balance.borrow_mut().is_first_refusal(actor) {
+            if actor == user {
+                warn!("The bus keeps as many {resource} for the user {user} as it may");
+            } else {
+                warn!(
+                    "The bus keeps as many {resource} for the user {user} on behalf of the user \
+                     {actor} as it may"
+                );
+            }
+        }
 
         // Dropping the charge takes its amounts off the account again.
-        allowed.then_some(charge)
+        None
     }
 
     /// Charge `amounts` to the user, on behalf of the user `actor`, for what another instance of
@@ -84,14 +103,14 @@ impl User {
     /// depends on those.
     #[cfg(target_os = "linux")]
     pub(crate) fn charge_taken_over(&self, actor: &User, amounts: Resources) -> Charge {
-        let (charge, _allowed) = self.count(actor, amounts);
+        let (charge, _exceeded) = self.count(actor, amounts);
 
         charge
     }
 
-    /// Charge `amounts` to the user, on behalf of the user `actor`, and tell whether `actor` may
-    /// have them.
-    fn count(&self, actor: &User, amounts: Resources) -> (Charge, bool) {
+    /// Charge `amounts` to the user, on behalf of the user `actor`, and tell which resource `actor`
+    /// then has more of than it may, if there is one.
+    fn count(&self, actor: &User, amounts: Resources) -> (Charge, Option<Resource>) {
         let Account {
             uid,
             accounts,
@@ -99,14 +118,14 @@ impl User {
         } = &*self.0;
         let actor = actor.uid();
         let max = accounts.max.get();
-        let allowed = balance.borrow_mut().add(*uid, actor, amounts, max);
+        let exceeded = balance.borrow_mut().add(*uid, actor, amounts, max);
         let charge = Charge {
             user: self.clone(),
             actor,
             amounts,
         };
 
-        (charge, allowed)
+        (charge, exceeded)
     }
 }
 
@@ -227,6 +246,17 @@ impl Resource {
     const ALL: [Self; 4] = [Self::Bytes, Self::Fds, Self::MatchRules, Self::Objects];
 }
 
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bytes => "bytes",
+            Self::Fds => "file descriptors",
+            Self::MatchRules => "match rules",
+            Self::Objects => "objects",
+        })
+    }
+}
+
 /// The accounts of the users.
 #[derive(Debug)]
 struct Accounts {
@@ -260,30 +290,38 @@ struct Balance {
     ///
     /// Only the users that the bus keeps anything on behalf of are in here, so that its length
     /// counts them.
-    shares: HashMap<u32, Resources, foldhash::fast::RandomState>,
+    shares: HashMap<u32, Share, foldhash::fast::RandomState>,
 }
 
 impl Balance {
-    /// Add `amounts` that the bus keeps for `user` on behalf of `actor`, and tell whether `actor`
-    /// may have them, as [`User::charge`] has it.
+    /// Add `amounts` that the bus keeps for `user` on behalf of `actor`.
+    ///
+    /// Returns the resource that `actor` then has more of than [`User::charge`] allows, if there is
+    /// one.
     ///
     /// The bus keeps up to `max` for the user.
-    fn add(&mut self, user: u32, actor: u32, amounts: Resources, max: Resources) -> bool {
+    fn add(
+        &mut self,
+        user: u32,
+        actor: u32,
+        amounts: Resources,
+        max: Resources,
+    ) -> Option<Resource> {
         self.used += amounts;
         let share = self.shares.entry(actor).or_default();
-        *share += amounts;
-        let share = *share;
+        share.amounts += amounts;
+        let share = share.amounts;
         let num_actors = self.shares.len();
 
-        Resource::ALL.into_iter().all(|resource| {
+        Resource::ALL.into_iter().find(|&resource| {
             if amounts[resource] == 0 {
-                return true;
+                return false;
             }
             let Some(left) = max[resource].checked_sub(self.used[resource]) else {
-                return false;
+                return true;
             };
 
-            actor == user || share[resource].saturating_mul(num_actors) <= left
+            actor != user && share[resource].saturating_mul(num_actors) > left
         })
     }
 
@@ -293,11 +331,27 @@ impl Balance {
         let Some(share) = self.shares.get_mut(&actor) else {
             unreachable!("a charge without a share");
         };
-        *share -= amounts;
-        if *share == Resources::NONE {
+        share.amounts -= amounts;
+        if share.amounts == Resources::NONE {
             self.shares.remove(&actor);
         }
     }
+
+    /// Whether this is the first time that the bus refuses to keep more on behalf of `actor`, since
+    /// it keeps anything on its behalf.
+    fn is_first_refusal(&mut self, actor: u32) -> bool {
+        self.shares
+            .get_mut(&actor)
+            .is_some_and(|share| !mem::replace(&mut share.refused, true))
+    }
+}
+
+/// What the bus keeps for one user on behalf of another.
+#[derive(Debug, Default)]
+struct Share {
+    amounts: Resources,
+    /// Whether the bus refused to keep more.
+    refused: bool,
 }
 
 #[cfg(test)]
@@ -457,6 +511,20 @@ mod tests {
         assert!(user.charge(&first, Resources::bytes(33)).is_some());
     }
 
+    /// Only the first refusal counts as such, until the bus keeps nothing on behalf of the user any
+    /// more.
+    #[test]
+    fn first_refusal() {
+        let user = users(1).user(1);
+
+        for _ in 0..2 {
+            let _own = charge(&user, &user).unwrap();
+            assert!(!user.0.balance.borrow().shares[&1].refused);
+            assert!(charge(&user, &user).is_none());
+            assert!(!user.0.balance.borrow_mut().is_first_refusal(1));
+        }
+    }
+
     /// The accounts of users that may each have `max` objects.
     fn users(max: usize) -> Users {
         Users::new(objects(max))
@@ -487,7 +555,7 @@ mod tests {
         let mut shares: Vec<_> = balance
             .shares
             .iter()
-            .map(|(actor, share)| (*actor, share.num_objects))
+            .map(|(actor, share)| (*actor, share.amounts.num_objects))
             .collect();
         shares.sort_unstable();
         assert_eq!(
