@@ -90,7 +90,7 @@ dependencies = [
  "winnow",
  "zbus",
  "zbus_xml",
- "zocket",
+ "zocket 0.3.0",
  "zoter",
  "zruntime",
 ]
@@ -1247,7 +1247,7 @@ dependencies = [
  "zbus_macros",
  "zbus_utils",
  "zcheapstr",
- "zocket",
+ "zocket 0.2.2",
  "zoter",
  "zruntime",
 ]
@@ -1331,6 +1331,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zocket"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "zoter"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1338,7 +1348,7 @@ checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
 dependencies = [
  "libc",
  "tracing",
- "zocket",
+ "zocket 0.2.2",
 ]
 
 [[package]]
@@ -1353,5 +1363,5 @@ dependencies = [
  "libc",
  "tracing",
  "windows-sys 0.101.0",
- "zocket",
+ "zocket 0.2.2",
 ]

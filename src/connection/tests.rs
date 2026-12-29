@@ -1,7 +1,7 @@
 use std::{
     fmt::Display,
     future::poll_fn,
-    io::{IoSlice, Read, Write},
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, BorrowedFd, OwnedFd},
         unix::net,
@@ -14,6 +14,7 @@ use futures_util::{future::join, poll, StreamExt};
 use ntest::timeout;
 use serde_bytes::Bytes;
 use zbus::{message::Flags, wire::Fd, Guid, MessageStream};
+use zocket::Socket;
 use zruntime::Task;
 #[cfg(target_os = "linux")]
 use {
@@ -1737,9 +1738,11 @@ fn read_fill_now(client: &UnixStream<Local>, len: usize) {
     let mut read = vec![0; len];
     let mut got = 0;
     while got < len {
-        let came = zocket::recvmsg(client, &mut read[got..])
+        let came = Socket::new(client)
+            .recv(&mut read[got..])
             .expect("the bytes of the fill are there to read")
-            .len;
+            .bytes()
+            .len();
         assert_ne!(came, 0, "the input ended after {got} of {len} bytes");
         got += came;
     }
@@ -1751,7 +1754,8 @@ const FILL: u8 = b'#';
 
 /// Write `bytes` to the socket of `client` in one write, with `fds` along with the first byte.
 pub(super) fn send_raw(client: &impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>]) {
-    let sent = zocket::sendmsg(client, &[IoSlice::new(bytes)], fds).unwrap();
+    let msg = zocket::Message::new(bytes).with_fds(fds);
+    let sent = Socket::new(client).send(&msg).unwrap();
     assert_eq!(sent, bytes.len(), "the socket took only part of the write");
 }
 
@@ -1761,9 +1765,9 @@ pub(super) async fn write_all(client: &UnixStream<Local>, bytes: &[u8], fds: &[B
     let mut written = 0;
     let mut fds = fds;
     while written < bytes.len() {
-        let rest = &bytes[written..];
+        let msg = zocket::Message::new(&bytes[written..]).with_fds(fds);
         let sent = client
-            .write_with(|stream| zocket::sendmsg(stream, &[IoSlice::new(rest)], fds))
+            .write_with(|stream| Socket::new(stream).send(&msg))
             .await
             .unwrap();
         written += sent;
@@ -1783,13 +1787,17 @@ pub(super) async fn recv_exact(client: &UnixStream<Local>, len: usize) -> (Vec<u
     let mut read = 0;
     while read < len {
         let room = &mut bytes[read..];
-        let came = client
-            .read_with(|stream| zocket::recvmsg(stream, room))
+        let (count, received) = client
+            .read_with(|stream| {
+                let msg = Socket::new(stream).recv(room)?;
+
+                Ok((msg.bytes().len(), msg.into_fds()))
+            })
             .await
             .unwrap();
-        assert_ne!(came.len, 0, "the input ended after {read} of {len} bytes");
-        read += came.len;
-        fds.extend(came.fds);
+        assert_ne!(count, 0, "the input ended after {read} of {len} bytes");
+        read += count;
+        fds.extend(received);
     }
 
     (bytes, fds)
@@ -1799,16 +1807,19 @@ pub(super) async fn recv_exact(client: &UnixStream<Local>, len: usize) -> (Vec<u
 ///
 /// A bus can close its end of the socket while what the client sent is still unread in it, as a
 /// bus whose handshake with the client failed does. On Linux, the client's read then fails with
-/// `ECONNRESET`, which [`zocket::recvmsg`] takes for EOF. This takes `ECONNRESET` for EOF on other
+/// `ECONNRESET`, which [`Socket::recv`] takes for EOF. This takes `ECONNRESET` for EOF on other
 /// platforms too.
 pub(super) async fn read_to_end(client: &UnixStream<Local>) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut buf = vec![0; 64 * 1024];
     loop {
         let came = client
-            .read_with(|stream| zocket::recvmsg(stream, &mut buf))
-            .await
-            .map(|came| came.len);
+            .read_with(|stream| {
+                let msg = Socket::new(stream).recv(&mut buf)?;
+
+                Ok(msg.bytes().len())
+            })
+            .await;
         match came {
             Ok(0) => return bytes,
             Ok(came) => bytes.extend_from_slice(&buf[..came]),

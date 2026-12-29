@@ -5,7 +5,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{self, IoSlice, Read, Write},
+    io::{self, Read, Write},
     net::Shutdown,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
@@ -1631,7 +1631,8 @@ impl FdClient {
 
 /// Send `bytes` over `stream` in one write, with `fd`.
 fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
-    let sent = zocket::sendmsg(stream, &[IoSlice::new(bytes)], &[fd])?;
+    let socket = zocket::Socket::new(stream);
+    let sent = socket.send(&zocket::Message::new(bytes).with_fds(&[fd]))?;
     // A stream that nothing was written to yet takes a short message whole.
     assert_eq!(sent, bytes.len());
 

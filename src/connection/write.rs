@@ -118,6 +118,7 @@ impl Outgoing {
         if !self.takes_messages() {
             return Ok(false);
         }
+        let socket = zocket::Socket::new(socket);
         let mut done = false;
         let mut wrote = false;
         while !self.chunks.is_empty() {
@@ -132,8 +133,9 @@ impl Outgoing {
                     Some(front) if with_fds => front.fds(),
                     _ => Vec::new(),
                 };
+                let msg = zocket::Message::vectored(&bufs[..len]).with_fds(&fds);
 
-                zocket::sendmsg(socket, &bufs[..len], &fds)
+                socket.send(&msg)
             };
             let sent = match sent {
                 Ok(sent) => sent,

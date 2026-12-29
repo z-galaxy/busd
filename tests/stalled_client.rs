@@ -42,11 +42,7 @@ use zbus::{
 };
 use zruntime::{AsyncIo, Shared, SharedRuntime};
 #[cfg(target_os = "linux")]
-use {
-    busd::peer::MAX_MESSAGE_FDS,
-    std::{io::IoSlice, os::fd::AsFd},
-    zbus::names::OwnedUniqueName,
-};
+use {busd::peer::MAX_MESSAGE_FDS, std::os::fd::AsFd, zbus::names::OwnedUniqueName};
 
 /// A client that stops reading its socket, while it is subscribed to signals, holds up those who
 /// send to it for no longer than the time limit of the bus, which disconnects it then, and says
@@ -1507,6 +1503,7 @@ impl RawClient {
     /// [`MAX_MESSAGE_FDS`] of them per write.
     fn send_with_fds(&self, data: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let chunks: Vec<_> = fds.chunks(MAX_MESSAGE_FDS).collect();
+        let socket = zocket::Socket::new(&self.0);
         let mut sent = 0;
         for (i, chunk) in chunks.iter().enumerate() {
             // A byte goes with each write of file descriptors but the last, which takes the rest.
@@ -1515,8 +1512,8 @@ impl RawClient {
             } else {
                 data.len()
             };
-            let iov = [IoSlice::new(&data[sent..end])];
-            sent += zocket::sendmsg(&self.0, &iov, chunk)?;
+            let msg = zocket::Message::new(&data[sent..end]).with_fds(chunk);
+            sent += socket.send(&msg)?;
         }
 
         (&self.0).write_all(&data[sent..])
@@ -1543,13 +1540,15 @@ impl RawClient {
 
     /// Fill `buf` from the socket, and add the file descriptors that come with it to `fds`.
     fn read_exact_with_fds(&self, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
+        let socket = zocket::Socket::new(&self.0);
         while !buf.is_empty() {
-            let received = zocket::recvmsg(&self.0, buf)?;
-            fds.extend(received.fds);
-            if received.len == 0 {
+            let received = socket.recv(buf)?;
+            let len = received.bytes().len();
+            fds.extend(received.into_fds());
+            if len == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            buf = &mut buf[received.len..];
+            buf = &mut buf[len..];
         }
 
         Ok(())
