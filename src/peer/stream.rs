@@ -1,6 +1,7 @@
 use std::{
     fmt, io,
     os::fd::{AsFd, OwnedFd},
+    task::{ready, Poll},
 };
 
 use crate::trace;
@@ -44,12 +45,17 @@ impl Stream {
 
     /// The next message: see [`Reader::next`].
     pub async fn next(&mut self) -> Option<Result<Message, Invalid>> {
-        let next = match self.reader.next().await? {
-            Ok(msg) => checked(msg, &self.unique_name),
-            Err(e) => Err(Invalid::Dropped(e.into())),
-        };
+        let msg = self.reader.next().await?;
 
-        Some(next)
+        Some(self.check(msg))
+    }
+
+    /// What this stream yields next, if it came with the messages before it: see
+    /// [`Reader::try_next`].
+    pub fn try_next(&mut self) -> Poll<Option<Result<Message, Invalid>>> {
+        let msg = ready!(self.reader.try_next());
+
+        Poll::Ready(msg.map(|msg| self.check(msg)))
     }
 
     /// The reader from which this stream takes the peer's messages.
@@ -58,6 +64,14 @@ impl Stream {
     /// that the peer becomes takes it, and so does a hand-over of the connection.
     pub fn into_inner(self) -> Reader {
         self.reader
+    }
+
+    /// What this stream yields for `msg`, a message that the reader yielded.
+    fn check(&self, msg: zbus::Result<Message>) -> Result<Message, Invalid> {
+        match msg {
+            Ok(msg) => checked(msg, &self.unique_name),
+            Err(e) => Err(Invalid::Dropped(e.into())),
+        }
     }
 }
 

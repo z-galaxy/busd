@@ -1,6 +1,8 @@
 //! The reader of a client's messages.
 
-use std::{collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc};
+use std::{
+    collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc, task::Poll,
+};
 
 use zbus::{
     message::{Flags, PrimaryHeader},
@@ -170,6 +172,36 @@ impl Reader {
         self.ended = !matches!(next, Ok(Some(_)));
 
         next.transpose()
+    }
+
+    /// What [`Reader::next`] gives, if it came with the messages before it, or [`Poll::Pending`].
+    ///
+    /// This reads the socket again only if the socket may hold more of what was there at the last
+    /// read. So it may give nothing for a message that came since that read, or for EOF.
+    /// `Reader::next` gives those.
+    ///
+    /// Unlike a poll of the future of `Reader::next`, this doesn't arrange for a wake-up of the
+    /// task.
+    pub fn try_next(&mut self) -> Poll<Option<zbus::Result<Message>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let next = loop {
+            match self.take_message().transpose() {
+                Some(next) => break next,
+                None if self.queued == Some(0) => return Poll::Pending,
+                None => match self.fill() {
+                    // EOF. The socket can count bytes even so: see `num_queued`.
+                    Ok(0) => return Poll::Pending,
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                    Err(e) => break Err(e.into()),
+                },
+            }
+        };
+        self.ended = next.is_err();
+
+        Poll::Ready(Some(next))
     }
 
     /// The unread bytes, from the start of a message, and their file descriptors that no message

@@ -201,6 +201,84 @@ fn long_message_takes_memory_as_it_comes() {
     });
 }
 
+/// [`Reader::try_next`] yields the messages that came along with the last one, and what the socket
+/// held besides, but nothing that came later. It also yields an error and the end.
+#[test]
+#[timeout(30000)]
+fn messages_that_came_along() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        assert!(reader.try_next().is_pending());
+
+        // More than the buffer of the reader holds.
+        let msgs: Vec<_> = (0..25).map(|n| signal(100, n)).collect();
+        send_raw(&client, &concat(&msgs), &[]);
+        let (first, rest) = msgs.split_first().unwrap();
+        assert_eq!(next(&mut reader).await.data().bytes(), first.data().bytes());
+        for msg in rest {
+            let Poll::Ready(Some(Ok(read))) = reader.try_next() else {
+                panic!("a message that came along is left out");
+            };
+            assert_eq!(read.data().bytes(), msg.data().bytes());
+        }
+        assert!(reader.try_next().is_pending());
+
+        // The reader hasn't looked at the socket since these came.
+        let mut bytes = signal(1, 1).data().to_vec();
+        bytes.extend([b'x'; 16]);
+        send_raw(&client, &bytes, &[]);
+        assert!(reader.try_next().is_pending());
+        next(&mut reader).await;
+        assert!(matches!(reader.try_next(), Poll::Ready(Some(Err(_)))));
+        assert!(matches!(reader.try_next(), Poll::Ready(None)));
+    });
+}
+
+/// [`Reader::try_next`] stops once the socket is empty, even if the socket counts more bytes than
+/// the reads brought. It then leaves what comes later to [`Reader::next`], be it a message or EOF.
+///
+/// macOS counts file descriptors as bytes, too. Linux counts urgent data, which the reads from this
+/// socket leave out.
+#[test]
+#[timeout(30000)]
+fn bytes_that_no_read_brings() {
+    crate::testing::block_on(async {
+        for at_eof in [false, true] {
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus);
+            // The first read doesn't take all of the first message. So the reader asks the socket
+            // how many bytes it still holds.
+            let long = signal(read::SHORT_READ, 0);
+            send_raw(&client, long.data(), &[]);
+            let (_ours, theirs) = fd_pair();
+            let with_fd = signal_with_fds(&[&theirs]);
+            send_raw(&client, with_fd.data(), &[theirs.as_fd()]);
+            // The rest holds without the byte, too.
+            #[cfg(target_os = "linux")]
+            let _ = send_urgent(&client, 0);
+            if at_eof {
+                client.shutdown(Shutdown::Write).unwrap();
+            }
+
+            assert_eq!(next(&mut reader).await.data().bytes(), long.data().bytes());
+            let Poll::Ready(Some(Ok(read))) = reader.try_next() else {
+                panic!("the message that came along is left out");
+            };
+            assert_eq!(read.data().bytes(), with_fd.data().bytes());
+            assert!(reader.try_next().is_pending());
+            if at_eof {
+                assert!(reader.next().await.is_none());
+                continue;
+            }
+            send_raw(&client, long.data(), &[]);
+            assert!(reader.try_next().is_pending());
+            #[cfg(target_os = "linux")]
+            assert!(reader.into_unread().0.is_empty());
+        }
+    });
+}
+
 /// A message comes without the flags that the bus doesn't know, and otherwise as it was sent, be it
 /// longer than the reader reads at a time or not.
 #[test]

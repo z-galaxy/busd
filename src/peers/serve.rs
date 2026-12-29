@@ -1,8 +1,4 @@
-use std::{
-    future::{poll_fn, Future},
-    pin::pin,
-    task::Poll,
-};
+use std::{pin::pin, task::Poll};
 
 use anyhow::Result;
 use futures_util::future::{select, Either};
@@ -66,10 +62,7 @@ impl Peers {
                 if batch.len() == MAX_BATCH || bytes >= MAX_BATCH_BYTES {
                     break;
                 }
-                // Polled with the waker of this task. The socket keeps the waker if it has nothing
-                // yet, for the wait for the next batch.
-                let mut more = pin!(peer_stream.next());
-                match poll_fn(|cx| Poll::Ready(more.as_mut().poll(cx))).await {
+                match peer_stream.try_next() {
                     Poll::Ready(Some(msg)) => next = Some(msg),
                     Poll::Ready(None) => ended = true,
                     Poll::Pending => (),
