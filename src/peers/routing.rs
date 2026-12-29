@@ -3,10 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use zbus::{
-    names::{OwnedUniqueName, UniqueName},
-    OwnedMatchRule,
-};
+use zbus::names::{OwnedUniqueName, UniqueName};
 
 use super::{
     pending_calls::{PendingCall, PendingCalls},
@@ -83,14 +80,10 @@ impl Routing {
         &mut self.name_registry
     }
 
-    /// Add `rule` to the match rules of the peer `name`.
-    pub fn add_match_rule(
-        &mut self,
-        name: &UniqueName<'_>,
-        rule: OwnedMatchRule,
-    ) -> zbus::fdo::Result<()> {
+    /// Add the rule that `rule` spells out to the match rules of the peer `name`.
+    pub fn add_match_rule(&mut self, name: &UniqueName<'_>, rule: &str) -> zbus::fdo::Result<()> {
         let peer = self.peer_mut(name.as_str())?;
-        if peer.add_match_rule(rule) {
+        if peer.add_match_rule(rule)? {
             let rules = peer.client().match_rules().len();
             self.match_rule_counts.add(1, rules);
         }
@@ -98,11 +91,11 @@ impl Routing {
         Ok(())
     }
 
-    /// Remove `rule` from the match rules of the peer `name`.
+    /// Remove the rule that `rule` spells out from the match rules of the peer `name`.
     pub fn remove_match_rule(
         &mut self,
         name: &UniqueName<'_>,
-        rule: OwnedMatchRule,
+        rule: &str,
     ) -> zbus::fdo::Result<()> {
         let peer = self.peer_mut(name.as_str())?;
         peer.remove_match_rule(rule)?;

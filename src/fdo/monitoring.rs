@@ -23,9 +23,9 @@ impl Driver {
         match member.as_str() {
             "BecomeMonitor" => {
                 let body = call.body();
-                let (match_rules, _flags): (MatchRules, u32) = args(&body)?;
+                let (match_rules, _flags): (Vec<&str>, u32) = args(&body)?;
 
-                peers.become_monitor(header, match_rules)
+                peers.become_monitor(header, &match_rules)
             }
             _ => Err(unknown_method(member)),
         }
@@ -39,11 +39,12 @@ impl Peers {
     /// message if there are none. Since it is no longer a peer, it lets go of its names, and of its
     /// unique name last. The reply comes before the signals of those names, because some clients,
     /// such as `busctl monitor`, get confused otherwise.
-    fn become_monitor(&self, header: &Header<'_>, match_rules: MatchRules) -> Result<Answer> {
+    fn become_monitor(&self, header: &Header<'_>, match_rules: &[&str]) -> Result<Answer> {
         let Some(owner) = header.sender().map(|sender| sender.to_owned()) else {
             return Err(Error::Failed("The call has no sender".to_string()));
         };
         self.ensure_privileged(&owner)?;
+        let match_rules = MatchRules::new(match_rules)?;
         if !self.make_monitor(&owner, match_rules) {
             return Err(Error::NameHasNoOwner(format!("No such peer: {owner}")));
         }

@@ -8,7 +8,7 @@ pub use monitor::*;
 use crate::trace;
 use anyhow::{Context, Result};
 use std::rc::Rc;
-use zbus::{fdo::ConnectionCredentials, OwnedGuid, OwnedMatchRule};
+use zbus::{fdo::ConnectionCredentials, OwnedGuid};
 
 #[cfg(target_os = "linux")]
 use crate::{connection, user::Users};
@@ -110,15 +110,19 @@ impl Peer {
         self.greeted
     }
 
-    /// Add a match rule.
+    /// Add the match rule that `rule` spells out.
     ///
     /// Whether the peer did not have the rule already: see [`MatchRules::add`].
-    pub fn add_match_rule(&mut self, rule: OwnedMatchRule) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Same as [`MatchRules::add`].
+    pub fn add_match_rule(&mut self, rule: &str) -> zbus::fdo::Result<bool> {
         let match_rules = self.client.match_rules_mut();
-        let added = match_rules.add(rule);
+        let added = match_rules.add(rule)?;
         self.peak_match_rules = self.peak_match_rules.max(match_rules.len());
 
-        added
+        Ok(added)
     }
 
     /// The most match rules that the peer had at a time, since this instance of the bus has it.
@@ -126,8 +130,12 @@ impl Peer {
         self.peak_match_rules
     }
 
-    /// Remove the first rule that matches.
-    pub fn remove_match_rule(&mut self, rule: OwnedMatchRule) -> zbus::fdo::Result<()> {
+    /// Remove the match rule that `rule` spells out.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`MatchRules::remove`].
+    pub fn remove_match_rule(&mut self, rule: &str) -> zbus::fdo::Result<()> {
         self.client.match_rules_mut().remove(rule)
     }
 

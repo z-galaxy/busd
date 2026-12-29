@@ -11,6 +11,33 @@ use zbus::{
 
 use super::*;
 
+/// A rule can be as long as the other buses take it, and no longer. The bus adds and removes no
+/// rule that isn't valid.
+#[test]
+fn invalid_rules() {
+    let mut rules = MatchRules::default();
+    let of_len = |len| format!("arg0='{}'", "x".repeat(len - "arg0=''".len()));
+
+    assert!(rules.add(&of_len(MAX_LEN)).unwrap());
+    for rule in [&*of_len(MAX_LEN + 1), "no rule", "path='a'", "x='y'"] {
+        let added = rules.add(rule);
+        assert!(
+            matches!(added, Err(Error::MatchRuleInvalid(_))),
+            "{added:?}"
+        );
+        let removed = rules.remove(rule);
+        assert!(
+            matches!(removed, Err(Error::MatchRuleInvalid(_))),
+            "{removed:?}"
+        );
+    }
+    let removed = rules.remove("arg0='y'");
+    assert!(
+        matches!(removed, Err(Error::MatchRuleNotFound(_))),
+        "{removed:?}"
+    );
+}
+
 /// Each key of a rule is checked against the part of the message that it's about, and all of them
 /// have to match.
 #[test]
@@ -213,7 +240,7 @@ fn single_argument() {
 fn many_rules_and_a_large_body() {
     let mut rules = MatchRules::default();
     for i in 0..1000 {
-        rules.add(OwnedMatchRule::try_from(format!("arg1='{i}'").as_str()).unwrap());
+        rules.add(&format!("arg1='{i}'")).unwrap();
     }
     let msg = signal().build(&(vec![0u8; 16 * 1024 * 1024], "x")).unwrap();
 
@@ -222,8 +249,7 @@ fn many_rules_and_a_large_body() {
 
 /// Whether `rule` matches `msg`, with the owners of [`names`].
 fn matches(rule: &str, msg: &Message) -> bool {
-    let mut rules = MatchRules::default();
-    rules.add(OwnedMatchRule::try_from(rule).unwrap());
+    let rules = MatchRules::new(&[rule]).unwrap();
 
     rules.matches(&Facts::new(msg, &msg.header()), &names())
 }

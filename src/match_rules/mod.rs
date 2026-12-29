@@ -3,7 +3,10 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use zbus::{OwnedMatchRule, Type};
+use zbus::{
+    fdo::{Error, Result},
+    MatchRule, OwnedMatchRule, Type,
+};
 
 use crate::name_registry::NameRegistry;
 
@@ -15,25 +18,45 @@ pub use facts::Facts;
 pub struct MatchRules(HashSet<OwnedMatchRule>);
 
 impl MatchRules {
+    /// The rules that `rules` spell out.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`MatchRules::add`].
+    pub fn new(rules: &[&str]) -> Result<Self> {
+        let mut match_rules = Self::default();
+        for rule in rules {
+            match_rules.add(rule)?;
+        }
+
+        Ok(match_rules)
+    }
+
     /// Whether any of the rules matches the message of `facts`. `names` tells the owners of the
     /// well-known names.
     pub fn matches(&self, facts: &Facts<'_>, names: &NameRegistry) -> bool {
         self.0.iter().any(|rule| facts.satisfy(rule, names))
     }
 
-    /// Add `rule`.
+    /// Add the rule that `rule` spells out.
     ///
     /// Whether the rule was not among the rules already: a rule that is there is not added twice.
-    pub fn add(&mut self, rule: OwnedMatchRule) -> bool {
-        self.0.insert(rule)
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rule` spells out no valid rule.
+    pub fn add(&mut self, rule: &str) -> Result<bool> {
+        Ok(self.0.insert(parse(rule)?))
     }
 
-    /// Remove the first rule that matches.
-    pub fn remove(&mut self, rule: OwnedMatchRule) -> zbus::fdo::Result<()> {
-        if !self.0.remove(&rule) {
-            return Err(zbus::fdo::Error::MatchRuleNotFound(
-                "No such match rule".to_string(),
-            ));
+    /// Remove the rule that `rule` spells out.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rule` spells out no valid rule, or one that is not among the rules.
+    pub fn remove(&mut self, rule: &str) -> Result<()> {
+        if !self.0.remove(&parse(rule)?) {
+            return Err(Error::MatchRuleNotFound("No such match rule".to_string()));
         }
 
         Ok(())
@@ -53,6 +76,25 @@ impl MatchRules {
         self.0.iter()
     }
 }
+
+/// The rule that `rule` spells out.
+fn parse(rule: &str) -> Result<OwnedMatchRule> {
+    if rule.len() > MAX_LEN {
+        return Err(Error::MatchRuleInvalid(format!(
+            "A match rule can't be longer than {MAX_LEN} bytes"
+        )));
+    }
+
+    let rule = MatchRule::try_from(rule).map_err(|e| Error::MatchRuleInvalid(e.to_string()))?;
+
+    // The parsed rule has room for many more arguments than it has, which takes 4 KiB. A copy of it
+    // has room for its own arguments alone.
+    Ok(rule.to_owned().into())
+}
+
+/// How many bytes long a rule can be. The reference implementation of D-Bus and dbus-broker have
+/// the same limit.
+const MAX_LEN: usize = 1024;
 
 #[cfg(test)]
 mod tests;
