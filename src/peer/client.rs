@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::mem;
 use std::rc::Rc;
 
 use zbus::names::OwnedUniqueName;
@@ -76,6 +78,12 @@ impl Client {
     #[cfg(target_os = "linux")]
     pub(crate) fn paused(&mut self) -> &mut Option<Reader> {
         &mut self.paused
+    }
+
+    /// The client's match rules, which this takes from the client, to hand them over.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_match_rules(&mut self) -> MatchRules {
+        mem::take(&mut self.match_rules)
     }
 
     /// The hand-over of the client's connection, with the unread bytes of the client's reader.

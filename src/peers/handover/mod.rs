@@ -14,7 +14,7 @@ use futures_util::future::{select, Either};
 use serde::{Deserialize, Serialize};
 use zbus::{
     names::{OwnedUniqueName, OwnedWellKnownName},
-    Type,
+    OwnedMatchRule, Type,
 };
 use zruntime::spawn_local;
 
@@ -154,19 +154,21 @@ impl Peers {
         let mut handed_over = Vec::new();
         let mut peers = Vec::new();
         for (_, peer) in routing.peers.drain() {
+            let greeted = peer.greeted();
+            let mut client = peer.into_client();
             peers.push(PeerState {
-                id: peer.client().id() as u64,
-                greeted: peer.greeted(),
-                match_rules: peer.client().match_rules().clone(),
+                id: client.id() as u64,
+                greeted,
+                match_rules: client.take_match_rules().into_hand_over(),
             });
-            handed_over.push(peer.into_client());
+            handed_over.push(client);
         }
         let mut monitors = Vec::new();
         for monitor in mem::take(&mut routing.monitors).into_values() {
-            let client = monitor.into_client();
+            let mut client = monitor.into_client();
             monitors.push(MonitorState {
                 id: client.id() as u64,
-                match_rules: client.match_rules().clone(),
+                match_rules: client.take_match_rules().into_hand_over(),
             });
             handed_over.push(client);
         }
@@ -279,11 +281,12 @@ impl Peers {
                 id,
                 handover: client.connection,
                 greeted: true,
-                match_rules: Default::default(),
+                match_rules: Vec::new(),
             };
             match Peer::handed_over(client, &self.inner.users).await {
                 Ok((peer, stream)) => {
-                    let monitor = peer.become_monitor(state.match_rules);
+                    let match_rules = MatchRules::taken_over(state.match_rules, peer.user());
+                    let monitor = peer.become_monitor(match_rules);
                     restored_monitors.push((monitor, stream.into_inner()));
                 }
                 Err(e) => {
@@ -449,7 +452,7 @@ pub(crate) struct PeerState {
     pub(crate) id: u64,
     /// Whether the peer called `Hello`.
     pub(crate) greeted: bool,
-    pub(crate) match_rules: MatchRules,
+    pub(crate) match_rules: Vec<OwnedMatchRule>,
 }
 
 /// A monitor, as the bus hands it over.
@@ -457,7 +460,7 @@ pub(crate) struct PeerState {
 pub(crate) struct MonitorState {
     /// The number of the peer that became the monitor.
     pub(crate) id: u64,
-    pub(crate) match_rules: MatchRules,
+    pub(crate) match_rules: Vec<OwnedMatchRule>,
 }
 
 /// A well-known name, as the bus hands it over: its owner first, then those that queue for it, in

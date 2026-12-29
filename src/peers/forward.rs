@@ -151,7 +151,7 @@ impl Rejection {
             ),
             Self::QuotaExceeded => (
                 "org.freedesktop.DBus.Error.LimitsExceeded",
-                "Sending user's quota exceeded",
+                fdo::QUOTA_EXCEEDED,
             ),
             Self::ServiceUnknown => (
                 "org.freedesktop.DBus.Error.ServiceUnknown",

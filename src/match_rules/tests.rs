@@ -10,17 +10,66 @@ use zbus::{
 };
 
 use super::*;
+use crate::user::Users;
+
+/// The bus takes as many rules as it may keep for the user of the client, whether they are of one
+/// client or of several, and as many more as the client then removes.
+#[test]
+fn rules_of_a_user() {
+    let user = user(Resources {
+        num_match_rules: 3,
+        ..Resources::MAX_PER_USER
+    });
+    let is_quota_exceeded = |result| matches!(result, Err(Error::LimitsExceeded(_)));
+    let mut first = MatchRules::new(&["arg0='1'", "arg0='2'"], &user).unwrap();
+    {
+        let mut second = MatchRules::default();
+        assert!(second.add("arg0='1'", &user).unwrap());
+
+        assert!(is_quota_exceeded(second.add("arg0='2'", &user)));
+        assert!(is_quota_exceeded(first.add("arg0='3'", &user)));
+        assert_eq!((first.len(), second.len()), (2, 1));
+        // A rule that the client has already takes no more.
+        assert!(!first.add("arg0='1'", &user).unwrap());
+
+        first.remove("arg0='1'").unwrap();
+        assert!(second.add("arg0='2'", &user).unwrap());
+        assert!(is_quota_exceeded(first.add("arg0='1'", &user)));
+    }
+    assert!(first.add("arg0='1'", &user).unwrap());
+}
+
+/// The rules that another instance of the bus handed over count for the user of the client, however
+/// many they are.
+#[test]
+#[cfg(target_os = "linux")]
+fn rules_taken_over() {
+    let user = user(Resources {
+        num_match_rules: 1,
+        ..Resources::MAX_PER_USER
+    });
+    let rules = ["arg0='1'", "arg0='2'"].map(|rule| OwnedMatchRule::try_from(rule).unwrap());
+    let mut rules = MatchRules::taken_over(rules.into(), &user);
+    assert_eq!(rules.len(), 2);
+
+    rules.remove("arg0='1'").unwrap();
+    let added = rules.add("arg0='3'", &user);
+    assert!(matches!(added, Err(Error::LimitsExceeded(_))), "{added:?}");
+    rules.remove("arg0='2'").unwrap();
+    assert!(rules.add("arg0='3'", &user).unwrap());
+}
 
 /// A rule can be as long as the other buses take it, and no longer. The bus adds and removes no
 /// rule that isn't valid.
 #[test]
 fn invalid_rules() {
+    let user = user(Resources::MAX_PER_USER);
     let mut rules = MatchRules::default();
     let of_len = |len| format!("arg0='{}'", "x".repeat(len - "arg0=''".len()));
 
-    assert!(rules.add(&of_len(MAX_LEN)).unwrap());
+    assert!(rules.add(&of_len(MAX_LEN), &user).unwrap());
     for rule in [&*of_len(MAX_LEN + 1), "no rule", "path='a'", "x='y'"] {
-        let added = rules.add(rule);
+        let added = rules.add(rule, &user);
         assert!(
             matches!(added, Err(Error::MatchRuleInvalid(_))),
             "{added:?}"
@@ -239,8 +288,9 @@ fn single_argument() {
 #[timeout(10000)]
 fn many_rules_and_a_large_body() {
     let mut rules = MatchRules::default();
+    let user = user(Resources::MAX_PER_USER);
     for i in 0..1000 {
-        rules.add(&format!("arg1='{i}'")).unwrap();
+        rules.add(&format!("arg1='{i}'"), &user).unwrap();
     }
     let msg = signal().build(&(vec![0u8; 16 * 1024 * 1024], "x")).unwrap();
 
@@ -249,9 +299,14 @@ fn many_rules_and_a_large_body() {
 
 /// Whether `rule` matches `msg`, with the owners of [`names`].
 fn matches(rule: &str, msg: &Message) -> bool {
-    let rules = MatchRules::new(&[rule]).unwrap();
+    let rules = MatchRules::new(&[rule], &user(Resources::MAX_PER_USER)).unwrap();
 
     rules.matches(&Facts::new(msg, &msg.header()), &names())
+}
+
+/// A user that the bus keeps up to `max` for.
+fn user(max: Resources) -> User {
+    Users::new(max).user(1)
 }
 
 /// The names that `:busd.1` and `:busd.2` own.

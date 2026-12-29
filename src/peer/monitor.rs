@@ -20,15 +20,11 @@ impl Monitor {
         &self.client
     }
 
-    /// Whether the monitor gets the message of `facts`. A monitor without match rules gets every
-    /// message. Otherwise it gets the messages that one of its rules matches, and the messages for
-    /// the monitor itself.
+    /// Whether the monitor gets the message of `facts`. It gets the messages that one of its match
+    /// rules matches, and the messages for the monitor itself.
     pub fn interested(&self, facts: &Facts<'_>, name_registry: &NameRegistry) -> bool {
-        let match_rules = self.client.match_rules();
-
-        match_rules.is_empty()
-            || facts.header().destination() == Some(&BusName::from(self.client.unique_name()))
-            || match_rules.matches(facts, name_registry)
+        facts.header().destination() == Some(&BusName::from(self.client.unique_name()))
+            || self.client.match_rules().matches(facts, name_registry)
     }
 
     /// The monitor, as a client of the bus, as a mutable reference.

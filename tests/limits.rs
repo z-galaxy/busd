@@ -1,7 +1,7 @@
 //! The limits on what the bus keeps for each user.
 #![cfg(feature = "testing")]
 
-use std::{collections::HashSet, fs::File, num::NonZeroUsize, os::fd::AsFd};
+use std::{collections::HashSet, fs::File, num::NonZeroUsize, os::fd::AsFd, slice};
 
 use anyhow::{ensure, Context};
 use busd::{
@@ -15,7 +15,12 @@ use busd::{
 use futures_util::StreamExt;
 use ntest::timeout;
 use tracing::instrument;
-use zbus::{message, wire::Fd, Connection, Message, MessageStream};
+use zbus::{
+    fdo::{self, DBusProxy, MonitoringProxy},
+    message,
+    wire::Fd,
+    Connection, MatchRule, Message, MessageStream,
+};
 use zruntime::unblock;
 
 /// The bus refuses a connection beyond the file descriptors that it may keep for the user of the
@@ -119,6 +124,41 @@ fn large_message_after_a_small_one() {
         ..Resources::MAX_PER_USER
     };
     busd::testing::block_on(with_max_per_user(max, large_message_after_a_small_one_));
+}
+
+/// The bus refuses match rules beyond those that it may keep for the user of the client, whether
+/// the client adds them or becomes a monitor with them. The client stays as it was. The bus takes
+/// another rule once a client of that user removes one.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn match_rules() {
+    init_tracing();
+
+    let max = Resources {
+        num_match_rules: 2,
+        ..Resources::MAX_PER_USER
+    };
+    busd::testing::block_on(with_max_per_user(max, match_rules_));
+}
+
+/// A monitor that asks for no match rule has as many as one that asks for the empty rule: one.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn monitor_of_every_message() {
+    init_tracing();
+
+    let max = Resources {
+        num_match_rules: 1,
+        ..Resources::MAX_PER_USER
+    };
+    let empty = MatchRule::try_from("").unwrap();
+    for rules in [&[], slice::from_ref(&empty)] {
+        busd::testing::block_on(with_max_per_user(max, |bus| {
+            monitor_of_every_message_(bus, rules)
+        }));
+    }
 }
 
 async fn connections_(bus: TestBus) -> anyhow::Result<()> {
@@ -340,6 +380,56 @@ async fn large_message_after_a_small_one_(bus: TestBus) -> anyhow::Result<()> {
         anyhow::Ok(())
     })
     .await
+}
+
+async fn match_rules_(bus: TestBus) -> anyhow::Result<()> {
+    let first = DBusProxy::new(&bus.connect().await?).await?;
+    let client = bus.connect().await?;
+    let second = DBusProxy::new(&client).await?;
+    let [a, b] = ["member='A'", "member='B'"].map(|rule| MatchRule::try_from(rule).unwrap());
+    first.add_match_rule(a.clone()).await?;
+    second.add_match_rule(a.clone()).await?;
+
+    let added = second.add_match_rule(b.clone()).await;
+    ensure!(
+        matches!(added, Err(fdo::Error::LimitsExceeded(_))),
+        "the client that adds a rule got {added:?}"
+    );
+    let monitoring = MonitoringProxy::new(&client).await?;
+    let monitored = monitoring.become_monitor(slice::from_ref(&b), 0).await;
+    ensure!(
+        matches!(monitored, Err(fdo::Error::LimitsExceeded(_))),
+        "the client that becomes a monitor got {monitored:?}"
+    );
+    // The bus would disconnect a monitor that calls it.
+    check_served(&client).await?;
+    let other = bus.connect_as(1_000_001, uid(1)).await?;
+    DBusProxy::new(&other)
+        .await?
+        .add_match_rule(b.clone())
+        .await?;
+
+    first.remove_match_rule(a).await?;
+    second.add_match_rule(b).await?;
+
+    Ok(())
+}
+
+async fn monitor_of_every_message_(bus: TestBus, rules: &[MatchRule<'_>]) -> anyhow::Result<()> {
+    let monitor = bus.connect().await?;
+    MonitoringProxy::new(&monitor)
+        .await?
+        .become_monitor(rules, 0)
+        .await?;
+
+    let client = DBusProxy::new(&bus.connect().await?).await?;
+    let added = client.add_match_rule("member='A'".try_into()?).await;
+    ensure!(
+        matches!(added, Err(fdo::Error::LimitsExceeded(_))),
+        "with a monitor of {rules:?}, another client got {added:?}"
+    );
+
+    Ok(())
 }
 
 /// A client of the user `uid(1)`, and the stream of the messages that it gets. The client reads

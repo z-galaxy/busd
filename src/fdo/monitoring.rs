@@ -39,12 +39,21 @@ impl Peers {
     /// message if there are none. Since it is no longer a peer, it lets go of its names, and of its
     /// unique name last. The reply comes before the signals of those names, because some clients,
     /// such as `busctl monitor`, get confused otherwise.
+    ///
+    /// Like dbus-broker, the bus treats an empty list as one empty match rule. That rule matches
+    /// every message, and counts as one of the user's rules.
     fn become_monitor(&self, header: &Header<'_>, match_rules: &[&str]) -> Result<Answer> {
         let Some(owner) = header.sender().map(|sender| sender.to_owned()) else {
             return Err(Error::Failed("The call has no sender".to_string()));
         };
         self.ensure_privileged(&owner)?;
-        let match_rules = MatchRules::new(match_rules)?;
+        let user = self.routing().peer(&owner)?.user().clone();
+        let match_rules = if match_rules.is_empty() {
+            &[""]
+        } else {
+            match_rules
+        };
+        let match_rules = MatchRules::new(match_rules, &user)?;
         if !self.make_monitor(&owner, match_rules) {
             return Err(Error::NameHasNoOwner(format!("No such peer: {owner}")));
         }

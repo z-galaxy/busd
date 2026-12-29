@@ -210,12 +210,13 @@ async fn call_to_a_missing_client(max: Resources) -> zbus::Result<Message> {
     reply
 }
 
-/// The next instance keeps the clients, and the calls that wait for their replies, as objects of
-/// their users, as the instance that handed them over did: with as many objects as those make for
-/// their user, it takes no other client of the user, until the call gets its reply.
+/// Like the instance that hands over, the next one keeps the clients, their match rules, and the
+/// calls that wait for their replies, for their users. If those are all that it may keep for their
+/// user, it takes no other match rule until a client removes one, and no other client until the
+/// call gets its reply.
 #[test]
 #[timeout(30000)]
-fn users_keep_their_objects() {
+fn what_the_bus_keeps_for_users_is_handed_over() {
     init_tracing();
 
     busd::testing::block_on(async {
@@ -233,16 +234,30 @@ fn users_keep_their_objects() {
             }
         });
         let ping = next_message(&mut calls, |msg| is_call(msg, "Ping")).await;
+        let service_dbus = DBusProxy::new(&service).await.unwrap();
+        let caller_dbus = DBusProxy::new(&caller).await.unwrap();
+        service_dbus.add_match_rule(signal_rule("A")).await.unwrap();
 
         // The two clients and the call are all of the objects that the next instance keeps for
         // their user, the user of the tests.
         let max = Resources {
+            num_match_rules: 1,
             num_objects: 3,
             ..Resources::MAX_PER_USER
         };
         let handover = bus.hand_over().await;
         let next = Bus::take_over(handover, None, Rc::default(), max);
         let bus = Running::new(next.await.unwrap());
+        let added = caller_dbus.add_match_rule(signal_rule("B")).await;
+        assert!(
+            matches!(added, Err(fdo::Error::LimitsExceeded(_))),
+            "the client that adds a rule got {added:?}"
+        );
+        service_dbus
+            .remove_match_rule(signal_rule("A"))
+            .await
+            .unwrap();
+        caller_dbus.add_match_rule(signal_rule("B")).await.unwrap();
         let refused = connection::Builder::address(address.as_str()).build().await;
         assert!(refused.is_err(), "the bus took another client of the user");
 

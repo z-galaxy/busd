@@ -247,25 +247,28 @@ const VERSION: u32 = 4;
 
 #[cfg(test)]
 mod tests {
-    use zbus::names::{OwnedUniqueName, OwnedWellKnownName};
+    use zbus::{
+        names::{OwnedUniqueName, OwnedWellKnownName},
+        OwnedMatchRule,
+    };
 
     use super::*;
-    use crate::match_rules::MatchRules;
 
     #[test]
     fn state() {
         let name = |id: u32| OwnedUniqueName::try_from(format!(":busd.{id}")).unwrap();
+        let rule = OwnedMatchRule::try_from("type='signal',sender='org.zbus.Test'").unwrap();
         let state = State {
             guid: zbus::Guid::generate().into(),
             last_id: 3,
             peers: vec![PeerState {
                 id: 1,
                 greeted: true,
-                match_rules: MatchRules::new(&["type='signal',sender='org.zbus.Test'"]).unwrap(),
+                match_rules: vec![rule],
             }],
             monitors: vec![MonitorState {
                 id: 3,
-                match_rules: MatchRules::default(),
+                match_rules: Vec::new(),
             }],
             names: vec![NameState {
                 name: OwnedWellKnownName::try_from("org.zbus.Test").unwrap(),
@@ -348,8 +351,7 @@ mod tests {
     /// The state that `encoding_of_the_state_is_pinned` encodes.
     fn pinned_state() -> State {
         let name = |id: u32| OwnedUniqueName::try_from(format!(":busd.{id}")).unwrap();
-        // At most one rule per peer, because a peer's rules are in no particular order.
-        let rules = |rule| MatchRules::new(&[rule]).unwrap();
+        let rules = |rule: &str| vec![OwnedMatchRule::try_from(rule).unwrap()];
 
         State {
             guid: zbus::Guid::from_static_str("0123456789abcdef0123456789abcdef")
@@ -365,7 +367,7 @@ mod tests {
                 PeerState {
                     id: 2,
                     greeted: false,
-                    match_rules: MatchRules::default(),
+                    match_rules: Vec::new(),
                 },
             ],
             monitors: vec![MonitorState {

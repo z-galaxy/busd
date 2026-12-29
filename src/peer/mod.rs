@@ -8,6 +8,8 @@ pub use monitor::*;
 use crate::trace;
 use anyhow::{Context, Result};
 use std::rc::Rc;
+#[cfg(target_os = "linux")]
+use zbus::OwnedMatchRule;
 use zbus::{fdo::ConnectionCredentials, OwnedGuid};
 
 #[cfg(target_os = "linux")]
@@ -118,8 +120,9 @@ impl Peer {
     ///
     /// Same as [`MatchRules::add`].
     pub fn add_match_rule(&mut self, rule: &str) -> zbus::fdo::Result<bool> {
+        let user = self.user().clone();
         let match_rules = self.client.match_rules_mut();
-        let added = match_rules.add(rule)?;
+        let added = match_rules.add(rule, &user)?;
         self.peak_match_rules = self.peak_match_rules.max(match_rules.len());
 
         Ok(added)
@@ -166,9 +169,9 @@ impl Peer {
 
     /// The peer that another instance of the bus handed over, `client`.
     ///
-    /// Its connection is charged to its user among `users`, whatever the quota of the user. It
-    /// fails if its credentials can't be looked up, which tell its user, or if its socket can't go
-    /// on the `LocalRuntime` that the calling thread runs.
+    /// Its connection and its match rules are charged to its user among `users`, whatever the quota
+    /// of the user. It fails if its credentials can't be looked up, which tell its user, or if its
+    /// socket can't go on the `LocalRuntime` that the calling thread runs.
     #[cfg(target_os = "linux")]
     pub(crate) async fn handed_over(client: HandedOver, users: &Users) -> Result<(Self, Stream)> {
         let HandedOver {
@@ -193,6 +196,7 @@ impl Peer {
         let user = users.user(uid);
         let (reader, connection) = Connection::taken_over(handover, unique_name(id), &user)?;
         trace!("handed over: {:?}", connection);
+        let match_rules = MatchRules::taken_over(match_rules, &user);
         let client = Client::new(Rc::new(connection), id, match_rules);
 
         // The bus gives the peer its policy as it adds the peer.
@@ -249,8 +253,8 @@ pub(crate) struct HandedOver {
     pub(crate) handover: connection::Handover,
     /// Whether the client called `Hello`.
     pub(crate) greeted: bool,
-    /// The match rules that the client added.
-    pub(crate) match_rules: MatchRules,
+    /// The match rules that the client added, from [`MatchRules::into_hand_over`].
+    pub(crate) match_rules: Vec<OwnedMatchRule>,
 }
 
 /// The number of the bus itself, which no client has.
