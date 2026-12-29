@@ -97,7 +97,7 @@ simple-mermaid = "0.2.0"
 # Reads and writes the sockets of the clients, with the file descriptors that go along with the
 # bytes, checks the socket to listen on that systemd passes, and tells a stale socket file from one
 # that a bus listens on.
-zocket = "0.2.1"
+zocket = "0.3.0"
 # The system calls that busd makes itself, besides zocket's on sockets.
 libc = "0.2.191"
 
