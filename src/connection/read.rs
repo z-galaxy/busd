@@ -16,6 +16,7 @@ use zbus::{
     message::{Flags, PrimaryHeader},
     Message, OwnedGuid,
 };
+use zocket::Socket;
 use zruntime::{net::unix::UnixStream, Local};
 
 use super::handshake::{write_answer, Server};
@@ -456,12 +457,12 @@ fn poll_recv(
     fd_sets: &mut VecDeque<usize>,
     fds_dropped: &mut bool,
 ) -> Poll<zbus::Result<usize>> {
-    let zocket::Received {
-        len: read,
-        fds: mut came,
-        control_truncated,
-        ..
-    } = ready!(stream.poll_read_with(cx, |stream| zocket::recvmsg(stream, room)))?;
+    let (read, control_truncated, mut came) = ready!(stream.poll_read_with(cx, |stream| {
+        let msg = Socket::new(stream).recv(room)?;
+        let len = msg.bytes().len();
+
+        Ok((len, msg.is_control_truncated(), msg.into_fds()))
+    }))?;
     if *fds_dropped {
         came.clear();
     } else if control_truncated {

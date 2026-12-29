@@ -4,12 +4,13 @@
 //! The reader of the client's messages runs the handshake, with `Reader::authenticate`: it reads
 //! the client's lines, has the [`Server`] answer each, and writes the answers back.
 
-use std::{io::IoSlice, str};
+use std::str;
 
 use zbus::{
     connection::handshake::{AuthMechanism, Command},
     OwnedGuid,
 };
+use zocket::{Message, Socket};
 use zruntime::{net::unix::UnixStream, Local};
 
 use crate::trace;
@@ -144,7 +145,7 @@ pub(super) async fn write_answer(stream: &UnixStream<Local>, answer: &Command) -
     while written < line.len() {
         let rest = &line.as_bytes()[written..];
         written += stream
-            .write_with(|stream| zocket::sendmsg(stream, &[IoSlice::new(rest)], &[]))
+            .write_with(|stream| Socket::new(stream).send(&Message::new(rest)))
             .await?;
     }
 
