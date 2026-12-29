@@ -32,6 +32,7 @@ use crate::{
     match_rules::MatchRules,
     peer::SEND_TIMEOUT,
     peers::MAX_BATCH_BYTES,
+    testing::call_bus,
 };
 
 /// A client that sends a last signal and shuts its writes down, once the bus settled, but before it
@@ -205,7 +206,7 @@ fn bus_hands_over_once_the_calls_under_way_are_answered() {
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
-        let ping = call_bus("GetId").build(&()).unwrap();
+        let ping = call_bus("GetId", &()).unwrap();
         caller.send(&ping).await.unwrap();
         let replies = replies_until(&mut messages, &pass, &ping).await;
         assert_eq!(replies, [&pass, &ping].map(serial));
@@ -248,7 +249,7 @@ fn signal_that_follows_a_reply_is_part_of_the_call() {
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
-        let ping = call_bus("GetId").build(&()).unwrap();
+        let ping = call_bus("GetId", &()).unwrap();
         caller.send(&ping).await.unwrap();
         let mut got = Vec::new();
         loop {
@@ -315,9 +316,7 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
         .unwrap();
     caller.send(&pass).await.unwrap();
     peers.hook().gate.reached().await;
-    let calls: Vec<_> = (0..MANY)
-        .map(|_| call_bus("GetId").build(&()).unwrap())
-        .collect();
+    let calls: Vec<_> = (0..MANY).map(|_| call_bus("GetId", &()).unwrap()).collect();
     caller.send_all(&calls).await.unwrap();
     // The queue is full, and a call waits for room in it, besides the call under way. Each of
     // these calls is a chore of the bus.
@@ -342,7 +341,7 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
     let _next = handed_over.take_over(carry).await;
     // And nothing twice: the reply to a call made now, and a signal emitted now, come right after
     // the others.
-    let ping = call_bus("GetId").build(&()).unwrap();
+    let ping = call_bus("GetId", &()).unwrap();
     caller.send(&ping).await.unwrap();
     caller
         .emit_signal(None::<()>, GATED_PATH, GATED_INTERFACE, "Passed", &MANY)
@@ -388,8 +387,8 @@ fn reload_under_way_holds_a_hand_over_up() {
         let peers = bus.peers().clone();
         let (caller, _socket) = connect(&bus, 1).await;
         let mut messages = MessageStream::from(&caller);
-        let reload = call_bus("ReloadConfig").build(&()).unwrap();
-        let get_id = call_bus("GetId").build(&()).unwrap();
+        let reload = call_bus("ReloadConfig", &()).unwrap();
+        let get_id = call_bus("GetId", &()).unwrap();
 
         caller.send(&reload).await.unwrap();
         caller.send(&get_id).await.unwrap();
@@ -531,13 +530,13 @@ fn peer_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
         caller.send(&pass).await.unwrap();
         peers.hook().gate.reached().await;
         let calls: Vec<_> = (0..QUEUED.get())
-            .map(|_| call_bus("GetId").build(&()).unwrap())
+            .map(|_| call_bus("GetId", &()).unwrap())
             .collect();
         caller.send_all(&calls).await.unwrap();
         until(|| peers.inner.chores.running() == QUEUED.get() + 1).await;
         // The peer calls the bus, and sends an invalid header after the call. The task that serves
         // it takes both in one batch, and waits for room in the queue.
-        let get_id = call_bus("GetId").build(&()).unwrap();
+        let get_id = call_bus("GetId", &()).unwrap();
         let mut bytes = get_id.data().to_vec();
         bytes.extend([b'x'; 16]);
         socket.write_all(&bytes).unwrap();
@@ -929,13 +928,6 @@ async fn replies_until(
             return replies;
         }
     }
-}
-
-/// A call to the bus of `member` of its interface, to build with its body.
-fn call_bus(member: &str) -> message::Builder<'_> {
-    Message::method_call(fdo::PATH, member)
-        .interface(fdo::BUS_NAME)
-        .destination(fdo::BUS_NAME)
 }
 
 /// The serial of `msg`.

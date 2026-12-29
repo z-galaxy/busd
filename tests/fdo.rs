@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context};
-use busd::testing::{connect, init_tracing, with_bus};
+use busd::testing::{call_bus, connect, init_tracing, with_bus};
 use futures_util::{future::try_join, stream::StreamExt};
 use ntest::timeout;
 use tracing::instrument;
@@ -490,14 +490,6 @@ async fn burst(conn: &Connection, calls: &[Message]) -> anyhow::Result<Vec<Messa
         .context("the bus held up its replies")??;
 
     Ok(replies)
-}
-
-/// A call to the bus, of `method` with `body`.
-fn call_bus<B>(method: &str, body: &B) -> zbus::Result<Message>
-where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
-{
-    call(BUS_NAME, method, body)
 }
 
 /// A call to the bus, of `method` of `interface` with `body`.

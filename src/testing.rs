@@ -28,11 +28,13 @@ use std::{
 
 use anyhow::ensure;
 use futures_util::future::{join, select, Either};
+use serde::Serialize;
 use zbus::{
     address::{transport::UnixSocket, Transport},
     connection,
     fdo::ConnectionCredentials,
     names::OwnedUniqueName,
+    wire::DynamicType,
     Address, Connection, Message, OwnedGuid,
 };
 use zruntime::{Event, Local, LocalRuntime, SharedRuntime, Task};
@@ -309,11 +311,7 @@ impl RawClient {
         stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
         read_line(&stream, "AGREE_UNIX_FD")?;
         stream.write_all(b"BEGIN\r\n")?;
-        let hello = Message::method_call("/org/freedesktop/DBus", "Hello")
-            .destination("org.freedesktop.DBus")
-            .interface("org.freedesktop.DBus")
-            .build(&())?;
-        stream.write_all(hello.data())?;
+        stream.write_all(call_bus("Hello", &())?.data())?;
         // Wait for the reply, as clients do, since zbus takes the file descriptors that it reads
         // along with the handshake for those of the first message after it.
         let client = Self(stream);
@@ -425,6 +423,17 @@ impl AsFd for RawClient {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
+}
+
+/// A call to the bus, of `method` with `body`.
+pub fn call_bus<B>(method: &str, body: &B) -> zbus::Result<Message>
+where
+    B: Serialize + DynamicType,
+{
+    Message::method_call(PATH, method)
+        .destination(BUS_NAME)
+        .interface(BUS_NAME)
+        .build(body)
 }
 
 /// How many bytes are in `socket`, yet to be read.

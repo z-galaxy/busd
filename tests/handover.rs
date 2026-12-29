@@ -31,7 +31,7 @@ use busd::{
     peer::SEND_TIMEOUT,
     peers::Peers,
     policy::{Ids, Policy},
-    testing::{self, init_tracing, unix_address, within, WAIT},
+    testing::{self, call_bus, init_tracing, unix_address, within, WAIT},
     user::Resources,
 };
 use futures_util::{
@@ -39,14 +39,13 @@ use futures_util::{
     StreamExt,
 };
 use ntest::timeout;
-use serde::Serialize;
 use zbus::{
     connection,
     fdo::{self, DBusProxy, MonitoringProxy, RequestNameFlags},
     message,
     names::BusName,
     proxy::CacheProperties,
-    wire::{DynamicType, Fd},
+    wire::Fd,
     Connection, MatchRule, Message, MessageStream,
 };
 use zoter::Save;
@@ -1550,7 +1549,7 @@ async fn send_all(conn: Connection, calls: Vec<Message>) -> zbus::Result<()> {
 
 /// The call to the bus to give the caller the `i`th of the names of the test.
 fn request_name_call(i: u32) -> Message {
-    call_bus("RequestName", &(name_of(i), 0_u32))
+    call_bus("RequestName", &(name_of(i), 0_u32)).unwrap()
 }
 
 /// The `i`th of the names that `calls_to_the_bus_get_their_replies` asks for.
@@ -1590,8 +1589,8 @@ impl StuckClient {
     fn connect(path: &Path) -> io::Result<Self> {
         let mut stream = authenticate(path, false)?;
 
-        let hello = call_bus("Hello", &());
-        let unfinished = call_bus("GetId", &());
+        let hello = call_bus("Hello", &()).unwrap();
+        let unfinished = call_bus("GetId", &()).unwrap();
         let unfinished = unfinished.data().bytes();
         let (start, rest) = unfinished.split_at(unfinished.len() - 1);
         // The bus reads what is in its socket as far as its buffer goes, so it has the start of the
@@ -1624,7 +1623,7 @@ impl FdClient {
     /// the reply, which tells that the bus read both the call and `fd`.
     fn connect(path: &Path, fd: impl AsFd) -> io::Result<Self> {
         let mut stream = authenticate(path, true)?;
-        let hello = call_bus("Hello", &());
+        let hello = call_bus("Hello", &()).unwrap();
         send_with_fd(&stream, hello.data().bytes(), fd.as_fd())?;
         reply(&mut stream)?;
 
@@ -1665,7 +1664,7 @@ impl LateClient {
 
     /// End the handshake, and say hello in the same write. Then wait for the reply.
     fn finish(mut self) -> io::Result<()> {
-        let hello = call_bus("Hello", &());
+        let hello = call_bus("Hello", &()).unwrap();
         self.0
             .write_all(&[b"BEGIN\r\n", hello.data().bytes()].concat())?;
 
@@ -1680,7 +1679,7 @@ impl BatchClient {
     /// Connect to the bus at `path`, authenticate and say hello, and wait for the reply.
     fn connect(path: &Path) -> io::Result<Self> {
         let mut stream = authenticate(path, false)?;
-        stream.write_all(call_bus("Hello", &()).data().bytes())?;
+        stream.write_all(call_bus("Hello", &()).unwrap().data().bytes())?;
         reply(&mut stream)?;
 
         Ok(Self(stream))
@@ -1794,18 +1793,6 @@ fn read_line(stream: &mut UnixStream) -> io::Result<String> {
     line.truncate(line.len() - 2);
 
     String::from_utf8(line).map_err(io::Error::other)
-}
-
-/// A call to `method` of the bus, with `body`.
-fn call_bus<B>(method: &str, body: &B) -> Message
-where
-    B: Serialize + DynamicType,
-{
-    Message::method_call(BUS_PATH, method)
-        .destination(BUS_NAME)
-        .interface(BUS_NAME)
-        .build(body)
-        .unwrap()
 }
 
 /// Have `conn` ask the bus for the signals that match `rule`, and return the messages that `conn`
