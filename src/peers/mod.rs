@@ -19,6 +19,7 @@ use crate::{
     match_rules::MatchRules,
     peer::{Peer, Stream},
     policy::{Ids, PeerPolicy, Policy},
+    process::max_open_fds,
     user::{Resources, Users},
 };
 
@@ -188,7 +189,8 @@ impl Peers {
         };
         let policy = Policy::new(&config, &ids, self.inner.uid);
         self.set_policy(Rc::new(policy));
-        self.users().set_max(config.limits.max_per_user());
+        self.users()
+            .set_max(config.limits.max_per_user(max_open_fds()));
 
         Some(Ok(()))
     }

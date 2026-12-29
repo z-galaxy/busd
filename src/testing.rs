@@ -25,6 +25,8 @@ use std::{
     sync::OnceLock,
     time::Duration,
 };
+#[cfg(target_os = "linux")]
+use std::{collections::HashSet, fs, ptr};
 
 use anyhow::ensure;
 use futures_util::future::{join, select, Either};
@@ -500,6 +502,35 @@ pub fn kill(child: &Child, signal: c_int) -> io::Result<()> {
     let pid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
     // SAFETY: The call has no preconditions.
     if unsafe { libc::kill(pid, signal) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Lower the limit of open file descriptors of the process of `child`, so that it can open only
+/// `num_spare` more.
+#[cfg(target_os = "linux")]
+pub fn limit_spare_fds(child: &Child, num_spare: usize) -> io::Result<()> {
+    let mut open = HashSet::new();
+    for entry in fs::read_dir(format!("/proc/{}/fd", child.id()))? {
+        let fd = entry?.file_name().into_string().ok();
+        open.extend(fd.and_then(|fd| fd.parse::<libc::rlim_t>().ok()));
+    }
+    // A process gets the lowest free number for each file descriptor that it opens, and none that
+    // reaches the limit.
+    let limit = (0..)
+        .filter(|fd| !open.contains(fd))
+        .nth(num_spare)
+        .expect("a free number");
+    let limit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    let pid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+    // SAFETY: `limit` is the `rlimit` that the call reads, and the null pointer has it write no
+    // other.
+    if unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, ptr::null_mut()) } < 0 {
         return Err(io::Error::last_os_error());
     }
 

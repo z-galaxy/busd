@@ -32,8 +32,11 @@ impl Limits {
         *limit = value;
     }
 
-    /// How much the bus keeps for each user at most.
-    pub fn max_per_user(&self) -> Resources {
+    /// How much the bus keeps for each user at most, if it can have `max_open_fds` file descriptors
+    /// open.
+    ///
+    /// The quota of file descriptors is a quarter of those at most, whatever the limits.
+    pub fn max_per_user(&self, max_open_fds: usize) -> Resources {
         let of_all_connections = |max: u64| {
             let max = max.saturating_mul(self.max_connections_per_user);
 
@@ -42,7 +45,7 @@ impl Limits {
 
         Resources {
             num_bytes: of_all_connections(self.max_outgoing_bytes),
-            num_fds: of_all_connections(self.max_outgoing_unix_fds),
+            num_fds: of_all_connections(self.max_outgoing_unix_fds).min(max_open_fds / 4),
             num_match_rules: of_all_connections(self.max_match_rules_per_connection),
             // No limit of the configuration is about these.
             ..Resources::MAX_PER_USER
@@ -78,7 +81,10 @@ mod tests {
     /// limits.
     #[test]
     fn default_maximum() {
-        assert_eq!(Limits::default().max_per_user(), Resources::MAX_PER_USER);
+        assert_eq!(
+            Limits::default().max_per_user(usize::MAX),
+            Resources::MAX_PER_USER
+        );
     }
 
     /// The limits are for each of the connections that a user may have, and the maximum for all of
@@ -93,12 +99,24 @@ mod tests {
         };
 
         assert_eq!(
-            limits.max_per_user(),
+            limits.max_per_user(usize::MAX),
             Resources {
                 num_bytes: usize::MAX,
                 num_fds: 30,
                 num_match_rules: 20,
                 num_objects: Resources::MAX_PER_USER.num_objects,
+            }
+        );
+    }
+
+    /// The quota of file descriptors is a quarter of those that the bus can have open, at most.
+    #[test]
+    fn maximum_of_open_fds() {
+        assert_eq!(
+            Limits::default().max_per_user(4096),
+            Resources {
+                num_fds: 1024,
+                ..Resources::MAX_PER_USER
             }
         );
     }

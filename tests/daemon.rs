@@ -3,15 +3,6 @@
 
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixDatagram;
-#[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
-use std::{
-    collections::HashSet,
-    io::{self, Write},
-    os::unix::net::UnixStream,
-    process::ChildStderr,
-    ptr,
-    sync::mpsc::{self, Receiver},
-};
 use std::{
     env::temp_dir,
     fs,
@@ -23,7 +14,16 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
+use std::{
+    io::Write,
+    os::unix::net::UnixStream,
+    process::ChildStderr,
+    sync::mpsc::{self, Receiver},
+};
 
+#[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
+use busd::testing::limit_spare_fds;
 #[cfg(target_os = "linux")]
 use busd::testing::unix_address;
 use busd::testing::{address_of, socket_path};
@@ -299,19 +299,8 @@ fn serves_its_clients_out_of_file_descriptors() {
         // Clients stuck in their handshake: busd keeps file descriptors open for each until it
         // disconnects.
         let _held = [authenticating(&path), authenticating(&path)];
-        // From now on, busd can't open another file descriptor: every one below the limit is open,
-        // as the kernel always hands out the lowest free one, the ones held for `_held` included.
-        let pid = busd.child.id();
-        let limit = lowest_free_fd(pid);
-        let limit = libc::rlimit {
-            rlim_cur: limit,
-            rlim_max: limit,
-        };
-        let pid = libc::pid_t::try_from(pid).unwrap();
-        // SAFETY: `limit` is the `rlimit` that the call reads, and the null pointer has it write
-        // no other.
-        let set = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, ptr::null_mut()) };
-        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        // From now on, busd can't open another file descriptor.
+        limit_spare_fds(&busd.child, 0).unwrap();
 
         let late = thread::spawn(move || {
             zruntime::block_on(async {
@@ -397,26 +386,6 @@ fn authenticating(path: &Path) -> UnixStream {
     assert!(reply.starts_with("OK "), "busd replied `{reply}`");
 
     client
-}
-
-/// The lowest file descriptor number that the process `pid` doesn't have open. With its limit of
-/// open file descriptors set to this, the process can't open any more.
-#[cfg(all(target_os = "linux", feature = "tracing-subscriber"))]
-fn lowest_free_fd(pid: u32) -> libc::rlim_t {
-    let open: HashSet<libc::rlim_t> = fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
-        .map(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_str()
-                .unwrap()
-                .parse()
-                .unwrap()
-        })
-        .collect();
-
-    (0..).find(|fd| !open.contains(fd)).unwrap()
 }
 
 /// The lines that busd logs, as it logs them.
