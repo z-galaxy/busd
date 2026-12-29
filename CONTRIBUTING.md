@@ -72,8 +72,8 @@ The summary line:
 * Then summarizes the change, with no prefix naming a package or a part of the code. The summary is
   a single sentence in the imperative ("Add", not "Added" or "Adds"), starts with a capital letter
   and has no period at the end. It describes the change itself, not the issue that it addresses or
-  its benefits, which go in the body. It also becomes the entry of the change in the changelog, so
-  make it precise.
+  its benefits, which go in the body. The changelog is written from the summaries of the commits,
+  so make yours precise.
 * Is at most 72 characters long, emoji included. CI rejects a longer one, and counts most emojis as
   two or three characters.
 
