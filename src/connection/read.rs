@@ -241,6 +241,14 @@ impl Reader {
         Poll::Ready(Some(next))
     }
 
+    /// Whether the client has sent anything after the messages that the reader yielded.
+    ///
+    /// The socket can count bytes that no read brings: see `num_queued`. So this can be true even
+    /// if nothing more comes.
+    pub fn has_input(&self) -> bool {
+        self.start < self.end || num_queued(&self.socket).is_ok_and(|num_bytes| num_bytes > 0)
+    }
+
     /// The unread bytes, from the start of a message, and their file descriptors that no message
     /// took, in the order that they came in, for the next instance to take over.
     ///

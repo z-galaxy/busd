@@ -32,6 +32,7 @@ mod pending_calls;
 mod routing;
 mod serve;
 mod stats;
+mod turns;
 
 pub(crate) use chores::{Chore, Chores};
 use outbox::Outbox;
@@ -39,6 +40,7 @@ pub use routing::Routing;
 use serve::Served;
 pub use serve::{MAX_BATCH, MAX_BATCH_BYTES};
 pub use stats::{ConnectionCounts, Counts};
+use turns::Turns;
 
 /// The peers of the bus, and its monitors and names.
 ///
@@ -101,6 +103,7 @@ impl Peers {
                 users,
                 uid,
                 chores,
+                turns: Turns::default(),
                 #[cfg(target_os = "linux")]
                 sealed: Event::new(),
                 #[cfg(target_os = "linux")]
@@ -382,6 +385,8 @@ struct Inner {
     uid: u32,
     /// What the bus does on its own, besides forwarding the messages of its peers.
     chores: Chores,
+    /// The turns that the clients take to have their messages forwarded.
+    turns: Turns,
     /// Notified once the bus takes no more clients, as it is done pausing: see [`Peers::add`].
     #[cfg(target_os = "linux")]
     sealed: Event,

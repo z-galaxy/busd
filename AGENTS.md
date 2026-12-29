@@ -111,11 +111,11 @@ argument parsing via clap). Key modules:
 - **`peers/`** — the set of connected peers, as a handle that the bus and the task that answers
   the calls to it share. `routing.rs` holds the peers, the monitors, the name registry and the
   calls that wait for replies (`pending_calls.rs`) in one `RefCell`.
-  `serve.rs` is the task that reads a peer's messages, `forward.rs` picks the recipients of each
-  message, and `outbox.rs` collects what a batch sends to each recipient. `chores.rs` counts the
-  bus's own work, such as the calls to the bus that it has yet to answer, which a hand-over waits
-  for, `stats.rs` gathers the statistics, and `handover/mod.rs` builds and restores the state that
-  goes to the next instance.
+  `serve.rs` is the task that reads a peer's messages, `turns.rs` has the peers that keep the bus
+  busy take turns, `forward.rs` picks the recipients of each message, and `outbox.rs` collects what
+  a batch sends to each recipient. `chores.rs` counts the bus's own work, such as the calls to the
+  bus that it has yet to answer, which a hand-over waits for, `stats.rs` gathers the statistics, and
+  `handover/mod.rs` builds and restores the state that goes to the next instance.
 - **`name_registry/`** — ownership of well-known bus names.
 - **`match_rules.rs`** — match-rule parsing and signal delivery.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one

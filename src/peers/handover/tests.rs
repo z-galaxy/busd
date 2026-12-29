@@ -31,6 +31,7 @@ use crate::{
     },
     match_rules::MatchRules,
     peer::SEND_TIMEOUT,
+    peers::MAX_BATCH_BYTES,
     user::Charge,
 };
 
@@ -442,6 +443,63 @@ fn pause_ends_once_the_clients_paused() {
             matches!(pausing.now_or_never(), Some(Ok(()))),
             "the bus went on pausing once its clients paused"
         );
+    });
+}
+
+/// The bus takes no more messages from a client once it pauses, even if the client has sent more
+/// and waits for its next turn. The next instance forwards them.
+#[test]
+#[timeout(30000)]
+fn messages_of_a_client_that_waits_for_its_turn_are_handed_over() {
+    crate::testing::block_on(async {
+        let bus = Bus::for_address(Some(&address())).await.unwrap();
+        let peers = bus.peers().clone();
+        peers.inner.turns.shorten();
+        let (client, mut socket) = connect(&bus, 1).await;
+        let mut messages = MessageStream::from(&client);
+        // Calls of the client to itself. Each is large enough to be a batch of its own.
+        let calls = [(); 2].map(|()| {
+            Message::method_call("/org/zbus/Test", "Test")
+                .destination(client.unique_name().unwrap())
+                .build(&"x".repeat(MAX_BATCH_BYTES))
+                .unwrap()
+        });
+        let first = PendingCall {
+            caller: 1,
+            callee: 1,
+            serial: serial(&calls[0]),
+        };
+        let bytes: Vec<_> = calls.iter().flat_map(|call| call.data().to_vec()).collect();
+        socket.write_all(&bytes).unwrap();
+
+        // The bus pauses as soon as it has forwarded the first call. A task of its own does this,
+        // since each task has its turn between two batches.
+        let pausing = peers.clone();
+        spawn_local(async move {
+            until(|| pausing.routing_mut().pending_calls.remove(&first)).await;
+
+            pausing.pause(STOP_TIMEOUT).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        peers.settle().await;
+        let handed_over = HandedOver::new(bus);
+        assert!(
+            handed_over.snapshot.pending_calls.is_empty(),
+            "the bus forwarded the second call, rather than leave it to the next instance"
+        );
+
+        let _next = handed_over.take_over(Carry::AsItIs).await;
+        for call in &calls {
+            let received = loop {
+                let msg = messages.next().await.unwrap().unwrap();
+                if msg.message_type() == message::Type::MethodCall {
+                    break msg;
+                }
+            };
+            assert_eq!(serial(&received), serial(call));
+        }
     });
 }
 

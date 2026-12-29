@@ -57,6 +57,12 @@ impl Stream {
         Poll::Ready(msg.map(|msg| self.check(msg)))
     }
 
+    /// Whether the peer has sent more than the messages that this stream yielded: see
+    /// [`Reader::has_input`].
+    pub fn has_input(&self) -> bool {
+        self.reader.has_input()
+    }
+
     /// The reader from which this stream takes the peer's messages.
     ///
     /// The reader goes on with the message after the last one that this stream yielded. The monitor

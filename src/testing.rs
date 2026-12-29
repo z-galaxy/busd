@@ -12,6 +12,7 @@ use std::{
     env::temp_dir,
     future::{Future, IntoFuture},
     io::{self, Read, Write},
+    net::Shutdown,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         raw::c_int,
@@ -264,11 +265,6 @@ pub fn socket_path() -> PathBuf {
     temp_dir().join(name)
 }
 
-/// How many bytes are in `socket`, yet to be read.
-pub fn unread(socket: impl AsFd) -> io::Result<usize> {
-    num_queued(socket)
-}
-
 /// A client on a socket of its own. It reads and writes only when a test has it do so.
 ///
 /// It passes the file descriptors of a message over as many writes as Linux needs, where zbus
@@ -354,6 +350,23 @@ impl RawClient {
         Ok((msg, fds))
     }
 
+    /// Read what the bus has sent so far, be it whole messages or not. This leaves out the file
+    /// descriptors that come with them.
+    ///
+    /// This doesn't block, as long as nothing else reads from the client meanwhile.
+    pub fn read_available(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; unread(self)?];
+        if bytes.is_empty() {
+            // Even a read of no bytes would wait for some.
+            return Ok(bytes);
+        }
+        // The socket can count more bytes than the read brings: see `num_queued`.
+        let len = (&self.0).read(&mut bytes)?;
+        bytes.truncate(len);
+
+        Ok(bytes)
+    }
+
     /// Fill `buf` from the socket, and add the file descriptors that come with it to `fds`.
     fn read_exact_with_fds(&self, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
         let socket = zocket::Socket::new(&self.0);
@@ -370,6 +383,11 @@ impl RawClient {
         Ok(())
     }
 
+    /// Disconnect from the bus. This also ends a call on the client in another thread.
+    pub fn disconnect(&self) -> io::Result<()> {
+        self.0.shutdown(Shutdown::Both)
+    }
+
     /// Wait for the bus to disconnect the client, and return what it sends until then.
     pub fn disconnected(&self) -> io::Result<Vec<u8>> {
         self.0.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -378,6 +396,17 @@ impl RawClient {
 
         Ok(received)
     }
+}
+
+impl AsFd for RawClient {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// How many bytes are in `socket`, yet to be read.
+pub fn unread(socket: impl AsFd) -> io::Result<usize> {
+    num_queued(socket)
 }
 
 /// Read a line of the handshake, which must start with `expected`.

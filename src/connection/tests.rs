@@ -270,25 +270,31 @@ fn long_message_takes_memory_as_it_comes() {
 
 /// [`Reader::try_next`] yields the messages that came along with the last one, and what the socket
 /// held besides, but nothing that came later. It also yields an error and the end.
+///
+/// [`Reader::has_input`] tells of all of them until they are yielded, also of what came later.
 #[test]
 #[timeout(30000)]
 fn messages_that_came_along() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
         let mut reader = Reader::new(bus);
+        assert!(!reader.has_input());
         assert!(reader.try_next().is_pending());
 
         // More than the buffer of the reader holds.
         let msgs: Vec<_> = (0..25).map(|n| signal(100, n)).collect();
         send_raw(&client, &concat(&msgs), &[]);
         let (first, rest) = msgs.split_first().unwrap();
+        assert!(reader.has_input());
         assert_eq!(next(&mut reader).await.data().bytes(), first.data().bytes());
         for msg in rest {
+            assert!(reader.has_input());
             let Poll::Ready(Some(Ok(read))) = reader.try_next() else {
                 panic!("a message that came along is left out");
             };
             assert_eq!(read.data().bytes(), msg.data().bytes());
         }
+        assert!(!reader.has_input());
         assert!(reader.try_next().is_pending());
 
         // The reader hasn't looked at the socket since these came.
@@ -296,6 +302,7 @@ fn messages_that_came_along() {
         bytes.extend([b'x'; 16]);
         send_raw(&client, &bytes, &[]);
         assert!(reader.try_next().is_pending());
+        assert!(reader.has_input());
         next(&mut reader).await;
         assert!(matches!(reader.try_next(), Poll::Ready(Some(Err(_)))));
         assert!(matches!(reader.try_next(), Poll::Ready(None)));
