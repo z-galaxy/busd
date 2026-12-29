@@ -609,9 +609,8 @@ fn monitor_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
         let (client, socket) = connect(&bus, 1).await;
         let name = client.unique_name().unwrap().clone();
         assert!(peers.make_monitor(&name, MatchRules::default()).await);
-        // The bus is done with what it sent as the client connected, and became a monitor, and,
-        // once the runtime ran what was ready, the task that serves the monitor waits for it to
-        // send something.
+        // The bus is done with what it sent as the client connected, and, once the runtime ran what
+        // was ready, the task that serves the monitor waits for it to send something.
         peers.inner.chores.done().await;
         let mut yielded = false;
         until(|| mem::replace(&mut yielded, true)).await;

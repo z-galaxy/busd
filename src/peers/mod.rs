@@ -286,6 +286,8 @@ impl Peers {
         Some(uid == 0 || uid == self.inner.uid)
     }
 
+    /// Turn the peer `peer_name` into a monitor with `match_rules`, and return whether the bus has
+    /// that peer.
     pub async fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
         let waiting = {
             let mut routing = self.routing_mut();
