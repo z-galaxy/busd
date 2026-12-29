@@ -63,6 +63,22 @@ fn rule_added_several_times() {
     assert!(rules.add(rule, &user).unwrap());
 }
 
+/// The rules that a client removed take up no room any more, however many they were.
+#[test]
+fn removed_rules_take_no_room() {
+    let user = user(Resources::MAX_PER_USER);
+    let mut rules = MatchRules::default();
+    let added: Vec<_> = (0..1000).map(|i| format!("arg0='{i}'")).collect();
+    for rule in &added {
+        rules.add(rule, &user).unwrap();
+    }
+
+    for rule in &added[10..] {
+        rules.remove(rule).unwrap();
+    }
+    assert!(rules.0.capacity() < 50, "{}", rules.0.capacity());
+}
+
 /// The rules that another instance of the bus handed over count for the user of the client, however
 /// many they are.
 #[test]

@@ -108,6 +108,9 @@ impl MatchRules {
         let is_gone = added.times == 0;
         if is_gone {
             entry.remove();
+            // The user of the client only pays for the rules that are left. So the room of the
+            // others goes with them.
+            self.0.shrink_to(2 * self.0.len());
         }
 
         Ok(is_gone)
