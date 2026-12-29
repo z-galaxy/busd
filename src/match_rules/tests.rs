@@ -130,6 +130,30 @@ fn path_namespace() {
     assert!(!matches("/a"));
 }
 
+/// An argument matches a path that it's equal to, whether it's a string or a path. It also matches
+/// one that it's a prefix of, if it ends with a `/`.
+#[test]
+fn path_arguments() {
+    let path = |path| {
+        signal()
+            .build(&ObjectPath::try_from(path).unwrap())
+            .unwrap()
+    };
+    let string = |string| signal().build(&string).unwrap();
+
+    for msg in [path("/a/b"), string("/a/b"), string("/a/"), path("/")] {
+        assert!(matches("arg0path='/a/b'", &msg), "{msg:?}");
+    }
+    for msg in [path("/a"), path("/a/bc"), string("/a/b/"), string("/a/b/c")] {
+        assert!(!matches("arg0path='/a/b'", &msg), "{msg:?}");
+    }
+    // The root is the only path that ends with a `/`.
+    for msg in [path("/"), path("/a"), string("/a/b")] {
+        assert!(matches("arg0path='/'", &msg), "{msg:?}");
+    }
+    assert!(!matches("arg0path='/'", &string("a")));
+}
+
 /// A rule finds an argument after arguments of every other type, in both byte orders.
 #[test]
 fn argument_after_others() {

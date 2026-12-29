@@ -70,7 +70,7 @@ impl<'m> Facts<'m> {
             && rule
                 .arg_paths()
                 .iter()
-                .all(|(n, path)| self.argument(*n) == Argument::Path(path.as_bytes()))
+                .all(|(n, path)| self.argument(*n).is_path_along(path))
     }
 
     /// Whether the message is a call to, or a signal of, the object or one of the objects of
@@ -148,6 +148,25 @@ enum Argument<'m> {
     Path(&'m [u8]),
     /// An argument of another type, or no argument at all. No rule matches it.
     Other,
+}
+
+impl Argument<'_> {
+    /// Whether the argument is `path`, below `path` or above it, as a rule with an `arg0path` asks
+    /// for.
+    ///
+    /// The one of the two that is above the other has to end with a `/`. The argument may be a
+    /// string.
+    fn is_path_along(self, path: &str) -> bool {
+        let (Self::String(argument) | Self::Path(argument)) = self else {
+            return false;
+        };
+        let path = path.as_bytes();
+        let is_above = |directory: &[u8], path: &[u8]| {
+            directory.ends_with(b"/") && path.starts_with(directory)
+        };
+
+        argument == path || is_above(path, argument) || is_above(argument, path)
+    }
 }
 
 /// Whether `name` is `namespace`, or `namespace` followed by `separator` and more.
