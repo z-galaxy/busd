@@ -147,11 +147,10 @@ jobs:
   #
   # They aren't worth the macro runner for a draft either, which is pushed to again and again: they
   # run once it is marked as ready for review, and for each push after that. A release changes
-  # nothing that they measure either: its pull request, which release-plz opens from a branch of its
-  # own, only bumps versions and changelogs, and so does its merge, which `release.yml` tells apart
-  # by the release emoji of its commits, as this does. Wherever they don't run, CodSpeed takes the
-  # results of the walltime ids from the run that it compares this one with, and the job that runs
-  # them, which needs this one, is skipped with it.
+  # nothing that they measure either: its pull request, whose title starts with the release emoji,
+  # only bumps versions and changelogs, and so does its merge, whose commits have this emoji.
+  # Wherever they don't run, CodSpeed takes the results of the walltime ids from the run that it
+  # compares this one with, and the job that runs them, which needs this one, is skipped with it.
   benchmarks:
     name: Build benchmarks (walltime)
     needs: changes
@@ -159,7 +158,7 @@ jobs:
     container: ubuntu:22.04
     if: >-
       ${{ needs.changes.outputs.measured == 'true' && !github.event.pull_request.draft &&
-      !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')) &&
+      !startsWith(github.event.pull_request.title, '🔖') &&
       !(github.event_name == 'push' && contains(join(github.event.commits.*.message), '🔖')) }}
     timeout-minutes: 30
     steps:
