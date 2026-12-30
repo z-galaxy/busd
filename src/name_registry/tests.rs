@@ -306,6 +306,27 @@ fn queueing_twice_is_queueing_once() {
     assert_eq!(registry.lookup(&name), None);
 }
 
+/// A peer in the queue of a name leaves it if it asks for the name again, but not to queue. It
+/// doesn't get the name later.
+#[test]
+fn asking_not_to_queue_leaves_the_queue() {
+    let mut registry = NameRegistry::default();
+    let flags = RequestNameFlags::empty();
+    for peer in [":busd.1", ":busd.2", ":busd.3"] {
+        request(&mut registry, "org.busd.One", peer, flags);
+    }
+    let unqueued = RequestNameFlags::DO_NOT_QUEUE;
+    let (reply, changed) = request(&mut registry, "org.busd.One", ":busd.2", unqueued);
+    assert_eq!(reply, RequestNameReply::Exists);
+    assert!(changed.is_none());
+    assert_eq!(queue(&registry, "org.busd.One"), [":busd.3"]);
+    assert_eq!(names_of(&registry, ":busd.2"), [""; 0]);
+
+    let owner = UniqueName::try_from(":busd.1").unwrap();
+    let (_, changed) = registry.release_name("org.busd.One".try_into().unwrap(), owner);
+    assert_eq!(changed.unwrap().new_owner.unwrap(), ":busd.3");
+}
+
 /// The registry tells how many names an owner has and the most that it had. Releasing a name
 /// keeps the peak, and `release_all`, as for a peer that disconnects, resets both.
 #[test]

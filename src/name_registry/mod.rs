@@ -183,6 +183,12 @@ impl NameRegistry {
 
                     (RequestNameReply::InQueue, None)
                 } else {
+                    // The peer may have queued for the name before.
+                    entry
+                        .waiting_list
+                        .retain(|waiting| waiting.unique_name != unique_name);
+                    self.remove_name_of(&unique_name, &name);
+
                     (RequestNameReply::Exists, None)
                 }
             }
