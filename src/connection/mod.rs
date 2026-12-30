@@ -225,8 +225,7 @@ impl Connection {
         if outgoing.disconnecting {
             return Ok(());
         }
-        let charge = charge?;
-        outgoing.chunks.push_back((chunk, charge));
+        outgoing.push(chunk, charge?);
 
         Ok(())
     }
@@ -347,6 +346,21 @@ impl Connection {
     #[cfg(target_os = "linux")]
     pub fn is_disconnecting(&self) -> bool {
         self.outgoing().disconnecting
+    }
+
+    /// Whether nothing is left to write to the client. On Linux, the client also has to have read
+    /// the file descriptors that it got.
+    pub fn is_done_writing(&self) -> bool {
+        self.outgoing().is_done()
+    }
+
+    /// What the bus keeps for what is left to write to the client, as far as closing the connection
+    /// frees it.
+    ///
+    /// On Linux, the file descriptors of a partly written message don't count. The bus charges them
+    /// until the client reads them.
+    pub fn queued(&self) -> Resources {
+        self.outgoing().queued()
     }
 
     /// How many bytes are left to write to the client.

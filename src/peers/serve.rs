@@ -122,7 +122,7 @@ impl Peers {
         // it.
         let names_changes = {
             let mut routing = self.routing_mut();
-            if routing.remove_peer(served.unique_name.as_str()).is_some() {
+            if routing.remove_client(&served.unique_name) {
                 let names = &mut routing.name_registry;
                 let mut names_changes = names.release_all(served.unique_name.inner().clone());
                 names_changes.push(NameOwnerChanged::vanished(served.unique_name));
@@ -131,8 +131,6 @@ impl Peers {
             } else {
                 // The bus cleaned up after the peer as it turned it into a monitor, and sent the
                 // signals then.
-                routing.monitors.remove(&served.unique_name);
-
                 None
             }
         };
@@ -248,7 +246,7 @@ impl Peers {
         }
         // Removing the monitor, and letting go of its reader, close its connection, once the
         // monitor took what is left to write to it.
-        self.routing_mut().monitors.remove(&unique_name);
+        self.routing_mut().remove_client(&unique_name);
         // A pause waits for the monitor no more.
         #[cfg(target_os = "linux")]
         self.inner.paused_changed.notify(usize::MAX);

@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::{Rc, Weak},
+};
 
 use anyhow::Result;
 use zbus::{
@@ -9,6 +12,7 @@ use zbus::{
 };
 
 use super::{
+    eviction,
     outbox::Outbox,
     pending_calls::{self, PendingCall, PendingCalls},
     routing::PeersByName,
@@ -16,12 +20,13 @@ use super::{
     Inner, Itself, Peers, Routing,
 };
 use crate::{
-    connection, debug, fdo, match_rules,
+    connection::{self, Connection},
+    debug, fdo, match_rules,
     name_registry::NameRegistry,
-    peer::{Monitor, Peer, BUS_ID},
+    peer::{Client, Monitor, Peer, BUS_ID},
     policy::{self, PeerPolicy},
     trace,
-    user::QuotaExceeded,
+    user::{QuotaExceeded, Resources, User},
     warn,
 };
 
@@ -34,14 +39,15 @@ impl Peers {
     /// calls to the bus itself.
     ///
     /// The bus keeps what a recipient doesn't take for the user of the recipient, up to its maximum
-    /// ([`User::charge`]). It does so in the same way as dbus-broker:
+    /// ([`User::charge`]). It does so in the same way as dbus-broker, but for which client it
+    /// disconnects:
     ///
     /// - It keeps the calls, and the signals with a destination, on behalf of the user of `sender`.
     ///   Once that user has its share of the maximum, the bus passes no more of them on, and the
     ///   recipient stays connected.
     /// - It keeps the replies, the errors and the signals without a destination on behalf of the
-    ///   user of the recipient, because the recipient asked for them. It disconnects a recipient
-    ///   that it can't keep such a message for.
+    ///   user of the recipient, because the recipient asked for them. If it has no room for such a
+    ///   message, it disconnects one or more clients of that user: see [`eviction::choose`].
     ///
     /// When a call that expects a reply goes to its callee, the bus records it as a call that waits
     /// on the callee. Like dbus-broker, the bus refuses the call with an error instead in these
@@ -188,6 +194,8 @@ struct Router<'r> {
     peers: &'r PeersByName,
     name_registry: &'r NameRegistry,
     monitors: &'r BTreeMap<OwnedUniqueName, Monitor>,
+    /// The connections of the clients that are gone, until the bus is done writing to them.
+    lingering: &'r [Weak<Connection>],
     /// The calls that wait for replies, which the sender adds to with its calls, and takes away
     /// from with its replies.
     pending_calls: &'r mut PendingCalls,
@@ -200,6 +208,9 @@ struct Router<'r> {
     itself: &'r Itself,
     /// The recipients to write to once the messages are queued.
     outbox: &'r Outbox,
+    /// The uids of the users that the bus made room for already, for the message at hand, by
+    /// writing to all clients of each: see [`Router::queue_own`].
+    flushed_for: BTreeSet<u32>,
     /// The calls that the bus answers itself.
     unforwarded: Unforwarded,
 }
@@ -222,17 +233,20 @@ impl<'r> Router<'r> {
             peers,
             name_registry: &routing.name_registry,
             monitors: &routing.monitors,
+            lingering: &routing.lingering,
             pending_calls: &mut routing.pending_calls,
             sender,
             sender_party,
             itself,
             outbox,
+            flushed_for: BTreeSet::new(),
             unforwarded: Unforwarded::default(),
         }
     }
 
     /// Queue `msg` for its recipients, and for the monitors that watch it.
     fn route(&mut self, msg: &Message) {
+        self.flushed_for.clear();
         let header = msg.header();
         let facts = match_rules::Facts::new(msg, &header);
         match (msg.message_type(), header.destination(), self.sender_party) {
@@ -271,7 +285,7 @@ impl<'r> Router<'r> {
             }
             let facts = || policy::Facts::new(msg, facts.header());
             if denial(sender, Party::Peer(peer), facts, self.name_registry).is_none() {
-                self.outbox.queue_own(peer.client(), msg);
+                self.queue_own(peer.client(), msg);
             }
         }
     }
@@ -314,7 +328,7 @@ impl<'r> Router<'r> {
 
         match (sender, receiver) {
             (_, Party::Bus(_)) => self.unforwarded.to_bus.push(msg.clone()),
-            (Party::Bus(_), Party::Peer(receiver)) => self.outbox.queue_own(receiver.client(), msg),
+            (Party::Bus(_), Party::Peer(receiver)) => self.queue_own(receiver.client(), msg),
             (Party::Peer(sender), Party::Peer(receiver)) => {
                 // The record of a call counts for the user of the receiver. If the bus has to make
                 // room for it, it writes to the receiver too.
@@ -364,7 +378,7 @@ impl<'r> Router<'r> {
             return;
         }
 
-        self.outbox.queue_own(caller.client(), msg);
+        self.queue_own(caller.client(), msg);
     }
 
     /// Queue `msg` for each monitor that watches it. The facts of the message are `facts`.
@@ -383,8 +397,94 @@ impl<'r> Router<'r> {
                 continue;
             }
 
-            self.outbox.queue_own(monitor.client(), msg);
+            self.queue_own(monitor.client(), msg);
         }
+    }
+
+    /// Queue `msg` for `client`, on behalf of the client's own user.
+    ///
+    /// The bus sends a client this way what the client asked for, such as the replies to its calls
+    /// and the signals that it subscribed to. A client that can't take the file descriptors of
+    /// `msg` doesn't get it.
+    ///
+    /// If the bus has no room for `msg`, it disconnects `client`, or other clients of the same
+    /// user: see [`eviction::choose`].
+    ///
+    /// Any client of the user may have read since the bus last wrote to it. So the bus first writes
+    /// to all of them, and tries again. It does this only once for a message and a user. A signal
+    /// can go to hundreds of clients of the same user, and the bus would write to all of them for
+    /// each. That would hold the others up.
+    fn queue_own(&mut self, client: &Client, msg: &Message) {
+        let user = client.user();
+        // This ends once `client` itself is disconnected, at the latest. The bus queues nothing for
+        // it then.
+        while let Err(connection::Refusal::QuotaExceeded(_)) = self.outbox.queue(client, msg, user)
+        {
+            if self.flushed_for.insert(user.uid()) {
+                for connection in self.connections_of(user) {
+                    connection.flush();
+                }
+
+                continue;
+            }
+            for (connection, queued) in self.to_disconnect(client, msg) {
+                warn!(
+                    "Disconnecting `{}`, as the messages for it take up {} bytes and {} file \
+                     descriptors, and the bus keeps as much for the user {} as it may",
+                    connection.unique_name(),
+                    queued.num_bytes,
+                    queued.num_fds,
+                    user.uid()
+                );
+                connection.close();
+            }
+        }
+    }
+
+    /// The connections to close because the bus has no room for `msg` to `client`. Each comes with
+    /// what the messages for its client take up.
+    ///
+    /// This counts all that is queued for a client, whichever user it is kept on behalf of. All of
+    /// it goes along with the client. On Linux, this doesn't count the file descriptors that are on
+    /// their way to a client, because the bus can't take those back: see [`Connection::queued`].
+    fn to_disconnect(&self, client: &Client, msg: &Message) -> Vec<(Rc<Connection>, Resources)> {
+        let user = client.user();
+        let data = msg.data();
+        let amounts = Resources::message(data.len(), data.fds().len());
+        let recipient = client.connection();
+        let mut with_msg = recipient.queued();
+        with_msg += amounts;
+        let others = self
+            .connections_of(user)
+            .filter(|connection| !Rc::ptr_eq(connection, recipient))
+            .map(|connection| {
+                let queued = connection.queued();
+
+                (connection, queued)
+            });
+
+        eviction::choose(
+            user.shortage(amounts),
+            user.max(),
+            (recipient.clone(), with_msg),
+            others,
+        )
+    }
+
+    /// The connections of the clients of `user`.
+    ///
+    /// A client that is gone counts too, until the bus is done writing to it.
+    fn connections_of(&self, user: &User) -> impl Iterator<Item = Rc<Connection>> + '_ {
+        let uid = user.uid();
+        let peers = self.peers.values().map(Peer::client);
+        let monitors = self.monitors.values().map(Monitor::client);
+        let clients = peers
+            .chain(monitors)
+            .map(|client| client.connection().clone());
+
+        clients
+            .chain(self.lingering.iter().filter_map(Weak::upgrade))
+            .filter(move |connection| connection.user().uid() == uid)
     }
 
     /// The party that has the name `name`: the peer that goes by it or owns it, or the bus itself.
@@ -487,10 +587,11 @@ where
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::slice;
+    use std::{array, iter, os::unix::net::UnixStream, slice};
 
     use anyhow::Result;
     use ntest::timeout;
+    use zbus::wire::Fd;
     use zruntime::unblock;
 
     use super::*;
@@ -509,7 +610,7 @@ mod tests {
             .build(&())
             .unwrap();
 
-        with_client_that_just_read(|peers, client, served| {
+        with_client_that_just_read(|peers, (client, served), _| {
             // The client calls itself.
             peers.route(served, slice::from_ref(&call));
             assert!(client.read_available()?.ends_with(call.data()));
@@ -518,38 +619,229 @@ mod tests {
         });
     }
 
-    /// Run `test` with a client that has just read all that its socket held. The bus has the rest
-    /// of a message for the client, and no room for anything else until it has written that.
-    ///
-    /// The task that writes to the client has no turn while `test` runs, as nothing awaits.
+    /// Before the bus disconnects a client to make room for a reply to another one of the same
+    /// user, it writes what is left for the first from before. So both stay connected.
+    #[test]
+    #[timeout(30000)]
+    fn reply_to_another_client_of_the_same_user() {
+        let call = Message::method_call(fdo::PATH, "GetId")
+            .sender(":busd.2")
+            .build(&())
+            .unwrap();
+        let reply = Message::method_return(&call.header())
+            .build(&"busd")
+            .unwrap();
+
+        with_client_that_just_read(|peers, (_, served), (other, _)| {
+            peers.send_from_bus(slice::from_ref(&reply));
+            assert!(other.read_available()?.ends_with(reply.data()));
+            let connection = connection_of(peers, served);
+            assert!(!connection.is_disconnecting());
+            assert_eq!(connection.unwritten_len(), 0);
+
+            Ok(())
+        });
+    }
+
+    /// The same goes for the file descriptors that the first client has just read. They still
+    /// count, though the bus has nothing left to write to that client. This is also so if that
+    /// client shut its writes down before, and the bus removed it.
+    #[test]
+    #[timeout(30000)]
+    fn fds_to_another_client_of_the_same_user() {
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let [msg, other_msg] = [":busd.1", ":busd.2"].map(|destination| {
+            Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+                .destination(destination)
+                .build(&Fd::from(&theirs))
+                .unwrap()
+        });
+        // The room for one more file descriptor than the connections of the clients take.
+        let max = Resources {
+            num_fds: 2 * Connection::RESOURCES.num_fds + 1,
+            ..Resources::MAX_PER_USER
+        };
+
+        for removed in [false, true] {
+            with_clients(max, |peers, [(client, served), (other, other_served)]| {
+                let connections = [served, other_served].map(|served| connection_of(peers, served));
+                peers.send_from_bus(slice::from_ref(&msg));
+                if removed {
+                    peers.routing_mut().remove_client(&served.unique_name);
+                }
+                assert!(client.read_available()?.ends_with(msg.data()));
+                peers.send_from_bus(slice::from_ref(&other_msg));
+                assert!(other.read_available()?.ends_with(other_msg.data()));
+                assert!(connections
+                    .iter()
+                    .all(|connection| !connection.is_disconnecting()));
+
+                Ok(())
+            });
+        }
+    }
+
+    /// If there is no room for a message, the bus disconnects as few clients as it takes, and none
+    /// in vain. The clients that stay get all of their messages.
+    #[test]
+    #[timeout(30000)]
+    fn as_few_clients_as_it_takes() {
+        const KIB: usize = 1024;
+        // Longer than what a socket takes.
+        const LONG: usize = 1024 * KIB;
+
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let msg = |destination, len, num_fds| {
+            let fds: Vec<_> = (0..num_fds).map(|_| Fd::from(&theirs)).collect();
+
+            Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+                .destination(destination)
+                .build(&("a".repeat(len), fds))
+                .unwrap()
+        };
+
+        // In each case, the bus only disconnects the second client. The last message is this much
+        // too large for the room that is left.
+        for (msgs, last, shortage) in [
+            // The bus wrote a part of the message for the first client. So the file descriptor is
+            // on its way, and closing the connection doesn't free it.
+            (
+                vec![msg(":busd.1", LONG, 1)],
+                msg(":busd.2", 0, 1),
+                Resources::message(0, 1),
+            ),
+            // The second message for the first client waits until the client has read the file
+            // descriptor of the first one. It has more file descriptors than the last message, but
+            // that one takes up nearly all of the bytes.
+            (
+                vec![msg(":busd.1", 0, 1), msg(":busd.1", 0, 2)],
+                msg(":busd.2", LONG, 1),
+                Resources::message(0, 1),
+            ),
+            // As if a reload lowered the maximum. Closing the connection of the first client only
+            // frees two file descriptors.
+            (
+                vec![msg(":busd.1", 0, 1), msg(":busd.1", 0, 2)],
+                msg(":busd.2", 0, 1),
+                Resources::fds(3),
+            ),
+            // The first client has the most file descriptors left to write to it, but too few
+            // bytes. The second one has enough of both.
+            (
+                vec![
+                    msg(":busd.1", 0, 1),
+                    msg(":busd.1", KIB, 3),
+                    msg(":busd.2", 0, 1),
+                    msg(":busd.2", 256 * KIB, 2),
+                ],
+                msg(":busd.3", 64 * KIB, 1),
+                Resources::message(64 * KIB, 1),
+            ),
+        ] {
+            with_clients(Resources::MAX_PER_USER, |peers, clients: [_; 3]| {
+                let connections = clients.map(|(_, served)| connection_of(peers, served));
+                peers.send_from_bus(&msgs);
+                // If the bus may keep nothing, it is short of all that it keeps, and of what the
+                // last message takes.
+                peers.users().set_max(Resources::NONE);
+                let data = last.data();
+                let amounts = Resources::message(data.len(), data.fds().len());
+                let mut max = connections[0].user().shortage(amounts);
+                max -= shortage;
+                peers.users().set_max(max);
+
+                peers.send_from_bus(slice::from_ref(&last));
+                let disconnected = connections
+                    .each_ref()
+                    .map(|connection| connection.is_disconnecting());
+                assert_eq!(disconnected, [false, true, false]);
+                for ((client, served), connection) in clients.into_iter().zip(&connections) {
+                    if connection.is_disconnecting() {
+                        continue;
+                    }
+                    let sent: Vec<_> = msgs
+                        .iter()
+                        .chain([&last])
+                        .filter(|msg| {
+                            msg.header().destination() == Some(&BusName::from(&served.unique_name))
+                        })
+                        .map(|msg| msg.data().bytes())
+                        .collect();
+                    let mut received = Vec::new();
+                    while !received.ends_with(&sent.concat()) {
+                        received.extend(client.read_available()?);
+                        connection.flush();
+                    }
+                }
+
+                Ok(())
+            });
+        }
+    }
+
+    /// Run `test` with a client that has just read all that its socket held, and with another
+    /// client of the same user. The bus has the rest of a message for the first client, and no room
+    /// for anything else until it has written that.
     fn with_client_that_just_read<F>(test: F)
     where
-        F: FnOnce(&Peers, &RawClient, &Served) -> Result<()>,
+        F: FnOnce(&Peers, (&RawClient, &Served), (&RawClient, &Served)) -> Result<()>,
     {
         let msg = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
             .destination(":busd.1")
             .build(&"a".repeat(2000))
             .unwrap();
         let mut room = Connection::RESOURCES;
+        room += Connection::RESOURCES;
         room += Resources::message(msg.data().len(), 0);
         let max = Resources {
             num_bytes: room.num_bytes,
             ..Resources::MAX_PER_USER
         };
 
-        crate::testing::block_on(with_max_per_user(max, |bus| async move {
-            let path = path_of(bus.address());
-            let (client, name) = unblock(move || RawClient::connect(&path)).await?;
-            let peers = bus.peers();
-            let served = Served::new(&peers.routing().peers[&name]);
-            let connection = peers.routing().peers[&name].client().connection().clone();
-
+        with_clients(max, |peers, [(client, served), other]| {
+            let connection = connection_of(peers, served);
             while connection.unwritten_len() == 0 {
                 peers.send_from_bus(slice::from_ref(&msg));
             }
             client.read_available()?;
 
-            test(peers, &client, &served)
+            test(peers, (client, served), other)
+        });
+    }
+
+    /// Run `test` with `N` clients of the same user, `:busd.1` and so on. The bus keeps up to `max`
+    /// for that user.
+    ///
+    /// The tasks that write to the clients have no turn while `test` runs, as nothing awaits.
+    fn with_clients<const N: usize, F>(max: Resources, test: F)
+    where
+        F: FnOnce(&Peers, [(&RawClient, &Served); N]) -> Result<()>,
+    {
+        crate::testing::block_on(with_max_per_user(max, |bus| async move {
+            let path = path_of(bus.address());
+            let clients = unblock(move || {
+                iter::repeat_with(|| RawClient::connect(&path))
+                    .take(N)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await?;
+            let peers = bus.peers();
+            let served: Vec<_> = clients
+                .iter()
+                .map(|(_, name)| Served::new(&peers.routing().peers[name]))
+                .collect();
+
+            test(peers, array::from_fn(|i| (&clients[i].0, &served[i])))
         }));
+    }
+
+    /// The connection of the peer that `served` is of.
+    fn connection_of(peers: &Peers, served: &Served) -> Rc<Connection> {
+        let routing = peers.routing();
+
+        routing.peers[&served.unique_name]
+            .client()
+            .connection()
+            .clone()
     }
 }

@@ -32,7 +32,7 @@ use zbus::{
         socket::{ReadHalf, Socket, Split, WriteHalf},
     },
     export::async_trait::async_trait,
-    fdo::{self, DBusProxy, MonitoringProxy, RequestNameFlags, RequestNameReply},
+    fdo::{self, DBusProxy, MonitoringProxy, RequestNameFlags, RequestNameReply, StatsProxy},
     message,
     names::{BusName, UniqueName, WellKnownName},
     proxy::CacheProperties,
@@ -70,6 +70,34 @@ fn stalled_client() {
     init_tracing();
 
     busd::testing::block_on(with_max_per_user(FEW_BYTES, stalled_client_));
+}
+
+/// If a client that stops reading uses up what the bus may keep for its user, the bus disconnects
+/// that client, and not another one of the same user. That goes for a monitor that stops reading,
+/// too, and for a client that shuts its writes down, so that the bus takes it for gone. A client of
+/// another user stays, even if it has more to read.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn stalled_client_of_the_same_user() {
+    init_tracing();
+
+    for (is_monitor, is_gone) in [(false, false), (true, false), (false, true), (true, true)] {
+        busd::testing::block_on(with_max_per_user(FEW_BYTES, |bus| {
+            stalled_client_of_the_same_user_(bus, is_monitor, is_gone)
+        }));
+    }
+}
+
+/// The bus disconnects the recipient of a message that it can't keep, if the message takes more
+/// than what the bus keeps for each of the other clients of the same user. Those stay.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn big_signal() {
+    init_tracing();
+
+    busd::testing::block_on(with_max_per_user(FEW_BYTES, big_signal_));
 }
 
 /// The bus removes a client that it disconnects, as it does any client that goes: it releases
@@ -291,6 +319,86 @@ async fn stalled_client_(bus: TestBus) -> anyhow::Result<()> {
     // of the same user.
     let another = bus.connect_as(ANOTHER_ID, other_uid()).await?;
     check_served(&another).await?;
+
+    Ok(())
+}
+
+async fn stalled_client_of_the_same_user_(
+    bus: TestBus,
+    is_monitor: bool,
+    is_gone: bool,
+) -> anyhow::Result<()> {
+    // The slow client of another user gets this many signals more than the one that stops reading.
+    const EARLIER: u32 = 30;
+    // The sockets between the bus and the client that stops reading only take some of these
+    // signals. The bus keeps the rest.
+    const SIGNALS: u32 = 180;
+    // The bus can't keep a signal of this size along with them.
+    const BIG: usize = 500 * 1024;
+
+    let sender = bus.connect_as(ANOTHER_ID, other_uid()).await?;
+    let slow = bus.connect_as(SLOW_ID, other_uid() + 1).await?;
+    let mut floods =
+        MessageStream::for_match_rule(flood_rule()?, &slow, Some(NonZeroUsize::MIN)).await?;
+    flood(&sender, 0..EARLIER).await?;
+    // The bus has all the signals once it answers their sender.
+    check_served(&sender).await?;
+    let (stalled, socket) = client_on_socket(bus.address()).await?;
+    let rule = flood_rule()?;
+    let mut unread =
+        MessageStream::for_match_rule(rule.clone(), &stalled, Some(NonZeroUsize::MIN)).await?;
+    if is_monitor {
+        become_monitor(&stalled, &[rule]).await?;
+    }
+    let recipient = bus.connect().await?;
+    let mut bigs = MessageStream::for_match_rule(big_rule()?, &recipient, None).await?;
+    flood(&sender, EARLIER..EARLIER + SIGNALS).await?;
+    check_served(&sender).await?;
+    if is_gone {
+        socket.0.get_ref().shutdown(Shutdown::Write)?;
+        // The bus counts the three others alone once it removed the client. It still writes to the
+        // client what it queued before.
+        let stats = StatsProxy::new(&recipient).await?;
+        while stats.get_stats().await?.active_connections() != Some(3) {}
+    }
+    emit_big(&sender, BIG).await?;
+
+    let big = bigs.next().await.context("the stream ended")??;
+    let len = big.body().deserialize::<&str>()?.len();
+    ensure!(len == BIG, "the client got {len} bytes");
+    check_served(&recipient).await?;
+    // Once the other client reads again, it misses some of the signals, and finds its connection
+    // closed.
+    let mut num_signals = 0;
+    while let Some(Ok(_)) = unread.next().await {
+        num_signals += 1;
+    }
+    ensure!(num_signals < SIGNALS, "the client got all signals");
+    closed(&stalled).await?;
+    in_order(&mut floods, 0..EARLIER + SIGNALS).await?;
+    check_served(&slow).await?;
+
+    Ok(())
+}
+
+async fn big_signal_(bus: TestBus) -> anyhow::Result<()> {
+    // The bus keeps at most this many signals for the slow client.
+    const SIGNALS: u32 = 100;
+    // The bus can keep a signal of this size, but not along with them.
+    const BIG: usize = 900 * 1024;
+
+    let slow = bus.connect().await?;
+    let mut floods =
+        MessageStream::for_match_rule(flood_rule()?, &slow, Some(NonZeroUsize::MIN)).await?;
+    let recipient = bus.connect().await?;
+    let _bigs = MessageStream::for_match_rule(big_rule()?, &recipient, None).await?;
+    let sender = bus.connect_as(ANOTHER_ID, other_uid()).await?;
+    flood(&sender, 0..SIGNALS).await?;
+    emit_big(&sender, BIG).await?;
+
+    closed(&recipient).await?;
+    in_order(&mut floods, 0..SIGNALS).await?;
+    check_served(&slow).await?;
 
     Ok(())
 }
@@ -888,6 +996,7 @@ async fn stalled_subscriber(bus: &TestBus) -> anyhow::Result<(Connection, Messag
 /// connect through the listening socket of the bus are far lower.
 const STALLED_ID: usize = 1_000_001;
 const ANOTHER_ID: usize = 1_000_002;
+const SLOW_ID: usize = 1_000_003;
 
 /// A user other than the one that runs the test and the bus.
 fn other_uid() -> u32 {
@@ -1107,6 +1216,26 @@ async fn flood(conn: &Connection, numbers: Range<u32>) -> zbus::Result<()> {
     }
 
     Ok(())
+}
+
+fn big_rule() -> zbus::Result<MatchRule<'static>> {
+    MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .interface("org.zbus.Big")
+        .member("Big")
+        .build()
+}
+
+/// Broadcast a signal of `size` bytes.
+async fn emit_big(conn: &Connection, size: usize) -> zbus::Result<()> {
+    conn.emit_signal(
+        None::<&str>,
+        "/org/zbus/Big",
+        "org.zbus.Big",
+        "Big",
+        &"x".repeat(size),
+    )
+    .await
 }
 
 /// Read the signals of `numbers` that [`flood`] sends from `stream`, which must come in order.

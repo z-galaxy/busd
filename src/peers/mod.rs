@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod chores;
+mod eviction;
 mod forward;
 #[cfg(target_os = "linux")]
 pub(crate) mod handover;

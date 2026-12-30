@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use zbus::names::{OwnedUniqueName, UniqueName};
@@ -9,6 +9,7 @@ use super::{pending_calls::PendingCalls, Reload};
 #[cfg(target_os = "linux")]
 use crate::peer::Client;
 use crate::{
+    connection::Connection,
     name_registry::NameRegistry,
     peer::{Monitor, Peer},
     policy::Policy,
@@ -24,6 +25,9 @@ pub struct Routing {
     pub(super) name_registry: NameRegistry,
     /// The monitors, by their unique names.
     pub(super) monitors: BTreeMap<OwnedUniqueName, Monitor>,
+    /// The connections of the clients that are gone, until the bus is done writing to them: see
+    /// [`Connection::is_done_writing`].
+    pub(super) lingering: Vec<Weak<Connection>>,
     /// The calls that wait for replies, each of a peer to a peer.
     pub(super) pending_calls: PendingCalls,
     /// Whether the bus is handing over to its next instance, so that it pauses the clients that
@@ -119,6 +123,22 @@ impl Routing {
         self.peers.insert(name, peer);
     }
 
+    /// Remove the client `name`, a peer or a monitor, as it goes. Whether it was a peer.
+    ///
+    /// The bus still writes to the client what it queued before.
+    ///
+    /// The names of a peer and the records of its calls stay, and are the caller's to remove.
+    pub(super) fn remove_client(&mut self, name: &OwnedUniqueName) -> bool {
+        let peer = self.remove_peer(name);
+        if let Some(peer) = &peer {
+            self.linger(peer.client().connection());
+        } else if let Some(monitor) = self.monitors.remove(name) {
+            self.linger(monitor.client().connection());
+        }
+
+        peer.is_some()
+    }
+
     /// Remove the peer `name`, along with its match rules.
     ///
     /// Its names and the records of its calls stay, and are the caller's to remove.
@@ -128,6 +148,16 @@ impl Routing {
         self.match_rule_counts.total = self.match_rule_counts.total.saturating_sub(rules);
 
         Some(peer)
+    }
+
+    /// Note `connection`, that of a client that is gone, unless the bus is done writing to it.
+    fn linger(&mut self, connection: &Rc<Connection>) {
+        // Even a weak reference to a closed connection keeps its memory.
+        self.lingering
+            .retain(|connection| connection.strong_count() > 0);
+        if !connection.is_done_writing() {
+            self.lingering.push(Rc::downgrade(connection));
+        }
     }
 }
 

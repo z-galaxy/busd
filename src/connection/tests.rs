@@ -938,6 +938,7 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
         for msg in [&msgs[0], &msgs[2]] {
             assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
         }
+        assert_eq!(connection.queued(), Resources::NONE);
 
         send(&connection, &[with_fds]);
         assert_eq!(next(&mut client).await.data().fds().len(), 1);
@@ -1150,11 +1151,13 @@ fn messages_count_for_the_user_of_the_client() {
         let connection = connection_of(bus, &user);
 
         send(&connection, slice::from_ref(&msg));
+        assert_eq!(connection.queued(), Resources::message(msg.data().len(), 0));
         let refusal = out_of(&user, Resource::Bytes);
         assert_eq!(connection.queue(&msg, &user), Err(refusal));
         read_fill(&client, filled).await;
         let read = read_exact(&client, msg.data().len()).await;
         assert_eq!(read, msg.data().bytes());
+        assert_eq!(connection.queued(), Resources::NONE);
         // Any number of them go through a socket that has room.
         for _ in 0..10 {
             send(&connection, slice::from_ref(&msg));
@@ -1296,7 +1299,8 @@ fn closed_connection_with_unread_fds() {
     let (_ours, theirs) = fd_pair();
     let whole = signal_with_fds(&[&theirs, &theirs]);
     let long = long_signal_with_fds(&[&theirs, &theirs]);
-    for msg in [whole, long] {
+    let num_bytes = Chunk::Message(long.clone()).resources().num_bytes;
+    for (msg, num_queued_bytes) in [(whole, 0), (long, num_bytes)] {
         for reads in [true, false] {
             crate::testing::block_on(async {
                 let (bus, client) = pair();
@@ -1304,6 +1308,9 @@ fn closed_connection_with_unread_fds() {
                 let connection = {
                     let connection = connection_of(bus, &user);
                     send(&connection, slice::from_ref(&msg));
+                    // The file descriptors are on their way to the client. Closing the connection
+                    // doesn't free them, so they don't count as queued.
+                    assert_eq!(connection.queued(), Resources::bytes(num_queued_bytes));
                     connection.close();
                     assert_disconnecting(&connection);
 
@@ -1333,6 +1340,28 @@ fn closed_connection_with_unread_fds() {
             });
         }
     }
+}
+
+/// On other platforms than Linux, nothing tells when a client has read its file descriptors. There,
+/// closing a connection frees those of a message that the bus only wrote a part of. So they count
+/// as queued.
+#[cfg(not(target_os = "linux"))]
+#[test]
+#[timeout(30000)]
+fn closed_connection_frees_fds_of_a_partly_written_message() {
+    crate::testing::block_on(async {
+        let (_ours, theirs) = fd_pair();
+        let long = long_signal_with_fds(&[&theirs, &theirs]);
+        let (bus, _client) = pair();
+        let user = user_with_room_for_fds(2);
+        let connection = connection_of(bus, &user);
+        send(&connection, slice::from_ref(&long));
+
+        assert!(connection.outgoing().front_written > 0);
+        assert_eq!(connection.queued(), Chunk::Message(long).resources());
+        connection.close();
+        let _ = user.charge(&user, Resources::fds(2)).unwrap();
+    });
 }
 
 /// The bus keeps a message on behalf of the user that sent it. A user other than the client's gets
@@ -2436,7 +2465,7 @@ where
     for msg in msgs {
         let chunk = Chunk::Message(msg);
         let charge = user.charge(&user, chunk.resources()).unwrap();
-        outgoing.chunks.push_back((chunk, charge));
+        outgoing.push(chunk, charge);
     }
 
     outgoing
@@ -2522,7 +2551,6 @@ pub(super) fn signal_with_fds(fds: &[&net::UnixStream]) -> Message {
 }
 
 /// A signal that carries duplicates of `fds`, longer than what a socket holds.
-#[cfg(target_os = "linux")]
 pub(super) fn long_signal_with_fds(fds: &[&net::UnixStream]) -> Message {
     let fds: Vec<_> = fds.iter().map(|&fd| Fd::from(fd)).collect();
 
@@ -2586,6 +2614,7 @@ fn assert_disconnecting(connection: &Connection) {
     let outgoing = connection.outgoing();
     assert!(outgoing.disconnecting);
     assert_eq!(outgoing.chunks.capacity(), 0);
+    assert_eq!(outgoing.queued(), Resources::NONE);
 }
 
 /// Fill the socket of `bus` with [`FILL`] until a write would block, and return how many bytes
