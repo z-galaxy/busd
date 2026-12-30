@@ -5,10 +5,7 @@ use std::{
 
 use zbus::names::{OwnedUniqueName, UniqueName};
 
-use super::{
-    pending_calls::{PendingCall, PendingCalls},
-    Reload,
-};
+use super::{pending_calls::PendingCalls, Reload};
 #[cfg(target_os = "linux")]
 use crate::peer::Client;
 use crate::{
@@ -122,18 +119,15 @@ impl Routing {
         self.peers.insert(name, peer);
     }
 
-    /// Remove the peer `name`, along with its match rules and the records of its calls that wait
-    /// for replies and of those that wait for its replies.
+    /// Remove the peer `name`, along with its match rules.
     ///
-    /// Returns the peer and the calls of other peers that waited for its replies, which the bus has
-    /// to answer with errors now.
-    pub(super) fn remove_peer(&mut self, name: &str) -> Option<(Peer, Vec<PendingCall>)> {
+    /// Its names and the records of its calls stay, and are the caller's to remove.
+    pub(super) fn remove_peer(&mut self, name: &str) -> Option<Peer> {
         let peer = self.peers.remove(name)?;
         let rules = peer.client().match_rules().len();
         self.match_rule_counts.total = self.match_rule_counts.total.saturating_sub(rules);
-        let waiting = self.pending_calls.remove_peer(peer.client().id());
 
-        Some((peer, waiting))
+        Some(peer)
     }
 }
 

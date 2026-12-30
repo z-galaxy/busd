@@ -406,22 +406,6 @@ impl Peers {
             self.spawn_chore(serving);
         }
     }
-
-    /// Run `future` in a task of its own, as a chore of the bus, until it is done.
-    #[track_caller]
-    fn spawn_chore<F>(&self, future: F)
-    where
-        F: Future + 'static,
-        F::Output: 'static,
-    {
-        let chore = self.inner.chores.start();
-        spawn_local(async move {
-            let _chore = chore;
-
-            future.await
-        })
-        .detach();
-    }
 }
 
 /// What a bus hands over of a client, besides what the state of the bus holds of it: its

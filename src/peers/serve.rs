@@ -120,33 +120,33 @@ impl Peers {
         // disconnected. Remove it from the list of peers, or from that of the monitors if it became
         // one meanwhile. That closes its connection, once the peer took what is left to write to
         // it.
-        let left = {
+        let names_changes = {
             let mut routing = self.routing_mut();
-            match routing.remove_peer(served.unique_name.as_str()) {
-                Some((_, waiting)) => {
-                    let names = &mut routing.name_registry;
-                    let mut names_changes = names.release_all(served.unique_name.inner().clone());
-                    names_changes.push(NameOwnerChanged::vanished(served.unique_name));
+            if routing.remove_peer(served.unique_name.as_str()).is_some() {
+                let names = &mut routing.name_registry;
+                let mut names_changes = names.release_all(served.unique_name.inner().clone());
+                names_changes.push(NameOwnerChanged::vanished(served.unique_name));
 
-                    Some((names_changes, waiting))
-                }
-                None => {
-                    // The bus cleaned up after the peer as it turned it into a monitor, and sent
-                    // the signals then.
-                    routing.monitors.remove(&served.unique_name);
+                Some(names_changes)
+            } else {
+                // The bus cleaned up after the peer as it turned it into a monitor, and sent the
+                // signals then.
+                routing.monitors.remove(&served.unique_name);
 
-                    None
-                }
+                None
             }
         };
         // A pause waits for the client no more.
         #[cfg(target_os = "linux")]
         self.inner.paused_changed.notify(usize::MAX);
 
-        if let Some((names_changes, waiting)) = left {
-            self.signal_name_changes(&names_changes);
-            self.fail_calls(&waiting);
-        }
+        let Some(names_changes) = names_changes else {
+            return Ok(());
+        };
+        // A hand-over waits for the rest of the clean-up.
+        let _chore = self.inner.chores.start();
+        self.signal_name_changes(&names_changes);
+        self.end_calls_of(served.id).await;
 
         Ok(())
     }
@@ -255,6 +255,29 @@ impl Peers {
         debug!("Monitor {} disconnected", unique_name);
     }
 
+    /// End the calls of the client numbered `id`, which is no peer any more: those that waited for
+    /// its replies, and those that it made.
+    ///
+    /// The bus ends a few of them at a time. The other clients have their turns meanwhile.
+    pub(super) async fn end_calls_of(self, id: usize) {
+        let mut calls = self.routing_mut().pending_calls.remove_peer(id);
+        loop {
+            let mut batch: Vec<_> = calls.by_ref().take(MAX_BATCH).collect();
+            if batch.is_empty() {
+                return;
+            }
+            {
+                let mut routing = self.routing_mut();
+                // This takes the record of every call away. A call without a record ended
+                // meanwhile, such as because its caller went too. Nobody is left to take the
+                // errors for the calls that the client made.
+                batch.retain(|call| routing.pending_calls.remove(call) && call.caller != id);
+            }
+            self.fail_calls(&batch);
+            yield_now().await;
+        }
+    }
+
     /// Signal `changes`, changes of the owners of names, in order.
     pub(super) fn signal_name_changes(&self, changes: &[NameOwnerChanged]) {
         // The signals take a lot more memory than the changes. So the bus has those of a few
@@ -272,10 +295,14 @@ impl Peers {
     /// Those replies won't come any more. An error spares the callers the wait for them.
     /// dbus-broker does the same.
     pub(super) fn fail_calls(&self, calls: &[PendingCall]) {
-        let errors = calls.iter().map(PendingCall::no_reply);
-        match errors.collect::<zbus::Result<Vec<_>>>() {
-            Ok(errors) => self.send_from_bus(&errors),
-            Err(e) => warn!("Failed to answer calls that waited on peers that went: {e}"),
+        // The errors take a lot more memory than the calls. So the bus has those of a few calls at
+        // a time.
+        for calls in calls.chunks(MAX_BATCH) {
+            let errors = calls.iter().map(PendingCall::no_reply);
+            match errors.collect::<zbus::Result<Vec<_>>>() {
+                Ok(errors) => self.send_from_bus(&errors),
+                Err(e) => warn!("Failed to answer calls that waited on peers that went: {e}"),
+            }
         }
     }
 

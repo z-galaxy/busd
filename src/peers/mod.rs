@@ -285,16 +285,12 @@ impl Peers {
     /// Turn the peer `peer_name` into a monitor with `match_rules`, and return whether the bus has
     /// that peer.
     pub fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
-        let waiting = {
+        let id = {
             let mut routing = self.routing_mut();
-            // A monitor makes no calls and answers none, as with a peer that goes. The calls that
-            // waited on the peer are answered here, as the bus answers the call that makes the
-            // monitor, rather than by the task that served the peer, which only gets to it later,
-            // so that the bus has sent all that the peer's change of role takes by the time it
-            // answered.
-            let Some((peer, waiting)) = routing.remove_peer(peer_name.as_str()) else {
+            let Some(peer) = routing.remove_peer(peer_name.as_str()) else {
                 return false;
             };
+            let id = peer.client().id();
             // From now on, the task that served the peer serves the monitor, once it is done with
             // the peer's messages that it took. Turning the peer into a monitor tells the task so.
             let monitor = peer.become_monitor(match_rules);
@@ -302,9 +298,11 @@ impl Peers {
                 .monitors
                 .insert(monitor.client().unique_name().clone(), monitor);
 
-            waiting
+            id
         };
-        self.fail_calls(&waiting);
+        // A monitor makes no calls and answers none. So its calls end, as those of a peer that
+        // goes. They may be many, and the others have their turns meanwhile.
+        self.spawn_chore(self.clone().end_calls_of(id));
 
         true
     }

@@ -1,11 +1,32 @@
 use std::{
     cell::{RefCell, RefMut},
+    future::Future,
     rc::Rc,
 };
 
-use zruntime::Event;
 #[cfg(target_os = "linux")]
 use zruntime::EventListener;
+use zruntime::{spawn_local, Event};
+
+use super::Peers;
+
+impl Peers {
+    /// Run `future` in a task of its own, as a chore of the bus, until it is done.
+    #[track_caller]
+    pub(super) fn spawn_chore<F>(&self, future: F)
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        let chore = self.inner.chores.start();
+        spawn_local(async move {
+            let _chore = chore;
+
+            future.await
+        })
+        .detach();
+    }
+}
 
 /// What the bus does on its own, besides forwarding its peers' messages, and an event that is
 /// notified when a chore ends or a handshake ends. Starting a chore or a handshake doesn't notify
@@ -23,7 +44,9 @@ impl Chores {
     /// A chore is work that the bus does on its own, besides forwarding the messages of its peers,
     /// and that sends messages. Each call to the bus is one, from the moment its caller's task
     /// queues it for the bus until the bus has answered it. So is taking what a client sent before
-    /// it went, if it went while the bus paused to hand over. A hand-over waits for them.
+    /// it went, if it went while the bus paused to hand over. So is ending the calls of a client
+    /// that went or became a monitor: those that it made and those that it had yet to answer. A
+    /// hand-over waits for them.
     pub(crate) fn start(&self) -> Chore {
         {
             let mut counts = self.inner.counts();

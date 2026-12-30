@@ -4,6 +4,7 @@ use std::{future::poll_fn, mem, path::Path, sync::Arc, task::Poll, thread};
 
 use anyhow::{anyhow, ensure};
 use busd::{
+    fdo::{BUS_NAME, MONITORING, PATH},
     peers::MAX_BATCH,
     testing::{call_bus, init_tracing, path_of, unread, with_bus, RawClient},
 };
@@ -46,6 +47,31 @@ fn client_that_goes_has_the_names_that_are_left() {
     init_tracing();
 
     busd::testing::block_on(with_bus(client_that_goes_has_the_names_that_are_left_));
+}
+
+/// When a client goes, the bus answers the calls that wait on it in batches, and lets the others
+/// have their turn after each.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn others_have_their_turn_as_a_client_with_many_calls_goes() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(
+        others_have_their_turn_as_a_client_with_many_calls_goes_,
+    ));
+}
+
+/// When a client becomes a monitor, the bus answers the calls that wait on it in batches too.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn others_have_their_turn_as_a_client_with_many_calls_becomes_a_monitor() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(
+        others_have_their_turn_as_a_client_with_many_calls_becomes_a_monitor_,
+    ));
 }
 
 async fn message_while_others_keep_the_bus_busy_(address: String) -> anyhow::Result<()> {
@@ -162,6 +188,34 @@ async fn client_that_goes_has_the_names_that_are_left_(address: String) -> anyho
     Ok(())
 }
 
+async fn others_have_their_turn_as_a_client_with_many_calls_goes_(
+    address: String,
+) -> anyhow::Result<()> {
+    let path = path_of(&address);
+    let (caller, callee) = unblock(move || caller_and_callee(&path)).await?;
+    drop(callee);
+
+    expect_batches(caller).await
+}
+
+async fn others_have_their_turn_as_a_client_with_many_calls_becomes_a_monitor_(
+    address: String,
+) -> anyhow::Result<()> {
+    let path = path_of(&address);
+    let (caller, callee) = unblock(move || caller_and_callee(&path)).await?;
+    let become_monitor = Message::method_call(PATH, "BecomeMonitor")
+        .destination(BUS_NAME)
+        .interface(MONITORING)
+        // The monitor gets no copies of the errors that the bus sends to the caller.
+        .build(&(["type='signal'"].as_slice(), 0u32))?;
+    callee.send(&become_monitor)?;
+
+    expect_batches(caller).await?;
+    // The caller gets the same errors if the bus disconnects the callee. So check that the callee
+    // became a monitor.
+    unblock(move || callee.ensure_replied(&become_monitor)).await
+}
+
 /// A client, and [`NUM_OTHERS`] others, each with its unique name.
 async fn client_and_others(address: &str) -> anyhow::Result<(NamedClient, Vec<NamedClient>)> {
     let path = path_of(address);
@@ -185,6 +239,21 @@ fn owner_and_observer(path: &Path) -> anyhow::Result<(NamedClient, RawClient)> {
     subscribe(&observer, "arg0namespace='org.zbus'")?;
 
     Ok((owner, observer))
+}
+
+/// A client, and another one that has yet to answer [`NUM_EXPECTED`] calls of the first.
+fn caller_and_callee(path: &Path) -> anyhow::Result<(RawClient, RawClient)> {
+    let (caller, _) = connect(path)?;
+    let (callee, callee_name) = connect(path)?;
+    for _ in 0..NUM_EXPECTED {
+        let call = Message::method_call("/org/zbus/Busy", "Call")
+            .destination(&callee_name)
+            .build(&())?;
+        caller.send(&call)?;
+        callee.read_message()?;
+    }
+
+    Ok((caller, callee))
 }
 
 /// Have `client` send `msg` [`NUM_MESSAGES`] times, as fast as the bus takes them.
