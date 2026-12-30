@@ -6,10 +6,11 @@ use std::{
         unix::{fs::MetadataExt, net},
     },
     rc::Rc,
+    slice,
     time::Duration,
 };
 
-use futures_util::{future::join, FutureExt};
+use futures_util::FutureExt;
 use ntest::timeout;
 
 use super::*;
@@ -17,22 +18,21 @@ use crate::{
     connection::{
         read::{fds_dropped_error, Unread},
         tests::{
-            assert_read_end_closed, at_the_fd_limit, concat, connection, fd_pair, fill,
-            in_own_process, is_io_error, name, next, pair, poll_once, read_exact, read_fill,
-            read_to_end, reader_of, recv_exact, send_raw, signal, signal_with_fds, start_send, uid,
-            user, write_all, LONG_TIMEOUT,
+            assert_read_end_closed, at_the_fd_limit, concat, fd_pair, fill, halves, in_own_process,
+            is_io_error, name, next, pair, poll_once, read_exact, read_fill, read_to_end,
+            recv_exact, send, send_raw, signal, signal_with_fds, uid, user, write_all,
         },
         Connection,
     },
     runtime,
     testing::{within, WAIT},
-    user::{Resources, Users},
+    user::{Resources, User, Users},
 };
 
 /// A hand-over goes through its record and its file descriptors whole: the socket, whether the
 /// client passes FDs, what the bus read and didn't take, and what is left to write. The unread
 /// bytes run from the start of a message. What is left to write is the rest of a message, and whole
-/// messages with their FDs.
+/// messages with their FDs, each with the uid of the user that the bus keeps it on behalf of.
 #[test]
 fn records_go_through_whole() {
     let pairs: Vec<_> = (0..4).map(|_| fd_pair()).collect();
@@ -42,18 +42,10 @@ fn records_go_through_whole() {
     partly.extend_from_slice(&signal(100, 3).data().bytes()[..30]);
     let cases = [
         // Nothing but the socket.
-        (false, Vec::new(), 0, false, false, Vec::new(), Vec::new()),
+        (false, Vec::new(), 0, false, false, None, Vec::new()),
         // Unread bytes: whole messages and the start of one, with the FD that one of the messages
         // carries, and an FD for a message to come.
-        (
-            true,
-            partly.clone(),
-            2,
-            false,
-            false,
-            Vec::new(),
-            Vec::new(),
-        ),
+        (true, partly.clone(), 2, false, false, None, Vec::new()),
         // The start of a message longer than a reader reads at a time, which the bus charged.
         (
             true,
@@ -61,11 +53,11 @@ fn records_go_through_whole() {
             0,
             false,
             true,
-            Vec::new(),
+            None,
             Vec::new(),
         ),
         // The kernel dropped FDs that came in, from a client that doesn't pass any.
-        (false, Vec::new(), 0, true, false, Vec::new(), Vec::new()),
+        (false, Vec::new(), 0, true, false, None, Vec::new()),
         // What is left to write: the rest of a message, and whole ones, with FDs.
         (
             true,
@@ -73,11 +65,11 @@ fn records_go_through_whole() {
             0,
             false,
             false,
-            long.data().bytes()[3..].to_vec(),
+            Some((long.data().bytes()[3..].to_vec(), 1000)),
             vec![
-                signal_with_fds(&[theirs(1)]),
-                signal(10, 4),
-                signal_with_fds(&[theirs(2), theirs(3)]),
+                (signal_with_fds(&[theirs(1)]), 0),
+                (signal(10, 4), 1001),
+                (signal_with_fds(&[theirs(2), theirs(3)]), u32::MAX),
             ],
         ),
         // A message alone, whose length is a multiple of 8, so that no zeros follow it.
@@ -87,8 +79,8 @@ fn records_go_through_whole() {
             0,
             false,
             false,
-            Vec::new(),
-            vec![signal(4, 5)],
+            None,
+            vec![(signal(4, 5), 1000)],
         ),
         // All of those.
         (
@@ -97,8 +89,11 @@ fn records_go_through_whole() {
             1,
             true,
             true,
-            long.data().bytes()[5000..].to_vec(),
-            vec![signal(20, 6), signal_with_fds(&[theirs(1), theirs(3)])],
+            Some((long.data().bytes()[5000..].to_vec(), 0)),
+            vec![
+                (signal(20, 6), 1000),
+                (signal_with_fds(&[theirs(1), theirs(3)]), 1001),
+            ],
         ),
     ];
     for (fd_passing, bytes, num_fds, fds_dropped, message_charged, rest, kept) in cases {
@@ -112,8 +107,7 @@ fn records_go_through_whole() {
                 fds_dropped,
                 message_charged,
             },
-            rest,
-            kept,
+            undelivered: Undelivered { rest, kept },
         };
 
         let (record, fds) = saved(&handover);
@@ -137,8 +131,10 @@ fn records_are_saved_into_their_length_alone() {
             bytes: vec![1; 10],
             ..Unread::default()
         },
-        rest: Vec::new(),
-        kept: vec![signal(10, 1)],
+        undelivered: Undelivered {
+            rest: None,
+            kept: vec![(signal(10, 1), 1000)],
+        },
     };
     let len = handover.saved_len().unwrap();
 
@@ -169,8 +165,10 @@ fn malformed_records_are_refused() {
             fds_dropped: true,
             message_charged: true,
         },
-        rest: vec![7; 13],
-        kept: kept.to_vec(),
+        undelivered: Undelivered {
+            rest: Some((vec![7; 13], 1000)),
+            kept: kept.iter().map(|msg| (msg.clone(), 1001)).collect(),
+        },
     };
     let (record, fds) = saved(&handover);
     assert!(Handover::restore(&record, duplicates(&fds)).is_ok());
@@ -204,15 +202,15 @@ fn malformed_records_are_refused() {
             invalid,
         ),
         ("version 0", Box::new(|r| u16_at(r, 8, 0)), 4, invalid),
-        ("version 2", Box::new(|r| u16_at(r, 8, 2)), 4, invalid),
+        ("version 3", Box::new(|r| u16_at(r, 8, 3)), 4, invalid),
         (
-            "version 4",
-            Box::new(|r| u16_at(r, 8, 4)),
+            "version 5",
+            Box::new(|r| u16_at(r, 8, 5)),
             4,
             io::ErrorKind::Unsupported,
         ),
         ("unknown flag", Box::new(|r| u16_at(r, 10, 15)), 4, invalid),
-        ("not 0", Box::new(|r| r[38] = 1), 4, invalid),
+        ("not 0", Box::new(|r| r[HEADER + 14] = 1), 4, invalid),
         (
             "one message more",
             Box::new(|r| u32_at(r, 12, 3)),
@@ -360,35 +358,67 @@ fn connections_of_clients_that_the_bus_disconnects_are_not_handed_over() {
     crate::testing::block_on(async {
         let (bus, _client) = pair();
         fill(&bus);
-        let reader = reader_of(bus.clone());
-        let connection = connection(bus, Duration::from_millis(100));
+        let (reader, connection) = halves(bus);
 
-        within(connection.send(&[signal(10, 1)])).await;
-        assert!(connection.is_disconnecting());
+        send(&connection, &[signal(10, 1)]);
+        connection.close();
         assert!(alone(connection).hand_over(reader).is_none());
     });
 }
 
-/// A pause ends a send that waits for the client. The hand-over of the connection takes what the
-/// send didn't write, and the bus doesn't disconnect the client.
+/// The hand-over of a paused connection takes what is left to write to a client that doesn't read.
 #[test]
 #[timeout(30000)]
-fn hand_overs_take_what_the_paused_sends_left() {
+fn hand_overs_take_what_is_left_to_write() {
     crate::testing::block_on(async {
         let (bus, _client) = pair();
         fill(&bus);
-        let reader = reader_of(bus.clone());
-        let connection = connection(bus, LONG_TIMEOUT);
+        let (reader, connection) = halves(bus);
         let msg = signal(10, 1);
-        let sending = start_send(&connection, vec![msg.clone()]).await;
+        send(&connection, slice::from_ref(&msg));
 
         connection.pause();
-        within(sending).await.unwrap();
-        assert!(!connection.is_disconnecting());
         let handover = alone(connection).hand_over(reader).unwrap();
-        assert!(handover.rest.is_empty());
-        assert_eq!(handover.kept.len(), 1);
-        assert_eq!(handover.kept[0].data().bytes(), msg.data().bytes());
+        assert_eq!(handover.undelivered.rest, None);
+        assert_eq!(handover.undelivered.kept.len(), 1);
+        assert_eq!(
+            handover.undelivered.kept[0].0.data().bytes(),
+            msg.data().bytes()
+        );
+    });
+}
+
+/// What is left to write counts on behalf of the same user in the next instance, be it a whole
+/// message or the rest of one. So the user who sent it can't have the bus keep more for the client
+/// after a restart than before.
+#[test]
+#[timeout(30000)]
+fn unwritten_messages_count_for_their_sender_in_the_next_instance() {
+    crate::testing::block_on(async {
+        // A full socket takes nothing of a message, and an empty one a part of a long message.
+        for (full, msg) in [(true, signal(10_000, 1)), (false, signal(1_000_000, 2))] {
+            let (bus, _client) = pair();
+            if full {
+                fill(&bus);
+            }
+            let (reader, connection) = halves(bus);
+            connection.pause();
+            let [_, sender] = client_and_sender(Resources::MAX_PER_USER);
+            connection.queue(&msg, &sender).unwrap();
+            connection.flush();
+
+            let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
+            assert_eq!(handover.undelivered.rest.is_none(), full);
+            // Half of what the bus may keep for the client's user is a lot more than another user
+            // gets, so the sender gets no more.
+            let [user, sender] = client_and_sender(Resources {
+                num_bytes: Connection::RESOURCES.num_bytes + 2 * handover.unwritten_len(),
+                ..Resources::MAX_PER_USER
+            });
+            let _taken_over = Connection::taken_over(handover, name(), &user).unwrap();
+            assert!(user.charge(&sender, Resources::bytes(1)).is_none());
+            assert!(user.charge(&user, Resources::bytes(1)).is_some());
+        }
     });
 }
 
@@ -408,11 +438,9 @@ fn clients_that_fail_to_be_handed_over_are_disconnected() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
         let filled = fill(&bus);
-        let reader = reader_of(bus.clone());
-        let connection = connection(bus, LONG_TIMEOUT);
-        let sending = start_send(&connection, vec![signal(10, 1)]).await;
+        let (reader, connection) = halves(bus);
+        send(&connection, &[signal(10, 1)]);
         connection.pause();
-        within(sending).await.unwrap();
         let connection = alone(connection);
 
         assert!(at_the_fd_limit(|| connection.hand_over(reader)).is_none());
@@ -435,8 +463,7 @@ fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
     }
     crate::testing::block_on(async {
         let (bus, client) = pair();
-        let mut reader = reader_of(bus.clone());
-        let connection = connection(bus, LONG_TIMEOUT);
+        let (mut reader, connection) = halves(bus);
         let (_ours, theirs) = fd_pair();
         let lacking = signal_with_fds(&[&theirs]);
         let (start, rest) = lacking.data().bytes().split_at(40);
@@ -455,8 +482,7 @@ fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
             write_end
         };
         let handover = carried(handover, true);
-        let (mut reader, _connection) =
-            Connection::taken_over(handover, name(), LONG_TIMEOUT, &user()).unwrap();
+        let (mut reader, _connection) = Connection::taken_over(handover, name(), &user()).unwrap();
 
         let error = reader.next().await.unwrap().unwrap_err();
         assert_eq!(error.to_string(), fds_dropped_error().to_string());
@@ -472,8 +498,7 @@ fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
 fn partly_read_messages_count_in_the_next_instance() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
-        let mut reader = reader_of(bus.clone());
-        let connection = connection(bus, LONG_TIMEOUT);
+        let (mut reader, connection) = halves(bus);
         let msg = signal(10_000, 1);
         let (start, rest) = msg.data().bytes().split_at(5_000);
         send_raw(&client, start, &[]);
@@ -485,8 +510,7 @@ fn partly_read_messages_count_in_the_next_instance() {
             ..Resources::MAX_PER_USER
         };
         let user = Users::new(max).user(uid());
-        let (mut reader, _connection) =
-            Connection::taken_over(handover, name(), LONG_TIMEOUT, &user).unwrap();
+        let (mut reader, _connection) = Connection::taken_over(handover, name(), &user).unwrap();
         assert!(user.charge(&user, Resources::bytes(1)).is_none());
 
         send_raw(&client, rest, &[]);
@@ -503,8 +527,7 @@ fn partly_read_messages_count_in_the_next_instance() {
 fn long_messages_that_the_bus_did_not_get_to_count_in_the_next_instance() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
-        let mut reader = reader_of(bus.clone());
-        let connection = connection(bus, LONG_TIMEOUT);
+        let (mut reader, connection) = halves(bus);
         let (msg, long) = (signal(10, 1), signal(10_000, 2));
         let mut bytes = msg.data().to_vec();
         bytes.extend_from_slice(&long.data()[..500]);
@@ -518,36 +541,10 @@ fn long_messages_that_the_bus_did_not_get_to_count_in_the_next_instance() {
             ..Resources::MAX_PER_USER
         };
         let user = Users::new(max).user(uid());
-        let (mut reader, _connection) =
-            Connection::taken_over(handover, name(), LONG_TIMEOUT, &user).unwrap();
+        let (mut reader, _connection) = Connection::taken_over(handover, name(), &user).unwrap();
 
         let error = reader.next().await.unwrap().unwrap_err();
         assert!(is_io_error(&error, io::ErrorKind::QuotaExceeded), "{error}");
-    });
-}
-
-/// Closing a connection disconnects its client. A send that waits returns, what was left to write
-/// is dropped, and nothing more is written. Closing the connection again does nothing. The client
-/// reads what its socket took before, and then EOF.
-#[test]
-#[timeout(30000)]
-fn closed_connections_disconnect_their_clients() {
-    crate::testing::block_on(async {
-        let (bus, client) = pair();
-        let filled = fill(&bus);
-        let connection = connection(bus, LONG_TIMEOUT);
-        let sending = start_send(&connection, vec![signal(10, 1)]).await;
-
-        connection.close();
-        within(sending).await.unwrap();
-        assert!(connection.is_disconnecting());
-        assert_eq!(connection.unwritten_len(), 0);
-        within(connection.send(&[signal(20, 2)])).await;
-        assert_eq!(connection.unwritten_len(), 0);
-        connection.close();
-        assert!(connection.is_disconnecting());
-        read_fill(&client, filled).await;
-        assert_eq!(within(read_to_end(&client)).await, b"");
     });
 }
 
@@ -572,8 +569,7 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     // The bus sends to a client that doesn't read until its socket is full, and then reads what
     // filled it.
     let filled = fill(&bus);
-    let mut reader = reader_of(bus.clone());
-    let connection = connection(bus, LONG_TIMEOUT);
+    let (mut reader, connection) = halves(bus);
     let pairs: Vec<_> = (0..4).map(|_| fd_pair()).collect();
     let theirs = |i: usize| &pairs[i].1;
     // The client sends, in one write, the messages that the bus takes before it hands over, the
@@ -604,7 +600,7 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
         signal(4 * filled, 1),
         signal(10, 2),
     ];
-    let sending = start_send(&connection, to_client.to_vec()).await;
+    send(&connection, &to_client);
     read_fill(&client, filled).await;
     let unwritten = |msgs: &[Message]| msgs.iter().map(|msg| msg.data().len()).sum::<usize>();
     let left = unwritten(&to_client[1..]);
@@ -615,16 +611,14 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     })
     .await;
     connection.pause();
-    within(sending).await.unwrap();
 
     let handover = alone(connection).hand_over(reader).unwrap();
     assert_eq!(handover.unread_len(), first.len() - unwritten(&sent[..3]));
     assert_eq!(handover.unread.fds.len(), 1);
-    assert!(!handover.rest.is_empty());
-    assert_eq!(handover.kept.len(), 1);
+    assert_eq!(handover.undelivered.kept.len(), 1);
     let unread = handover.unread.bytes.clone();
     let long = to_client[1].data().bytes();
-    let went = long.len() - handover.rest.len();
+    let went = long.len() - handover.undelivered.rest.as_ref().unwrap().0.len();
     // While the bus hands over, the client sends the rest of the message that it started, and
     // three more messages. Those bytes wait in the socket.
     let after = [
@@ -638,8 +632,8 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     // The hand-over took the connection and the reader, and the socket closed with them. The
     // duplicate in the hand-over keeps the client connected.
     let handover = carried(handover, through_the_record);
-    let (reader, connection) =
-        Connection::taken_over(handover, name(), LONG_TIMEOUT, &user()).unwrap();
+    let (reader, connection) = Connection::taken_over(handover, name(), &user()).unwrap();
+    let connection = Rc::new(connection);
 
     // The next instance hands the connection over in turn, before it has read anything. It does
     // so once it has written some of the rest of the long message while paused. The socket took
@@ -652,20 +646,20 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     let read = went / 2;
     assert_eq!(read_exact(&client, read).await, long[..read]);
     let unwritten = connection.unwritten_len();
-    within(connection.flush()).await;
+    connection.flush();
     assert!(
         connection.unwritten_len() < unwritten,
         "the socket took nothing"
     );
-    let handover = connection.hand_over(reader).unwrap();
+    let handover = alone(connection).hand_over(reader).unwrap();
     assert_eq!(handover.unread.bytes, unread);
     assert_eq!(handover.unread.fds.len(), 1);
-    assert!(handover.rest.len() < long.len() - went);
-    assert_eq!(handover.rest, long[long.len() - handover.rest.len()..]);
-    assert_eq!(handover.kept.len(), 1);
+    let (rest, _) = handover.undelivered.rest.as_ref().unwrap();
+    assert!(rest.len() < long.len() - went);
+    assert_eq!(rest, &long[long.len() - rest.len()..]);
+    assert_eq!(handover.undelivered.kept.len(), 1);
     let handover = carried(handover, through_the_record);
-    let (mut reader, connection) =
-        Connection::taken_over(handover, name(), LONG_TIMEOUT, &user()).unwrap();
+    let (mut reader, connection) = Connection::taken_over(handover, name(), &user()).unwrap();
 
     for msg in sent[3..].iter().chain(&after) {
         took.push(next(&mut reader).await);
@@ -680,17 +674,13 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     let expected: Vec<_> = [0, 1, 3].map(|i| identity(theirs(i).as_fd())).into();
     assert_eq!(fds, expected);
 
+    let connection = Rc::new(connection);
+    connection.flush();
     let more = [signal(30, 3), signal(40, 4)];
-    let writing = async {
-        within(connection.flush()).await;
-        within(connection.send(&more)).await;
-    };
-    let reading = async {
-        let mut rest = long[read..].to_vec();
-        rest.extend(concat(&[&to_client[2..], &more[..]].concat()));
-        assert_eq!(read_exact(&client, rest.len()).await, rest);
-    };
-    join(writing, reading).await;
+    send(&connection, &more);
+    let mut rest = long[read..].to_vec();
+    rest.extend(concat(&[&to_client[2..], &more[..]].concat()));
+    assert_eq!(read_exact(&client, rest.len()).await, rest);
     assert_eq!(connection.unwritten_len(), 0);
     assert!(!connection.is_disconnecting());
 }
@@ -713,6 +703,14 @@ fn carried(handover: Handover, through_the_record: bool) -> Handover {
     Handover::restore(&record, fds).unwrap()
 }
 
+/// The user of the client, and another user who sends to it, of a bus that keeps up to `max` for
+/// each user.
+fn client_and_sender(max: Resources) -> [User; 2] {
+    let users = Users::new(max);
+
+    [uid(), uid() + 1].map(|uid| users.user(uid))
+}
+
 /// Check that `restored` holds what `handover` does: the same bytes, and the same files for its
 /// file descriptors.
 fn assert_same(restored: &Handover, handover: &Handover) {
@@ -728,10 +726,12 @@ fn assert_same(restored: &Handover, handover: &Handover) {
     assert_eq!(identities(&unread.fds), identities(&expected.fds));
     assert_eq!(unread.fds_dropped, expected.fds_dropped);
     assert_eq!(unread.message_charged, expected.message_charged);
-    assert_eq!(restored.rest, handover.rest);
-    assert_eq!(restored.kept.len(), handover.kept.len());
-    for (restored, kept) in restored.kept.iter().zip(&handover.kept) {
+    let (undelivered, expected) = (&restored.undelivered, &handover.undelivered);
+    assert_eq!(undelivered.rest, expected.rest);
+    assert_eq!(undelivered.kept.len(), expected.kept.len());
+    for ((restored, restored_actor), (kept, actor)) in undelivered.kept.iter().zip(&expected.kept) {
         assert_eq!(restored.data().bytes(), kept.data().bytes());
+        assert_eq!(restored_actor, actor);
         let fds = |msg: &Message| {
             msg.data()
                 .fds()

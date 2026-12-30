@@ -14,7 +14,7 @@
 //! ```text
 //! offset  size            field
 //!      0  8               b"busd-cnx"
-//!      8  2               format version, 3
+//!      8  2               format version, 4
 //!     10  2               flags: bit 0 if the client passes file descriptors, bit 1 if the
 //!                         kernel dropped file descriptors that came in over the socket, bit 2 if
 //!                         the bus charged the client's user for the message that the unread
@@ -23,9 +23,10 @@
 //!     16  8               U, the length of the unread bytes
 //!     24  8               C, the length of the rest of a partly written message
 //!     32  4               F, the number of file descriptors of the unread bytes
-//!     36  4               0
-//!     40  8 × W           for each whole message: its length, then its number of file
-//!                         descriptors, 4 bytes each
+//!     36  4               the uid of the user that the bus keeps the rest on behalf of, 0 if there
+//!                         is no rest
+//!     40  16 × W          for each whole message: its length, its number of file descriptors, the
+//!                         uid of the user that the bus keeps it on behalf of, and 0, 4 bytes each
 //!         U               the unread bytes, then zeros up to a multiple of 8
 //!         C + the W       the rest, then the whole messages, then zeros up to a multiple of 8,
 //!                         to the end of the record
@@ -42,7 +43,7 @@ use std::{
 use zbus::Message;
 use zoter::{Restore, Save};
 
-use super::read::Unread;
+use super::{read::Unread, write::Undelivered};
 
 /// The hand-over of a client's connection: its socket, its unread bytes, and what is left to write
 /// to it, with the file descriptors of both.
@@ -63,11 +64,8 @@ pub struct Handover {
     pub(super) fd_passing: bool,
     /// What the bus read from the socket and didn't take as messages.
     pub(super) unread: Unread,
-    /// The rest of a partly written message, without its file descriptors, which went with its
-    /// first byte.
-    pub(super) rest: Vec<u8>,
-    /// The whole messages left to write, with their file descriptors.
-    pub(super) kept: Vec<Message>,
+    /// What the bus has yet to deliver to the client.
+    pub(super) undelivered: Undelivered,
 }
 
 impl Handover {
@@ -83,14 +81,12 @@ impl Handover {
 
     /// How many bytes are left to write to the client.
     pub fn unwritten_len(&self) -> usize {
-        self.rest.len() + self.kept.iter().map(|msg| msg.data().len()).sum::<usize>()
+        self.undelivered.num_bytes()
     }
 }
 
 impl fmt::Debug for Handover {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let unwritten_fds: usize = self.kept.iter().map(|msg| msg.data().fds().len()).sum();
-
         f.debug_struct("Handover")
             .field("socket", &self.socket)
             .field("fd_passing", &self.fd_passing)
@@ -99,7 +95,7 @@ impl fmt::Debug for Handover {
             .field("fds_dropped", &self.unread.fds_dropped)
             .field("message_charged", &self.unread.message_charged)
             .field("unwritten_len", &self.unwritten_len())
-            .field("unwritten_fds", &unwritten_fds)
+            .field("unwritten_fds", &self.undelivered.fds().count())
             .finish()
     }
 }
@@ -112,7 +108,7 @@ impl Save for Handover {
     fn saved_len(&self) -> Option<usize> {
         Some(
             HEADER
-                + ENTRY * self.kept.len()
+                + ENTRY * self.undelivered.kept.len()
                 + self.unread_len().next_multiple_of(8)
                 + self.unwritten_len().next_multiple_of(8),
         )
@@ -134,13 +130,18 @@ impl Save for Handover {
             u32::try_from(count)
                 .map_err(|_| invalid_input("too many messages or file descriptors for a record"))
         };
-        let kept = count(self.kept.len())?;
+        let kept = &self.undelivered.kept;
+        let num_kept = count(kept.len())?;
         let unread_fds = count(self.unread.fds.len())?;
-        let table = self
-            .kept
+        let table = kept
             .iter()
-            .map(|msg| Ok([count(msg.data().len())?, count(msg.data().fds().len())?]))
+            .map(|(msg, actor)| {
+                let data = msg.data();
+
+                Ok([count(data.len())?, count(data.fds().len())?, *actor, 0])
+            })
             .collect::<io::Result<Vec<_>>>()?;
+        let (rest, rest_actor) = self.undelivered.rest();
         let mut flags = 0;
         if self.fd_passing {
             flags |= FD_PASSING;
@@ -157,19 +158,18 @@ impl Save for Handover {
         record.put(MAGIC);
         record.put(&VERSION.to_le_bytes());
         record.put(&flags.to_le_bytes());
-        record.put(&kept.to_le_bytes());
+        record.put(&num_kept.to_le_bytes());
         record.put(&(self.unread_len() as u64).to_le_bytes());
-        record.put(&(self.rest.len() as u64).to_le_bytes());
+        record.put(&(rest.len() as u64).to_le_bytes());
         record.put(&unread_fds.to_le_bytes());
-        record.zeros(4);
-        for [len, fds] in table {
-            record.put(&len.to_le_bytes());
-            record.put(&fds.to_le_bytes());
+        record.put(&rest_actor.to_le_bytes());
+        for field in table.as_flattened() {
+            record.put(&field.to_le_bytes());
         }
         record.put(&self.unread.bytes);
         record.zeros(padding(self.unread_len()));
-        record.put(&self.rest);
-        for msg in &self.kept {
+        record.put(rest);
+        for (msg, _) in kept {
             record.put(msg.data().bytes());
         }
         record.zeros(padding(self.unwritten_len()));
@@ -187,11 +187,9 @@ impl Save for Handover {
     /// They are the socket, then the FDs of the unread bytes, then the FDs of the whole messages
     /// left to write, in their order.
     fn fds(&self) -> Vec<BorrowedFd<'_>> {
-        let kept = self.kept.iter().flat_map(|msg| msg.data().fds());
-
         iter::once(self.socket.as_fd())
             .chain(self.unread.fds.iter().map(AsFd::as_fd))
-            .chain(kept.map(AsFd::as_fd))
+            .chain(self.undelivered.fds())
             .collect()
     }
 }
@@ -221,24 +219,24 @@ impl Restore for Handover {
             _ => return Err(malformed()),
         }
         let flags = u16::from_le_bytes(field(record, 10)?);
-        let known_flags = FD_PASSING | FDS_DROPPED | MESSAGE_CHARGED;
-        if flags & !known_flags != 0 || field::<4>(record, 36)? != [0; 4] {
+        if flags & !(FD_PASSING | FDS_DROPPED | MESSAGE_CHARGED) != 0 {
             return Err(malformed());
         }
         let kept = count_at(record, 12)?;
         let (unread, rest) = (len_at(record, 16)?, len_at(record, 24)?);
         let unread_fds = count_at(record, 32)?;
+        let rest_actor = uid_at(record, 36)?;
         let table_len = kept.checked_mul(ENTRY).ok_or_else(malformed)?;
         let table: Vec<_> = bytes(record, HEADER, table_len)?
             .as_chunks()
             .0
             .iter()
             .map(entry)
-            .collect();
+            .collect::<io::Result<_>>()?;
         let (unread, unread_end) = section(record, HEADER + table_len, unread)?;
         let unwritten = table
             .iter()
-            .try_fold(rest, |len, (msg_len, _)| len.checked_add(*msg_len))
+            .try_fold(rest, |len, (msg_len, ..)| len.checked_add(*msg_len))
             .ok_or_else(malformed)?;
         let (unwritten, end) = section(record, unread_end, unwritten)?;
         // The socket comes first, then the FDs of the unread bytes, then those of each whole
@@ -248,7 +246,7 @@ impl Restore for Handover {
             .len()
             .checked_sub(1)
             .and_then(|n| n.checked_sub(unread_fds));
-        for (_, count) in &table {
+        for (_, count, _) in &table {
             left = left.and_then(|left| left.checked_sub(*count));
         }
         if end != record.len() || left != Some(0) {
@@ -261,7 +259,7 @@ impl Restore for Handover {
         let (rest, mut whole) = unwritten.split_at(rest);
         let kept = table
             .iter()
-            .map(|(len, count)| {
+            .map(|(len, count, actor)| {
                 let (bytes, after) = whole.split_at(*len);
                 whole = after;
                 let mut fds: Vec<_> = fds.by_ref().take(*count).collect();
@@ -271,7 +269,7 @@ impl Restore for Handover {
                     return Err(malformed());
                 }
 
-                Ok(msg)
+                Ok((msg, *actor))
             })
             .collect::<io::Result<_>>()?;
 
@@ -284,8 +282,10 @@ impl Restore for Handover {
                 fds_dropped: flags & FDS_DROPPED != 0,
                 message_charged: flags & MESSAGE_CHARGED != 0,
             },
-            rest: rest.to_vec(),
-            kept,
+            undelivered: Undelivered {
+                rest: (!rest.is_empty()).then(|| (rest.to_vec(), rest_actor)),
+                kept,
+            },
         })
     }
 }
@@ -309,18 +309,24 @@ impl Record<'_> {
     }
 }
 
-/// The length and the number of file descriptors of a message, from `entry`, its entry in a
-/// record's table.
-fn entry(entry: &[u8; ENTRY]) -> (usize, usize) {
-    let (len, count) = entry.split_at(4);
-    let decode = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().expect("4 bytes")) as usize;
+/// The length and the number of file descriptors of a message, and the uid of the user that the bus
+/// keeps it on behalf of, from `entry`, its entry in a record's table.
+fn entry(entry: &[u8; ENTRY]) -> io::Result<(usize, usize, u32)> {
+    if field::<4>(entry, 12)? != [0; 4] {
+        return Err(malformed());
+    }
 
-    (decode(len), decode(count))
+    Ok((count_at(entry, 0)?, count_at(entry, 4)?, uid_at(entry, 8)?))
 }
 
 /// The count of 4 bytes of `record` at `at`.
 fn count_at(record: &[u8], at: usize) -> io::Result<usize> {
     Ok(u32::from_le_bytes(field(record, at)?) as usize)
+}
+
+/// The uid of 4 bytes of `record` at `at`.
+fn uid_at(record: &[u8], at: usize) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(field(record, at)?))
 }
 
 /// The length of 8 bytes of `record` at `at`.
@@ -384,7 +390,7 @@ fn invalid_input(reason: &'static str) -> io::Error {
 /// The bytes that start a record.
 const MAGIC: &[u8] = b"busd-cnx";
 /// Record format version. Readers reject records with a newer version.
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 /// The flag of a record of a client that passes file descriptors.
 const FD_PASSING: u16 = 1;
 /// The flag of a record of a connection whose kernel dropped file descriptors that came in over its
@@ -395,9 +401,8 @@ const FDS_DROPPED: u16 = 1 << 1;
 const MESSAGE_CHARGED: u16 = 1 << 2;
 /// The length of a record's header, after which comes the table of the whole messages.
 const HEADER: usize = 40;
-/// The length of an entry of the table: a message's length, then its number of file descriptors,
-/// 4 bytes each.
-const ENTRY: usize = 8;
+/// The length of an entry of the table, which [`entry`] reads.
+const ENTRY: usize = 16;
 
 #[cfg(test)]
 mod tests;

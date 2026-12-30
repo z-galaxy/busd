@@ -5,8 +5,6 @@ use std::{
     num::NonZeroU32,
 };
 
-use zbus::Message;
-
 use crate::{
     peer::Peer,
     user::{Charge, Resources},
@@ -36,33 +34,31 @@ use crate::{
 pub(super) struct PendingCalls(HashMap<PendingCall, Charge, foldhash::fast::RandomState>);
 
 impl PendingCalls {
-    /// Record `call`, which `caller` makes to `callee`. The bus charges it to the user of
-    /// `callee`, on behalf of the user of `caller`.
+    /// Record the call with `serial` that `caller` makes to `callee`, and return the record. The
+    /// bus charges it to the user of `callee`, on behalf of the user of `caller`.
     ///
-    /// The bus refuses the call, for the first of these reasons that holds, in the order that
-    /// dbus-broker looks at them: a call of `caller` to `callee` with the same serial waits
-    /// already, the user of `caller` has as many of the objects of the user of `callee` as it may,
-    /// or `callee` can't take the file descriptors of the call.
+    /// # Errors
+    ///
+    /// Fails if a call of `caller` to `callee` with the same serial waits already. Otherwise, it
+    /// fails if the user of `caller` has as many of the objects of the user of `callee` as it may.
+    /// dbus-broker looks at the two in this order too.
     pub(super) fn add(
         &mut self,
         caller: &Peer,
         callee: &Peer,
-        call: &Message,
-    ) -> Result<(), Refusal> {
-        let serial = call.primary_header().serial_num();
-        let Entry::Vacant(record) = self.0.entry(PendingCall::new(caller, callee, serial)) else {
+        serial: NonZeroU32,
+    ) -> Result<PendingCall, Refusal> {
+        let call = PendingCall::new(caller, callee, serial);
+        let Entry::Vacant(record) = self.0.entry(call) else {
             return Err(Refusal::SerialPending);
         };
         let charge = callee
             .user()
             .charge(caller.user(), Resources::OBJECT)
             .ok_or(Refusal::QuotaExceeded)?;
-        if !callee.client().connection().takes(call) {
-            return Err(Refusal::UnexpectedFds);
-        }
         record.insert(charge);
 
-        Ok(())
+        Ok(call)
     }
 
     /// Record the call of `caller` to `callee` with `serial`, which another instance of the bus
@@ -73,7 +69,7 @@ impl PendingCalls {
     pub(super) fn take_over(&mut self, caller: &Peer, callee: &Peer, serial: NonZeroU32) {
         let charge = callee
             .user()
-            .charge_taken_over(caller.user(), Resources::OBJECT);
+            .charge_taken_over(caller.uid(), Resources::OBJECT);
         self.0
             .insert(PendingCall::new(caller, callee, serial), charge);
     }
@@ -136,8 +132,6 @@ pub(super) enum Refusal {
     /// The user of the caller has as many of the objects of the user of the callee as it may
     /// already.
     QuotaExceeded,
-    /// The call has file descriptors, and the callee didn't negotiate passing them.
-    UnexpectedFds,
 }
 
 #[cfg(test)]

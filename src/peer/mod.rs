@@ -4,20 +4,17 @@ mod client;
 pub use client::*;
 mod monitor;
 pub use monitor::*;
-mod recipient;
-pub use recipient::*;
 
 use crate::trace;
 use anyhow::{Context, Result};
-use std::{rc::Rc, time::Duration};
-use zbus::{fdo::ConnectionCredentials, names::BusName, OwnedGuid, OwnedMatchRule};
+use std::rc::Rc;
+use zbus::{fdo::ConnectionCredentials, OwnedGuid, OwnedMatchRule};
 
 #[cfg(target_os = "linux")]
 use crate::{connection, user::Users};
 use crate::{
     connection::{Connection, Reader},
     match_rules::MatchRules,
-    name_registry::NameRegistry,
     policy::PeerPolicy,
     user::{Charge, User},
 };
@@ -40,9 +37,8 @@ impl Peer {
     /// The peer numbered `id`, and the stream of its messages, once the client that connected on
     /// `socket` has authenticated to the bus of `guid`.
     ///
-    /// The client has `credentials`, as its socket reports them, and the bus gives it
-    /// `send_timeout` to take each message. The peer is of the user that `charge` charges its
-    /// connection to.
+    /// The client has `credentials`, as its socket reports them. The peer is of the user that
+    /// `charge` charges its connection to.
     ///
     /// It fails if `credentials` tell no user, if the socket can't go on the `LocalRuntime` that
     /// the calling thread runs, or if the handshake does.
@@ -51,7 +47,6 @@ impl Peer {
         id: usize,
         socket: std::os::unix::net::UnixStream,
         credentials: ConnectionCredentials,
-        send_timeout: Duration,
         charge: Charge,
     ) -> Result<(Self, Stream)> {
         debug_assert_ne!(id, BUS_ID, "a client numbered as the bus");
@@ -60,15 +55,8 @@ impl Peer {
         let socket_uid = credentials
             .unix_user_id()
             .context("The client has no user")?;
-        let (reader, connection) = Connection::accept(
-            socket,
-            guid,
-            socket_uid,
-            unique_name(id),
-            send_timeout,
-            charge,
-        )
-        .await?;
+        let (reader, connection) =
+            Connection::accept(socket, guid, socket_uid, unique_name(id), charge).await?;
         trace!("created: {:?}", connection);
         let client = Client::new(Rc::new(connection), id, MatchRules::default());
 
@@ -122,25 +110,6 @@ impl Peer {
         self.greeted
     }
 
-    /// Whether the message goes to this peer.
-    ///
-    /// A message with a destination goes to its destination alone, whatever the match rules of
-    /// the peers. One without goes to the peers with a match rule that matches it.
-    ///
-    /// # Panics
-    ///
-    /// Same as [`MatchRules::matches`].
-    pub fn interested(&self, msg: &zbus::Message, name_registry: &NameRegistry) -> bool {
-        let unique_name = self.client.unique_name();
-        match msg.header().destination() {
-            Some(BusName::Unique(name)) => *name == **unique_name,
-            Some(BusName::WellKnown(name)) => name_registry
-                .lookup(name)
-                .is_some_and(|owner| *owner == *unique_name),
-            None => self.client.match_rules().matches(msg, name_registry),
-        }
-    }
-
     /// Add a match rule.
     ///
     /// Whether the peer did not have the rule already: see [`MatchRules::add`].
@@ -175,7 +144,7 @@ impl Peer {
     }
 
     /// Turn the peer into a monitor with `match_rules`. The monitor is the same client, and keeps
-    /// what the client had as a peer, such as a write under way, which continues.
+    /// what the client had as a peer, such as what is left to write to it.
     ///
     /// What only the peer had, such as its policy, is dropped.
     pub fn become_monitor(self, match_rules: MatchRules) -> Monitor {
@@ -193,11 +162,7 @@ impl Peer {
     /// fails if its credentials can't be looked up, which tell its user, or if its socket can't go
     /// on the `LocalRuntime` that the calling thread runs.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn handed_over(
-        client: HandedOver,
-        send_timeout: Duration,
-        users: &Users,
-    ) -> Result<(Self, Stream)> {
+    pub(crate) async fn handed_over(client: HandedOver, users: &Users) -> Result<(Self, Stream)> {
         let HandedOver {
             id,
             handover,
@@ -218,8 +183,7 @@ impl Peer {
         // before what the socket holds. The connection writes what the previous instance left to
         // write to the client before anything else.
         let user = users.user(uid);
-        let (reader, connection) =
-            Connection::taken_over(handover, unique_name(id), send_timeout, &user)?;
+        let (reader, connection) = Connection::taken_over(handover, unique_name(id), &user)?;
         trace!("handed over: {:?}", connection);
         let client = Client::new(Rc::new(connection), id, match_rules);
 

@@ -15,10 +15,12 @@ use crate::warn;
 ///
 /// - each connection, to the user of its client: see [`Connection::RESOURCES`];
 /// - what the client sent of messages that aren't whole yet, to the same user: see [`Reader`];
+/// - each message that is left to write to the client, to the same user: see [`Connection::queue`];
 /// - each call that waits for its reply, as an object of the user of the callee.
 ///
 /// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
 /// [`Reader`]: crate::connection::Reader
+/// [`Connection::queue`]: crate::connection::Connection::queue
 ///
 /// A handle: cheap to clone, and all clones refer to the same users.
 #[derive(Clone, Debug)]
@@ -27,9 +29,22 @@ pub struct Users(Rc<Accounts>);
 impl Users {
     /// The users of a bus that keeps up to `max` for each of them.
     pub fn new(max: Resources) -> Self {
+        Self::with_make_room(max, || ())
+    }
+
+    /// The users of a bus that keeps up to `max` for each of them, and that lets go of what it can
+    /// in `make_room`.
+    ///
+    /// The bus only calls `make_room` if it has to refuse to keep more for a user otherwise: see
+    /// [`User::charge`]. `make_room` must not charge anything itself.
+    pub fn with_make_room<F>(max: Resources, make_room: F) -> Self
+    where
+        F: Fn() + 'static,
+    {
         Self(Rc::new(Accounts {
             by_uid: RefCell::default(),
             max: Cell::new(max),
+            make_room: MakeRoom(Box::new(make_room)),
         }))
     }
 
@@ -80,13 +95,23 @@ impl User {
     /// behalf of. Both count the new amount in. So `actor` has at most 1/(n + 1) of what no other
     /// user has: of what is left, and what `actor` has itself.
     ///
+    /// The messages that the bus has yet to write count too, even if their recipients read. So
+    /// before it refuses, the bus makes room ([`Users::with_make_room`]) and looks again. If it is
+    /// at a batch, it then writes to the recipients of the batch, as much as their sockets take at
+    /// once. It writes to no other client. It still refuses if that doesn't make enough room, for
+    /// example because one of the messages is larger than what a socket takes at once.
+    ///
     /// The first refusal is logged, for as long as the bus keeps anything on behalf of `actor`.
     pub fn charge(&self, actor: &User, amounts: Resources) -> Option<Charge> {
-        let (charge, exceeded) = self.count(actor, amounts);
-        let Some(resource) = exceeded else {
-            return Some(charge);
-        };
         let (user, actor) = (self.uid(), actor.uid());
+        let exceeded = self.exceeded_by(actor, amounts).and_then(|_| {
+            (self.0.accounts.make_room.0)();
+
+            self.exceeded_by(actor, amounts)
+        });
+        let Some(resource) = exceeded else {
+            return Some(self.count(actor, amounts));
+        };
         if self.0.balance.borrow_mut().is_first_refusal(actor) {
             if actor == user {
                 warn!("The bus keeps as many {resource} for the user {user} as it may");
@@ -98,41 +123,42 @@ impl User {
             }
         }
 
-        // Dropping the charge takes its amounts off the account again.
         None
     }
 
-    /// Charge `amounts` to the user, on behalf of the user `actor`, for what another instance of
-    /// the bus handed over, whatever `actor` has of the resources of the user already.
+    /// Charge `amounts` to the user, on behalf of the user of the uid `actor`, for what another
+    /// instance of the bus handed over, whatever `actor` has of the resources of the user already.
     ///
     /// That instance kept all that it hands over at once, but it charged it in another order, and
     /// with other charges that went meanwhile. The share that [`User::charge`] allows `actor`
     /// depends on those.
     #[cfg(target_os = "linux")]
-    pub(crate) fn charge_taken_over(&self, actor: &User, amounts: Resources) -> Charge {
-        let (charge, _exceeded) = self.count(actor, amounts);
-
-        charge
+    pub(crate) fn charge_taken_over(&self, actor: u32, amounts: Resources) -> Charge {
+        self.count(actor, amounts)
     }
 
-    /// Charge `amounts` to the user, on behalf of the user `actor`, and tell which resource `actor`
-    /// then has more of than it may, if there is one.
-    fn count(&self, actor: &User, amounts: Resources) -> (Charge, Option<Resource>) {
-        let Account {
-            uid,
-            accounts,
-            balance,
-        } = &*self.0;
-        let actor = actor.uid();
-        let max = accounts.max.get();
-        let exceeded = balance.borrow_mut().add(*uid, actor, amounts, max);
-        let charge = Charge {
+    /// The resource that the user of the uid `actor` would have more of than it may, if the bus
+    /// charged `amounts` to the user on its behalf.
+    fn exceeded_by(&self, actor: u32, amounts: Resources) -> Option<Resource> {
+        let max = self.0.accounts.max.get();
+        let balance = self.0.balance.borrow();
+
+        Resource::ALL.into_iter().find(|&resource| {
+            let amount = amounts[resource];
+
+            amount > 0 && balance.exceeds(resource, self.uid(), actor, amount, max[resource])
+        })
+    }
+
+    /// Charge `amounts` to the user, on behalf of the user of the uid `actor`.
+    fn count(&self, actor: u32, amounts: Resources) -> Charge {
+        self.0.balance.borrow_mut().add(actor, amounts);
+
+        Charge {
             user: self.clone(),
             actor,
             amounts,
-        };
-
-        (charge, exceeded)
+        }
     }
 }
 
@@ -150,6 +176,12 @@ impl Charge {
     /// The user that this is charged to.
     pub fn user(&self) -> &User {
         &self.user
+    }
+
+    /// The uid of the user that this is charged on behalf of.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn actor(&self) -> u32 {
+        self.actor
     }
 
     /// What is charged.
@@ -213,6 +245,15 @@ impl Resources {
     /// This many file descriptors, and nothing else.
     pub const fn fds(num_fds: usize) -> Self {
         Self {
+            num_fds,
+            ..Self::NONE
+        }
+    }
+
+    /// What it takes to keep a message of `num_bytes`, or the rest of one, with `num_fds`.
+    pub(crate) const fn message(num_bytes: usize, num_fds: usize) -> Self {
+        Self {
+            num_bytes: MESSAGE_OVERHEAD + num_bytes,
             num_fds,
             ..Self::NONE
         }
@@ -283,6 +324,9 @@ impl fmt::Display for Resource {
     }
 }
 
+/// How many bytes the bus needs to keep a message, besides those of the message itself.
+const MESSAGE_OVERHEAD: usize = 512;
+
 /// The accounts of the users.
 #[derive(Debug)]
 struct Accounts {
@@ -290,6 +334,16 @@ struct Accounts {
     by_uid: RefCell<HashMap<u32, Weak<Account>, foldhash::fast::RandomState>>,
     /// How much the bus keeps for each user at most.
     max: Cell<Resources>,
+    make_room: MakeRoom,
+}
+
+/// Lets go of what the bus need not keep any longer: see [`Users::with_make_room`].
+struct MakeRoom(Box<dyn Fn()>);
+
+impl fmt::Debug for MakeRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MakeRoom")
+    }
 }
 
 /// The account of a user.
@@ -320,38 +374,36 @@ struct Balance {
 }
 
 impl Balance {
-    /// Add `amounts` that the bus keeps for `user` on behalf of `actor`.
-    ///
-    /// Returns the resource that `actor` then has more of than [`User::charge`] allows, if there is
-    /// one.
-    ///
-    /// The bus keeps up to `max` for the user.
-    fn add(
-        &mut self,
-        user: u32,
-        actor: u32,
-        amounts: Resources,
-        max: Resources,
-    ) -> Option<Resource> {
+    /// Add `amounts` that the bus keeps on behalf of `actor`.
+    fn add(&mut self, actor: u32, amounts: Resources) {
         if amounts == Resources::NONE {
-            return None;
+            return;
         }
         self.used += amounts;
-        let share = self.shares.entry(actor).or_default();
-        share.amounts += amounts;
-        let share = share.amounts;
-        let num_actors = self.shares.len();
+        self.shares.entry(actor).or_default().amounts += amounts;
+    }
 
-        Resource::ALL.into_iter().find(|&resource| {
-            if amounts[resource] == 0 {
-                return false;
-            }
-            let Some(left) = max[resource].checked_sub(self.used[resource]) else {
-                return true;
-            };
+    /// Whether `actor` would have more of `resource` than [`User::charge`] allows, if the bus kept
+    /// `more` of it on behalf of `actor`.
+    ///
+    /// The bus keeps up to `max` of it for the user, whose uid is `user`.
+    fn exceeds(&self, resource: Resource, user: u32, actor: u32, more: usize, max: usize) -> bool {
+        // The bus counts a message for each of its recipients. So on 32-bit systems, the sum of
+        // `used` and `more` can be more than a `usize` holds.
+        let left = max
+            .checked_sub(self.used[resource])
+            .and_then(|left| left.checked_sub(more));
+        let Some(left) = left else {
+            return true;
+        };
+        if actor == user {
+            return false;
+        }
+        let share = self.shares.get(&actor);
+        let num_actors = self.shares.len() + usize::from(share.is_none());
+        let amount = share.map_or(0, |share| share.amounts[resource]) + more;
 
-            actor != user && share[resource].saturating_mul(num_actors) > left
-        })
+        amount.saturating_mul(num_actors) > left
     }
 
     /// Remove `amounts` that the bus kept on behalf of `actor`.
@@ -370,11 +422,12 @@ impl Balance {
     }
 
     /// Whether this is the first time that the bus refuses to keep more on behalf of `actor`, since
-    /// it keeps anything on its behalf.
+    /// it keeps anything on its behalf. As long as it keeps nothing, each refusal counts as the
+    /// first.
     fn is_first_refusal(&mut self, actor: u32) -> bool {
         self.shares
             .get_mut(&actor)
-            .is_some_and(|share| !mem::replace(&mut share.refused, true))
+            .is_none_or(|share| !mem::replace(&mut share.refused, true))
     }
 }
 
@@ -453,7 +506,8 @@ mod tests {
         // An object that another instance of the bus handed over counts, as any other, beyond the
         // share of `other`.
         {
-            let _taken_over = user.charge_taken_over(&other, Resources::OBJECT);
+            let taken_over = user.charge_taken_over(other.uid(), Resources::OBJECT);
+            assert_eq!(taken_over.actor(), 2);
             assert_eq!(shares(&user), [(1, 1), (2, 1)]);
         }
         assert_eq!(shares(&user), [(1, 1)]);
@@ -525,6 +579,16 @@ mod tests {
         assert_eq!(used(), amounts(40, 1));
     }
 
+    /// The bus refuses a charge, too, if the user would then have more than a `usize` holds.
+    #[test]
+    fn more_than_a_usize_holds() {
+        let user = users(usize::MAX).user(1);
+        let _most = user.charge(&user, objects(usize::MAX)).unwrap();
+
+        assert!(charge(&user, &user).is_none());
+        assert_eq!(shares(&user), [(1, usize::MAX)]);
+    }
+
     /// What is released of a charge doesn't count any more. A charge that is released as a whole
     /// counts for nothing, and neither does its actor.
     #[test]
@@ -566,7 +630,7 @@ mod tests {
     }
 
     /// Only the first refusal counts as such, until the bus keeps nothing on behalf of the user any
-    /// more.
+    /// more. As long as it keeps nothing, each refusal does.
     #[test]
     fn first_refusal() {
         let user = users(1).user(1);
@@ -576,7 +640,34 @@ mod tests {
             assert!(!user.0.balance.borrow().shares[&1].refused);
             assert!(charge(&user, &user).is_none());
             assert!(!user.0.balance.borrow_mut().is_first_refusal(1));
+            assert!(user.0.balance.borrow_mut().is_first_refusal(2));
+            assert!(user.0.balance.borrow_mut().is_first_refusal(2));
         }
+    }
+
+    /// The bus lets go of what it can before it refuses a charge, and only then. It only refuses if
+    /// that doesn't make enough room.
+    #[test]
+    fn room_before_a_refusal() {
+        // What the bus can let go of.
+        let unneeded = Rc::new(RefCell::new(Vec::new()));
+        let users = Users::with_make_room(objects(2), {
+            let unneeded = unneeded.clone();
+            move || unneeded.borrow_mut().clear()
+        });
+        let user = users.user(1);
+
+        unneeded.borrow_mut().extend(charge(&user, &user));
+        let _first = charge(&user, &user).unwrap();
+        assert_eq!(shares(&user), [(1, 2)]);
+
+        let _second = charge(&user, &user).unwrap();
+        assert!(unneeded.borrow().is_empty());
+        assert_eq!(shares(&user), [(1, 2)]);
+        assert!(!user.0.balance.borrow().shares[&1].refused);
+
+        assert!(charge(&user, &user).is_none());
+        assert!(user.0.balance.borrow().shares[&1].refused);
     }
 
     /// The accounts of users that may each have `max` objects.

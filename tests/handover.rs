@@ -28,7 +28,6 @@ use anyhow::{bail, Context};
 use busd::{
     bus::{Bus, Handover, STOP_TIMEOUT},
     config::Config,
-    peer::SEND_TIMEOUT,
     peers::Peers,
     policy::{Ids, Policy},
     testing::{self, call_bus, init_tracing, unix_address, within, WAIT},
@@ -120,44 +119,6 @@ fn credentials_of_a_client_that_was_handed_over() {
     });
 }
 
-/// The next instance tells at once the credentials of a client that it took over, even while a send
-/// to the client waits for the client to read. It keeps the credentials that the client's socket
-/// reported when the instance took the client over.
-#[test]
-#[timeout(30000)]
-fn credentials_of_a_stalled_client_that_was_handed_over() {
-    init_tracing();
-
-    busd::testing::block_on(async {
-        let (bus, address) = start().await;
-        let mut stalled = connect(&address).await;
-        // Mind the queue of one signal: see `hand_over_does_not_wait_for_a_slow_receiver`.
-        let _signals = listen(&stalled, signal_rule("Flood")).await;
-        stalled.set_max_queued(NonZeroUsize::MIN);
-        let flooder = connect(&address).await;
-        let bus = bus.restart().await;
-
-        // The signals fill the stalled client up, and the bus waits to send it the next one. The
-        // bus reads the signals of the flooder only as it passes them on, so the flooder waits to
-        // emit the others, in a task that goes with the test.
-        let _flooding = zruntime::spawn(emit_chunks(flooder, "Flood".to_string(), CHUNKS_EACH));
-        SharedRuntime::current().unwrap().sleep(FILL_UP).await;
-        let asker = connect(&address).await;
-        let dbus = DBusProxy::new(&asker).await.unwrap();
-        let name = BusName::from(stalled.unique_name().unwrap().clone());
-        let started = Instant::now();
-        let uid = dbus.get_connection_unix_user(name).await.unwrap();
-        let took = started.elapsed();
-        assert_eq!(uid, busd::process::getuid());
-        assert!(
-            took < SEND_TIMEOUT / 2,
-            "The bus told the credentials after {took:?}"
-        );
-
-        bus.finish().await;
-    });
-}
-
 /// A method call that is still waiting for its reply as the bus hands over gets the reply from the
 /// next instance: the service only answers once the bus has changed hands.
 #[test]
@@ -200,35 +161,53 @@ fn pending_call_gets_its_reply() {
 fn pending_call_to_a_missing_client_gets_an_error() {
     init_tracing();
 
-    busd::testing::block_on(async {
-        let (bus, address) = start().await;
-        let service = connect(&address).await;
-        request_name(&service, SERVICE).await;
-        let mut calls = MessageStream::from(&service);
-        let caller = connect(&address).await;
-        let call = zruntime::spawn({
-            let caller = caller.clone();
-            async move {
-                caller
-                    .call_method(Some(SERVICE), PATH, Some(INTERFACE), "Ping", &())
-                    .await
-            }
-        });
-        next_message(&mut calls, |msg| is_call(msg, "Ping")).await;
+    let reply = busd::testing::block_on(call_to_a_missing_client(Resources::MAX_PER_USER));
+    assert!(
+        matches!(reply, Err(zbus::Error::FDO(ref e)) if matches!(**e, fdo::Error::NoReply(_))),
+        "the caller got {reply:?}"
+    );
+}
 
-        let mut handover = bus.hand_over().await;
-        let missing = id_of(&service);
-        handover.clients_mut().retain(|client| client.id != missing);
-        let bus = Running::take_over(handover).await;
+/// The next instance goes by the maximum of each user from its first message on. If it may keep no
+/// more for the user of a caller than the caller's connection, it can't keep the `NoReply` error
+/// for the caller. So it disconnects the caller.
+#[test]
+#[timeout(30000)]
+fn maximum_from_the_first_message() {
+    init_tracing();
 
-        let reply = within(call).await.unwrap();
-        assert!(
-            matches!(reply, Err(zbus::Error::FDO(ref e)) if matches!(**e, fdo::Error::NoReply(_))),
-            "the caller got {reply:?}"
-        );
+    let max = busd::connection::Connection::RESOURCES;
+    let reply = busd::testing::block_on(call_to_a_missing_client(max));
+    assert!(
+        matches!(reply, Err(zbus::Error::InputOutput(_))),
+        "the caller got {reply:?}"
+    );
+}
 
-        bus.finish().await;
+/// The outcome of a call that waits as the bus hands over, if the connection of the callee is
+/// missing from the hand-over, and the next instance keeps up to `max` for each user.
+async fn call_to_a_missing_client(max: Resources) -> zbus::Result<Message> {
+    let (bus, address) = start().await;
+    let service = connect(&address).await;
+    request_name(&service, SERVICE).await;
+    let mut calls = MessageStream::from(&service);
+    let caller = connect(&address).await;
+    let call = zruntime::spawn(async move {
+        caller
+            .call_method(Some(SERVICE), PATH, Some(INTERFACE), "Ping", &())
+            .await
     });
+    next_message(&mut calls, |msg| is_call(msg, "Ping")).await;
+
+    let mut handover = bus.hand_over().await;
+    let missing = id_of(&service);
+    handover.clients_mut().retain(|client| client.id != missing);
+    let next = Bus::take_over(handover, None, Rc::default(), max).await;
+    let bus = Running::new(next.unwrap());
+    let reply = within(call).await.unwrap();
+    bus.finish().await;
+
+    reply
 }
 
 /// The next instance keeps the clients, and the calls that wait for their replies, as objects of
@@ -262,7 +241,7 @@ fn users_keep_their_objects() {
             ..Resources::MAX_PER_USER
         };
         let handover = bus.hand_over().await;
-        let next = Bus::take_over(handover, None, SEND_TIMEOUT, Rc::default(), max);
+        let next = Bus::take_over(handover, None, Rc::default(), max);
         let bus = Running::new(next.await.unwrap());
         let refused = connection::Builder::address(address.as_str()).build().await;
         assert!(refused.is_err(), "the bus took another client of the user");
@@ -312,15 +291,9 @@ fn policy_from_the_first_message() {
             .sleep(Duration::ZERO)
             .await;
         let policy = Rc::new(owns_no_name());
-        let bus = Bus::take_over(
-            handover,
-            None,
-            SEND_TIMEOUT,
-            policy,
-            Resources::MAX_PER_USER,
-        )
-        .await
-        .unwrap();
+        let bus = Bus::take_over(handover, None, policy, Resources::MAX_PER_USER)
+            .await
+            .unwrap();
         let (bus, _) = serve(bus);
 
         let refused = within(late).await.unwrap().map_err(fdo::Error::from);
@@ -447,57 +420,45 @@ fn calls_to_the_bus_get_their_replies() {
     });
 }
 
-/// A bus that hands over doesn't wait for its clients to take what it sends them: a receiver that
-/// stops taking signals holds no hand-over up, and is handed over with what the bus didn't write to
-/// it. It gets the signals all the same, once and in order, the others from the next instance,
-/// which writes it what the bus didn't first, as it gets those that come after the next instance
-/// took over.
+/// A receiver that stops taking signals is handed over with what the bus didn't write to it. The
+/// next instance serves the others on, and writes the rest to the receiver as it reads again. So
+/// the receiver gets all of the signals, once and in order, and those that come after them.
 #[test]
 #[timeout(30000)]
-fn hand_over_does_not_wait_for_a_slow_receiver() {
+fn slow_receiver_is_handed_over() {
     init_tracing();
 
     busd::testing::block_on(async {
-        // A receiver that doesn't take signals for a while is not to be disconnected meanwhile.
-        let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-        bus.set_send_timeout(LONG_SEND_TIMEOUT);
+        let bus = Bus::for_address(Some(&unix_address())).await.unwrap();
         let peers = bus.peers().clone();
         let (bus, address) = serve(bus);
         let mut receiver = connect(&address).await;
         let mut signals = listen(&receiver, signal_rule("Tick")).await;
         // With its queue of one signal, it takes few signals to fill the receiver, once it stops
-        // taking them: the queue, its socket and the socket of the bus for it fill up in turn, and
-        // the bus has to wait to send the next signal.
+        // taking them: the queue, its socket and the socket of the bus for it fill up in turn. The
+        // bus then keeps the signals after them.
         receiver.set_max_queued(NonZeroUsize::MIN);
         let sender = connect(&address).await;
 
-        let sending = zruntime::spawn(send_ticks(sender.clone(), 0..CHUNKS, CHUNK));
+        send_ticks(sender.clone(), 0..CHUNKS, CHUNK).await.unwrap();
         let mut ticks = Vec::new();
         for _ in 0..TAKEN {
             ticks.push(next_tick(&mut signals).await.unwrap());
         }
-        // The bus sends no more than the receiver takes, and reads what the sender emits as it
-        // passes it on, so the sender waits to emit the rest.
-        until_stalled(&peers, &[&receiver]).await;
+        until_stalled(&peers, &receiver).await;
 
-        // The receiver takes no signal while the bus hands over, which the bus doesn't wait for.
         let handover = within(bus.hand_over()).await;
-        let unwritten = handover
-            .clients()
-            .iter()
-            .find(|client| client.id == id_of(&receiver))
-            .expect("The receiver wasn't handed over")
-            .connection
-            .unwritten_len();
-        assert!(unwritten > 0, "The bus wrote the receiver all that it sent");
+        assert!(
+            unwritten_len(&handover, &receiver) > 0,
+            "The bus wrote the receiver all that it sent"
+        );
         let bus = Running::take_over(handover).await;
 
-        // The receiver takes the signals from now on, from the next instance, which reads the rest
-        // of what the sender emits.
+        // The next instance serves the sender, though the receiver takes nothing yet.
+        get_id(&sender).await;
         for _ in TAKEN..CHUNKS {
             ticks.push(next_tick(&mut signals).await.unwrap());
         }
-        within(sending).await.unwrap().unwrap();
         // The next instance passes the signals on as well.
         send_ticks(sender.clone(), CHUNKS..CHUNKS + MORE, 0)
             .await
@@ -506,7 +467,6 @@ fn hand_over_does_not_wait_for_a_slow_receiver() {
             ticks.push(next_tick(&mut signals).await.unwrap());
         }
         assert_eq!(ticks, (0..CHUNKS + MORE).collect::<Vec<_>>());
-        get_id(&sender).await;
         get_id(&receiver).await;
 
         bus.finish().await;
@@ -516,35 +476,33 @@ fn hand_over_does_not_wait_for_a_slow_receiver() {
 /// The messages of a client that the bus didn't take by the time that it paused go to the next
 /// instance, which passes them on.
 ///
-/// When the hand-over starts, the bus is passing one of them on to a receiver that doesn't take
-/// it. The others are in the bytes that the bus read from the sender and didn't take, or still in
-/// the sender's socket, which goes to the next instance too. The receiver gets them all, once and
-/// in order, starting with the rest of the message that the bus was passing on.
+/// They are in the bytes that the bus read from the sender and didn't take, or still in the
+/// sender's socket, which goes to the next instance too. The receiver gets them all, once and in
+/// order.
 #[test]
 #[timeout(30000)]
 fn messages_that_the_bus_did_not_take_are_handed_over() {
     init_tracing();
 
     busd::testing::block_on(async {
-        let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-        bus.set_send_timeout(LONG_SEND_TIMEOUT);
-        let (bus, address) = serve(bus);
-        let mut receiver = connect(&address).await;
+        let (bus, address) = start().await;
+        let receiver = connect(&address).await;
         let mut signals = listen(&receiver, signal_rule("Tick")).await;
-        // Mind the queue of one signal: see `hand_over_does_not_wait_for_a_slow_receiver`.
-        receiver.set_max_queued(NonZeroUsize::MIN);
-        let sender = connect(&address).await;
+        let path = testing::path_of(&address);
+        let mut sender = zruntime::unblock(move || BatchClient::connect(&path))
+            .await
+            .unwrap();
+        let sender_id = id_of(&receiver) + 1;
 
-        // The receiver takes none of the signals yet, so the bus waits to pass the first ones on,
-        // and reads no more of the others, which the sender waits to emit.
-        let sending = zruntime::spawn(send_ticks(sender.clone(), 0..CHUNKS, CHUNK));
-        SharedRuntime::current().unwrap().sleep(FILL_UP).await;
-
+        // The bus runs on this thread too, so it takes nothing before the hand-over starts. The
+        // signals are many more than it takes at a time.
+        let batch: Vec<_> = (0..BATCHED).map(tick_signal).collect();
+        sender.send(&batch).unwrap();
         let handover = within(bus.hand_over()).await;
         let client = handover
             .clients()
             .iter()
-            .find(|client| client.id == id_of(&sender))
+            .find(|client| client.id == sender_id)
             .expect("The sender wasn't handed over");
         let socket = client.connection.fds()[0];
         let unread = testing::unread(socket).unwrap();
@@ -554,152 +512,25 @@ fn messages_that_the_bus_did_not_take_are_handed_over() {
         );
         let bus = Running::take_over(handover).await;
 
-        let mut ticks = Vec::new();
-        for _ in 0..CHUNKS {
-            ticks.push(next_tick(&mut signals).await.unwrap());
+        for expected in 0..BATCHED {
+            assert_eq!(next_tick(&mut signals).await.unwrap(), expected);
         }
-        assert_eq!(ticks, (0..CHUNKS).collect::<Vec<_>>());
-        within(sending).await.unwrap().unwrap();
-        get_id(&sender).await;
         get_id(&receiver).await;
 
         bus.finish().await;
     });
 }
 
-/// Clients send signals and `BecomeMonitor` in one go, while a receiver of the signals doesn't take
-/// them, so that the bus is still passing the signals on when it has made the clients monitors: a
-/// hand-over doesn't wait for that, and the receiver gets the signals of each client whole and in
-/// order, from the bus that took over, with the monitors still monitoring.
-#[test]
-#[timeout(30000)]
-fn monitor_batch_is_forwarded_before_a_hand_over() {
-    init_tracing();
-
-    busd::testing::block_on(monitor_batches_are_forwarded(false));
-}
-
-/// As with `monitor_batch_is_forwarded_before_a_hand_over`, but the monitors go before the bus
-/// hands over, while the bus is still passing their signals on: the receiver gets them all the
-/// same.
-#[test]
-#[timeout(30000)]
-fn batch_of_a_monitor_that_went_is_forwarded_before_a_hand_over() {
-    init_tracing();
-
-    busd::testing::block_on(monitor_batches_are_forwarded(true));
-}
-
-/// Have clients send signals and `BecomeMonitor` in one go, while a receiver of the signals doesn't
-/// take them, have the monitors disconnect if `leave`, and check that the receiver gets the signals
-/// from the next instance, as the hand-over doesn't wait for it to take them.
-async fn monitor_batches_are_forwarded(leave: bool) {
-    let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-    bus.set_send_timeout(LONG_SEND_TIMEOUT);
-    let (bus, address) = serve(bus);
-    let mut receiver = connect(&address).await;
-    let mut signals = listen(&receiver, signal_rule("Tick")).await;
-    // Mind the queue of one signal: see `hand_over_does_not_wait_for_a_slow_receiver`.
-    receiver.set_max_queued(NonZeroUsize::MIN);
-    let sender = connect(&address).await;
-    let path = testing::path_of(&address);
-    let runtime = SharedRuntime::current().unwrap();
-
-    // Each client sends signals that are small enough to go in one batch of the bus, along
-    // with the call that makes it a monitor, so that the bus is done with the call, and the
-    // client is a monitor, while the signals wait to be sent to the receiver. They are too
-    // many for the receiver to hold, if it takes none: then the signals of the last clients
-    // wait for room in its socket, for as long as the receiver doesn't take the first.
-    let mut monitors = Vec::new();
-    for i in 0..monitors_to_fill() {
-        let mut batch: Vec<_> = (i * BATCHED..(i + 1) * BATCHED)
-            .map(|tick| tick_signal(tick, BATCH_PADDING))
-            .collect();
-        batch.push(
-            Message::method_call(BUS_PATH, "BecomeMonitor")
-                .destination(BUS_NAME)
-                .interface("org.freedesktop.DBus.Monitoring")
-                .build(&(["type='signal',member='Check'"].as_slice(), 0u32))
-                .unwrap(),
-        );
-        let path = path.clone();
-        let monitor = zruntime::unblock(move || {
-            let mut client = BatchClient::connect(&path)?;
-            client.become_monitor(&batch)?;
-
-            Ok::<_, io::Error>(client)
-        })
-        .await
-        .unwrap();
-        monitors.push(monitor);
-    }
-    let total = monitors.len() as u32 * BATCHED;
-    if leave {
-        // The bus removes the monitors as their connections end.
-        monitors.clear();
-    }
-    runtime.sleep(FILL_UP).await;
-
-    // The receiver takes none of the signals while the bus hands over, which the bus doesn't wait
-    // for: what it didn't write to the receiver goes on with the connection of the receiver.
-    let handover = within(bus.hand_over()).await;
-    let bus = Running::take_over(handover).await;
-    let mut ticks = within(async {
-        let mut ticks = Vec::new();
-        for _ in 0..total {
-            ticks.push(next_tick(&mut signals).await.unwrap());
-        }
-        ticks
-    })
-    .await;
-
-    // The signals of each client came whole and in order, and one client after the other, as
-    // the bus sends a batch in one go.
-    for run in ticks.chunks(BATCHED as usize) {
-        assert_eq!(run, (run[0]..run[0] + BATCHED).collect::<Vec<_>>());
-    }
-    ticks.sort();
-    assert_eq!(ticks, (0..total).collect::<Vec<_>>());
-
-    // The next instance passes the signals on as well.
-    send_ticks(sender.clone(), total..total + MORE, 0)
-        .await
-        .unwrap();
-    for tick in total..total + MORE {
-        assert_eq!(next_tick(&mut signals).await.unwrap(), tick);
-    }
-    get_id(&receiver).await;
-    get_id(&sender).await;
-
-    // The clients that stayed still are monitors: they get the signals that their rules ask for.
-    emit(&sender, "Check").await;
-    for mut monitor in monitors {
-        zruntime::unblock(move || monitor.receives(b"Check"))
-            .await
-            .unwrap();
-    }
-
-    bus.finish().await;
-}
-
-/// A signal of the tests that `send_ticks` would emit, as a message.
-fn tick_signal(tick: u32, padding: usize) -> Message {
+/// The signal number `tick` that `send_ticks` would emit, as a message.
+fn tick_signal(tick: u32) -> Message {
     Message::signal(PATH, INTERFACE, "Tick")
-        .build(&(tick, "x".repeat(padding)))
+        .build(&(tick, ""))
         .unwrap()
 }
 
-/// How many clients `monitor_batches_are_forwarded` has send signals and become monitors: enough
-/// for their signals to fill up the socket of the receiver.
-fn monitors_to_fill() -> u32 {
-    (2 * send_buffer() / (BATCHED * BATCH_PADDING as u32) + 2).min(300)
-}
-
-/// How many signals each of those clients sends, and how big each is: all of them, and the call,
-/// make less than [`MAX_BATCH_BYTES`](busd::peers::MAX_BATCH_BYTES), and not more than
-/// [`MAX_BATCH`](busd::peers::MAX_BATCH) messages.
-const BATCHED: u32 = 13;
-const BATCH_PADDING: usize = 1000;
+/// How many signals `messages_that_the_bus_did_not_take_are_handed_over` has a client send in one
+/// go. They fit in the socket of the client.
+const BATCHED: u32 = 300;
 
 /// A bus that was given its socket, as by socket activation, hands over without it: the socket is
 /// the activator's, which gives it to the next instance. The clients keep their names and
@@ -725,7 +556,6 @@ fn bus_on_a_given_socket_hands_over() {
         let bus = Bus::take_over(
             handover,
             Some(activator_copy),
-            SEND_TIMEOUT,
             Rc::default(),
             Resources::MAX_PER_USER,
         )
@@ -747,169 +577,47 @@ fn bus_on_a_given_socket_hands_over() {
     });
 }
 
-/// Clients that don't take what the bus sends them hold no hand-over up: those that the bus is
-/// passing signals on to as it pauses are handed over with what the bus didn't write to them, as
-/// are the other clients. The next instance, which serves the others on meanwhile, writes them that
-/// first, and disconnects them once they don't take it within the time limit to send that it was
-/// given as it took them over.
+/// A receiver that doesn't take signals is handed over twice in a row, each time with what no
+/// instance wrote to it. That is the rest of what the first instance left to write to it, and the
+/// signals that the second one took for it. The receiver gets all of them, once and in order, from
+/// the third instance.
 #[test]
 #[timeout(30000)]
-fn stalled_receivers_are_handed_over() {
+fn slow_receiver_is_handed_over_twice() {
     init_tracing();
 
     busd::testing::block_on(async {
-        // The bus doesn't disconnect the receivers as it hands over: it doesn't wait for them.
-        let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-        bus.set_send_timeout(LONG_SEND_TIMEOUT);
-        let peers = bus.peers().clone();
-        let (bus, address) = serve(bus);
-        let mut stalled = Vec::new();
-        let mut senders = Vec::new();
-        for i in 0..STALLED {
-            let mut receiver = connect(&address).await;
-            // Mind the queue of one signal: see `hand_over_does_not_wait_for_a_slow_receiver`.
-            let signals = listen(&receiver, signal_rule(&stalled_member(i))).await;
-            receiver.set_max_queued(NonZeroUsize::MIN);
-            stalled.push((receiver, signals));
-            senders.push(connect(&address).await);
-        }
-        let watcher = connect(&address).await;
-        let mut changes = listen(&watcher, owner_changes_rule()).await;
-
-        // The signals for each receiver, from a sender of its own, fill it up, and the bus waits
-        // to send it the next one. The bus reads the signals of each sender only as it passes them
-        // on, so each sender waits to emit the others, in a task of its own.
-        let flooding: Vec<_> = (0..)
-            .zip(&senders)
-            .map(|(i, sender)| {
-                zruntime::spawn(emit_chunks(sender.clone(), stalled_member(i), CHUNKS_EACH))
-            })
-            .collect();
-        let receivers: Vec<_> = stalled.iter().map(|(receiver, _)| receiver).collect();
-        until_stalled(&peers, &receivers).await;
-        let runtime = SharedRuntime::current().unwrap();
-
-        let handover = within(bus.hand_over()).await;
-        let mut clients: Vec<_> = handover.clients().iter().map(|client| client.id).collect();
-        clients.sort();
-        let mut expected: Vec<_> = stalled
-            .iter()
-            .map(|(receiver, _)| receiver)
-            .chain(&senders)
-            .chain([&watcher])
-            .map(id_of)
-            .collect();
-        expected.sort();
-        assert_eq!(clients, expected);
-        for (receiver, _) in &stalled {
-            let id = id_of(receiver);
-            let client = handover.clients().iter().find(|client| client.id == id);
-            assert!(
-                client.unwrap().connection.unwritten_len() > 0,
-                "The bus wrote `:busd.{id}` all that it sent"
-            );
-        }
-        let started = Instant::now();
-        let bus = Running::take_over_with(handover, SHORT_SEND_TIMEOUT).await;
-
-        // The next instance serves the others meanwhile, and disconnects the receivers once their
-        // time is up.
-        get_id(&watcher).await;
-        let mut waiting: HashSet<_> = stalled
-            .iter()
-            .map(|(receiver, _)| receiver.unique_name().unwrap().to_string())
-            .collect();
-        let disconnecting = async {
-            while !waiting.is_empty() {
-                let signal = changes.next().await.unwrap().unwrap();
-                if !is_signal(&signal, "NameOwnerChanged") {
-                    continue;
-                }
-                let (name, _, new_owner): (String, String, String) =
-                    signal.body().deserialize().unwrap();
-                if new_owner.is_empty() {
-                    waiting.remove(&name);
-                }
-            }
-        };
-        runtime
-            .timeout(SHORT_SEND_TIMEOUT + WAIT, disconnecting)
-            .await
-            .expect("The next instance kept the receivers");
-        let took = started.elapsed();
-        assert!(
-            took >= SHORT_SEND_TIMEOUT,
-            "The next instance disconnected the receivers after {took:?}, before their time was up"
-        );
-        // With the receivers gone, the next instance goes on reading the senders.
-        for flood in flooding {
-            within(flood).await.unwrap().unwrap();
-        }
-        for sender in &senders {
-            get_id(sender).await;
-        }
-        // Without the signals that they don't take, which hold their connections up, the receivers
-        // read on, to the ends of their connections.
-        for (receiver, signals) in stalled {
-            drop(signals);
-            within(receiver.closed()).await;
-        }
-
-        bus.finish().await;
-    });
-}
-
-/// The next instance, which writes a receiver that doesn't take signals what the instance before
-/// it didn't write to it, stops as it pauses to hand over in turn: the receiver holds no hand-over
-/// up, through that write or through the signals that the next instance passes on to it after it,
-/// and is handed over with what neither instance wrote to it. It gets the signals all the same,
-/// once and in order, from the instance after them.
-#[test]
-#[timeout(30000)]
-fn writing_what_was_left_unwritten_holds_no_hand_over_up() {
-    init_tracing();
-
-    busd::testing::block_on(async {
-        // A receiver that doesn't take signals for a while is not to be disconnected meanwhile.
-        let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-        bus.set_send_timeout(LONG_SEND_TIMEOUT);
+        let bus = Bus::for_address(Some(&unix_address())).await.unwrap();
         let peers = bus.peers().clone();
         let (bus, address) = serve(bus);
         let mut receiver = connect(&address).await;
         let mut signals = listen(&receiver, signal_rule("Tick")).await;
-        // Mind the queue of one signal: see `hand_over_does_not_wait_for_a_slow_receiver`.
+        // Mind the queue of one signal: see `slow_receiver_is_handed_over`.
         receiver.set_max_queued(NonZeroUsize::MIN);
         let sender = connect(&address).await;
-        let runtime = SharedRuntime::current().unwrap();
 
-        // The receiver takes none of the signals, so the bus hands it over with those that it
-        // didn't write to it, and the sender with what the bus didn't take of its signals. The
-        // sender waits to emit the rest of its signals.
-        let sending = zruntime::spawn(send_ticks(sender.clone(), 0..CHUNKS, CHUNK));
-        until_stalled(&peers, &[&receiver]).await;
+        send_ticks(sender.clone(), 0..CHUNKS, CHUNK).await.unwrap();
+        until_stalled(&peers, &receiver).await;
         let handover = within(bus.hand_over()).await;
-        let bus = Running::take_over_with(handover, LONG_SEND_TIMEOUT).await;
-        // The next instance writes the receiver what the bus didn't, as far as the receiver takes
-        // it, and passes the other signals on to it after that.
-        runtime.sleep(FILL_UP).await;
-
-        let handover = within(bus.hand_over()).await;
-        let unwritten = handover
-            .clients()
-            .iter()
-            .find(|client| client.id == id_of(&receiver))
-            .expect("The receiver wasn't handed over")
-            .connection
-            .unwritten_len();
-        assert!(unwritten > 0, "The bus wrote the receiver all that it sent");
+        let first = unwritten_len(&handover, &receiver);
         let bus = Running::take_over(handover).await;
 
-        let mut ticks = Vec::new();
-        for _ in 0..CHUNKS {
-            ticks.push(next_tick(&mut signals).await.unwrap());
+        // The next instance answers the sender once it took its signals.
+        send_ticks(sender.clone(), CHUNKS..2 * CHUNKS, CHUNK)
+            .await
+            .unwrap();
+        get_id(&sender).await;
+        let handover = within(bus.hand_over()).await;
+        let second = unwritten_len(&handover, &receiver);
+        assert!(
+            0 < first && first < second,
+            "The first instance left {first} bytes to write, and the second one {second}"
+        );
+        let bus = Running::take_over(handover).await;
+
+        for expected in 0..2 * CHUNKS {
+            assert_eq!(next_tick(&mut signals).await.unwrap(), expected);
         }
-        assert_eq!(ticks, (0..CHUNKS).collect::<Vec<_>>());
-        within(sending).await.unwrap().unwrap();
         get_id(&sender).await;
         get_id(&receiver).await;
 
@@ -1294,15 +1002,6 @@ fn client_whose_handshake_ends_too_late_is_disconnected() {
     });
 }
 
-/// How many bytes the socket of a client holds of what the bus sends it, at the most: the default
-/// size of the send buffer of a socket.
-fn send_buffer() -> u32 {
-    std::fs::read_to_string("/proc/sys/net/core/wmem_default")
-        .ok()
-        .and_then(|size| size.trim().parse().ok())
-        .unwrap_or(212_992)
-}
-
 /// A client that owns a name leaves while the bus hands over, as `how` says, and the next instance
 /// tells another client that it and its name lost their owner.
 async fn client_leaves(how: Leaves) {
@@ -1351,30 +1050,25 @@ async fn expect_gone(changes: &mut MessageStream, owner: &str, names: &[&str]) {
     }
 }
 
-/// Emit the signal `member` from `conn`, `count` times, each with a big body.
-async fn emit_chunks(conn: Connection, member: String, count: u32) -> zbus::Result<()> {
-    let filling = "x".repeat(CHUNK);
-    for _ in 0..count {
-        conn.emit_signal(None::<&str>, PATH, INTERFACE, member.as_str(), &filling)
-            .await?;
-    }
-
-    Ok(())
-}
-
-/// Wait until the bus of `peers` waits for each of `receivers` to take what it sends them.
+/// Wait until the bus of `peers` has something left to write to `receiver`. The socket of
+/// `receiver` takes no more then.
 ///
-/// The bus is waiting once what it has left to write to each receiver is the same in two looks,
-/// [`STALL_LOOK`] apart, and more than nothing. A receiver that stopped taking what the bus sends
-/// it takes nothing more of it, so that amount stays the same.
-async fn until_stalled(peers: &Peers, receivers: &[&Connection]) {
+/// That is so once what is left is the same in two looks, [`STALL_LOOK`] apart.
+async fn until_stalled(peers: &Peers, receiver: &Connection) {
     let runtime = SharedRuntime::current().unwrap();
+    let name = receiver.unique_name().unwrap();
+    let unwritten = || {
+        let routing = peers.routing();
+        let peer = routing.peer(name.as_str()).unwrap();
+
+        peer.client().connection().unwritten_len()
+    };
     within(async {
-        let mut before = unwritten_lens(peers, receivers);
+        let mut before = unwritten();
         loop {
             runtime.sleep(STALL_LOOK).await;
-            let now = unwritten_lens(peers, receivers);
-            if now == before && now.iter().all(|len| *len > 0) {
+            let now = unwritten();
+            if now == before && now > 0 {
                 return;
             }
             before = now;
@@ -1383,30 +1077,16 @@ async fn until_stalled(peers: &Peers, receivers: &[&Connection]) {
     .await;
 }
 
-/// How many bytes the bus of `peers` has left to write to each of `receivers`.
-fn unwritten_lens(peers: &Peers, receivers: &[&Connection]) -> Vec<usize> {
-    let routing = peers.routing();
-
-    receivers
+/// How many bytes the bus that handed `handover` over left to write to `receiver`.
+fn unwritten_len(handover: &Handover, receiver: &Connection) -> usize {
+    handover
+        .clients()
         .iter()
-        .map(|receiver| {
-            let name = receiver.unique_name().unwrap();
-            let peer = routing.peer(name.as_str()).unwrap();
-
-            peer.client().connection().unwritten_len()
-        })
-        .collect()
+        .find(|client| client.id == id_of(receiver))
+        .expect("The receiver wasn't handed over")
+        .connection
+        .unwritten_len()
 }
-
-/// The signal that the `i`th stalled receiver of `stalled_receivers_are_handed_over` asks for.
-fn stalled_member(i: u32) -> String {
-    format!("Stalled{i}")
-}
-
-/// How many receivers of `stalled_receivers_are_handed_over` stop taking signals, and how many big
-/// signals a sender emits for each: enough to fill the receiver up.
-const STALLED: u32 = 3;
-const CHUNKS_EACH: u32 = 5;
 
 /// Collect the sequence numbers of the signals that `send_ticks` sends, as they come out of
 /// `signals`, and count the ones that came in `received`. There must be no more than [`TICKS`].
@@ -1459,9 +1139,9 @@ async fn send_ticks(sender: Connection, ticks: Range<u32>, padding: usize) -> zb
 /// How many signals `traffic_in_flight` has the bus pass on.
 const TICKS: u32 = 5000;
 
-/// How many signals `hand_over_does_not_wait_for_a_slow_receiver` has the bus pass on, and how big
-/// they are: more than a receiver that doesn't take any holds. The receiver takes a few of them,
-/// and the bus passes on a few more after it took over.
+/// How many signals `slow_receiver_is_handed_over` has the bus pass on, and how big they are: more
+/// than a receiver that doesn't take any holds. The receiver takes a few of them, and the next
+/// instance passes on a few more after them.
 const CHUNKS: u32 = 30;
 const CHUNK: usize = 256 * 1024;
 const TAKEN: u32 = 3;
@@ -1685,14 +1365,6 @@ impl BatchClient {
         Ok(Self(stream))
     }
 
-    /// Send `msgs`, which end with the call that makes the client a monitor, in one write, and wait
-    /// for the reply to the call.
-    fn become_monitor(&mut self, msgs: &[Message]) -> io::Result<()> {
-        self.send(msgs)?;
-
-        reply(&mut self.0)
-    }
-
     /// Send `msgs` in one write.
     fn send(&mut self, msgs: &[Message]) -> io::Result<()> {
         let bytes: Vec<u8> = msgs
@@ -1701,22 +1373,6 @@ impl BatchClient {
             .collect();
 
         self.0.write_all(&bytes)
-    }
-
-    /// Read what the bus sends until `needle` comes up in it.
-    fn receives(&mut self, needle: &[u8]) -> io::Result<()> {
-        let mut got = Vec::new();
-        loop {
-            let mut chunk = [0; 4096];
-            let n = self.0.read(&mut chunk)?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            got.extend_from_slice(&chunk[..n]);
-            if got.windows(needle.len()).any(|window| window == needle) {
-                return Ok(());
-            }
-        }
     }
 }
 
@@ -2024,19 +1680,7 @@ impl Running {
 
     /// Run the instance of the bus that takes over from the one that handed `handover` over.
     async fn take_over(handover: Handover) -> Self {
-        Self::take_over_with(handover, SEND_TIMEOUT).await
-    }
-
-    /// Run the instance of the bus that takes over from the one that handed `handover` over, and
-    /// gives each client `send_timeout` to take a message, those that it takes over included.
-    async fn take_over_with(handover: Handover, send_timeout: Duration) -> Self {
-        let bus = Bus::take_over(
-            handover,
-            None,
-            send_timeout,
-            Rc::default(),
-            Resources::MAX_PER_USER,
-        );
+        let bus = Bus::take_over(handover, None, Rc::default(), Resources::MAX_PER_USER);
 
         Self::new(bus.await.unwrap())
     }
@@ -2071,20 +1715,10 @@ const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// How long a test waits to see that nothing more comes.
 const QUIET: Duration = Duration::from_millis(200);
 
-/// How long the bus is given to send a message in the tests where a client doesn't take it for a
-/// while.
-const LONG_SEND_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long the bus is given to send a message in the tests where it disconnects a client that
-/// doesn't take it, so that they don't wait long for that.
-const SHORT_SEND_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// How long the tests give the bus to fill up a receiver that doesn't take what the bus sends it,
-/// and how long they give a bus that waits for a handshake as it hands over to be done, at least.
-const FILL_UP: Duration = Duration::from_millis(100);
+/// How long the tests give a bus that waits for a handshake as it hands over to be done, at least.
 const PAUSE: Duration = Duration::from_millis(400);
 
-/// How long apart [`until_stalled`] looks at what the bus has left to write to a receiver.
+/// How long apart [`until_stalled`] looks at what the bus has left to write to the receiver.
 const STALL_LOOK: Duration = Duration::from_millis(10);
 
 /// How long a test waits for what it still lacks to come, when it has had nothing for a while.

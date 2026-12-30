@@ -2,10 +2,10 @@
 
 use std::{
     fs::File,
-    future::Future,
     io::{self, Read, Write},
     net::Shutdown,
     num::NonZeroUsize,
+    ops::Range,
     os::{
         fd::{BorrowedFd, OwnedFd},
         unix::net::UnixStream,
@@ -17,14 +17,13 @@ use std::{
 
 use anyhow::{ensure, Context};
 use busd::{
-    bus::Bus,
-    testing::{connect, init_tracing, path_of, read_line, unix_address, with},
+    testing::{
+        check_served, connect, init_tracing, path_of, read_line, with_bus, with_max_per_user,
+        TestBus, WAIT,
+    },
     user::Resources,
 };
-use futures_util::{
-    future::{join, try_join_all},
-    stream::StreamExt,
-};
+use futures_util::stream::StreamExt;
 use ntest::timeout;
 use tracing::instrument;
 use zbus::{
@@ -50,9 +49,19 @@ use {
     std::os::fd::AsFd,
 };
 
-/// A client that stops reading its socket, while it is subscribed to signals, holds up those who
-/// send to it for no longer than the time limit of the bus, which disconnects it then, and says
-/// so. Its senders stay, the clients that read get every signal, in order, and the bus goes on
+/// A client that stops reading for a while holds up no one, and gets every message, in order, once
+/// it reads again.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn slow_client() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(slow_client_));
+}
+
+/// The bus disconnects a client that stops reading, once it keeps as much for the client's user as
+/// it may. The senders stay, the clients that read get every signal, in order, and the bus goes on
 /// answering everyone else.
 #[test]
 #[instrument]
@@ -60,84 +69,38 @@ use {
 fn stalled_client() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(SHORT_TIMEOUT, stalled_client_));
-}
-
-/// While a sender waits on a client that stops reading, it holds up no one else: the bus lets
-/// clients connect, and forwards the messages of the others, meanwhile.
-#[test]
-#[instrument]
-#[timeout(30000)]
-fn stall_holds_up_no_one_else() {
-    init_tracing();
-
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, stall_holds_up_no_one_else_));
-}
-
-/// A client that stops reading for a while, but reads again before the time limit, holds up
-/// those who send to it until then, and gets every message, in order.
-#[test]
-#[instrument]
-#[timeout(30000)]
-fn slow_client() {
-    init_tracing();
-
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, slow_client_));
+    busd::testing::block_on(with_max_per_user(FEW_BYTES, stalled_client_));
 }
 
 /// The bus removes a client that it disconnects, as it does any client that goes: it releases
-/// the names that the client owns, takes it out of the queues for others, and says so.
+/// the names that the client owns, takes it out of the queues for others, and says so, once.
 #[test]
 #[instrument]
 #[timeout(30000)]
 fn stalled_owner() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(SHORT_TIMEOUT, stalled_owner_));
+    busd::testing::block_on(with_max_per_user(FEW_BYTES, stalled_owner_));
 }
 
-/// The bus disconnects a monitor that stops reading, as it does a peer, while the monitors that
-/// read get every message, in order.
+/// The bus disconnects a monitor that stops reading, as it does a peer.
 #[test]
 #[instrument]
 #[timeout(30000)]
 fn stalled_monitor() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(SHORT_TIMEOUT, stalled_monitor_));
+    busd::testing::block_on(with_max_per_user(FEW_BYTES, stalled_monitor_));
 }
 
-/// Sends to a client that stops reading, from several senders at once, time out together, and the
-/// bus disconnects the client once, whether it is a peer or a monitor, and none of the senders.
-#[test]
-#[instrument]
-#[timeout(30000)]
-fn concurrent_timeouts() {
-    init_tracing();
-
-    busd::testing::block_on(with_bus(SHORT_TIMEOUT, concurrent_timeouts_));
-}
-
-/// Clients that stop reading, which the same signals go to, hold those signals up for the time
-/// limit of the bus, all together, rather than for the time limit each: the bus waits on them at
-/// once.
-#[test]
-#[instrument]
-#[timeout(30000)]
-fn stalled_subscribers() {
-    init_tracing();
-
-    busd::testing::block_on(with_bus(SHORT_TIMEOUT, stalled_subscribers_));
-}
-
-/// A client that goes while the bus waits for it to read is removed once, and the bus carries on.
+/// A client that goes while the bus keeps messages for it is removed once, and the bus carries on.
 #[test]
 #[instrument]
 #[timeout(30000)]
 fn leaving_client() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(SHORT_TIMEOUT, leaving_client_));
+    busd::testing::block_on(with_bus(leaving_client_));
 }
 
 /// The messages of each sender get to each of their recipients in the order that the sender sent
@@ -149,7 +112,7 @@ fn leaving_client() {
 fn ordering() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, ordering_));
+    busd::testing::block_on(with_bus(ordering_));
 }
 
 /// A message that a client can't take, as it has file descriptors and the client didn't negotiate
@@ -160,7 +123,7 @@ fn ordering() {
 fn client_without_fds() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, client_without_fds_));
+    busd::testing::block_on(with_bus(client_without_fds_));
 }
 
 /// A call that a client can't take, as it has a file descriptor and the client didn't negotiate
@@ -171,7 +134,7 @@ fn client_without_fds() {
 fn call_to_client_without_fds() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, call_to_client_without_fds_));
+    busd::testing::block_on(with_bus(call_to_client_without_fds_));
 }
 
 /// A duplicate serial takes precedence over an exhausted quota, and both take precedence over file
@@ -184,9 +147,8 @@ fn refused_call_to_client_without_fds() {
     init_tracing();
 
     // The objects of the user are the two clients, and one call that waits for its reply.
-    busd::testing::block_on(with_bus_of(
-        LONG_TIMEOUT,
-        3,
+    busd::testing::block_on(with_max_per_user(
+        objects(3),
         refused_call_to_client_without_fds_,
     ));
 }
@@ -200,7 +162,7 @@ fn refused_call_to_client_without_fds() {
 fn client_without_fds_in_a_batch() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, client_without_fds_in_a_batch_));
+    busd::testing::block_on(with_bus(client_without_fds_in_a_batch_));
 }
 
 /// A client is an object of its user from the moment that it connects, as with dbus-broker, so
@@ -214,7 +176,7 @@ fn client_without_fds_in_a_batch() {
 fn stalled_handshake_counts() {
     init_tracing();
 
-    busd::testing::block_on(with_bus_of(LONG_TIMEOUT, 1, stalled_handshake_counts_));
+    busd::testing::block_on(with_max_per_user(objects(1), stalled_handshake_counts_));
 }
 
 /// A client that the bus can't write to anymore gets disconnected, even while the bus can still
@@ -226,7 +188,7 @@ fn stalled_handshake_counts() {
 fn unwritable_client() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, unwritable_client_));
+    busd::testing::block_on(with_bus(unwritable_client_));
 }
 
 /// A client that sends a message with more file descriptors than the bus can pass on gets
@@ -240,7 +202,7 @@ fn unwritable_client() {
 fn too_many_fds() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, too_many_fds_));
+    busd::testing::block_on(with_bus(too_many_fds_));
 }
 
 /// A message that brings more file descriptors than its header declares gets to its recipient with
@@ -255,11 +217,11 @@ fn too_many_fds() {
 fn undeclared_fds() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(LONG_TIMEOUT, undeclared_fds_));
+    busd::testing::block_on(with_bus(undeclared_fds_));
 }
 
-/// A client that the bus wrote part of a message to, when the time limit came, gets nothing more
-/// on its socket: neither the rest of the message, nor the messages that waited behind it.
+/// A client that the bus wrote part of a message to, as it disconnects the client, gets nothing
+/// more on its socket: neither the rest of the message, nor the message behind it.
 #[cfg(target_os = "linux")]
 #[test]
 #[instrument]
@@ -267,113 +229,7 @@ fn undeclared_fds() {
 fn partial_write() {
     init_tracing();
 
-    busd::testing::block_on(with_bus(PARTIAL_WRITE_TIMEOUT, partial_write_));
-}
-
-async fn stalled_client_(address: String) -> anyhow::Result<()> {
-    let (stalled, _signals) = stalled_subscriber(&address).await?;
-    let stalled_name = stalled.unique_name().unwrap().to_owned();
-    let observer = connect(&address).await?;
-    let mut owner_changes = owner_changes(&observer, &stalled_name).await?;
-    let reader = connect(&address).await?;
-    let mut floods = floods(&reader).await?;
-
-    // Far more signals than the sockets between the bus and the stalled client can take.
-    let flooder = connect(&address).await?;
-    let started = Instant::now();
-    flood(&flooder, FLOOD_SIGNALS).await?;
-
-    // The bus disconnects the stalled client, once it has waited on it for the time limit.
-    disconnected(&mut owner_changes, &stalled_name).await?;
-    let waited = started.elapsed();
-    ensure!(
-        waited >= SHORT_TIMEOUT,
-        "the stalled client went after {waited:?}"
-    );
-
-    // The client that reads gets every signal, in order.
-    in_order(&mut floods, FLOOD_SIGNALS).await?;
-
-    // The bus still answers everyone else, the flooder and a client that connects now included.
-    DBusProxy::new(&flooder).await?.get_id().await?;
-    let client = connect(&address).await?;
-    let dbus = DBusProxy::new(&client).await?;
-    let name = WellKnownName::try_from("org.zbus.Stalled")?;
-    for _ in 0..10 {
-        dbus.request_name(name.clone(), RequestNameFlags::empty())
-            .await?;
-        dbus.release_name(name.clone()).await?;
-    }
-    let newcomer = connect(&address).await?;
-    DBusProxy::new(&newcomer).await?.get_id().await?;
-
-    Ok(())
-}
-
-async fn stall_holds_up_no_one_else_(address: String) -> anyhow::Result<()> {
-    // A client that stops reading the flood, and the bus waits on for far longer than this test
-    // takes, along with the flooder that waits on it.
-    let stalled = connect(&address).await?;
-    let stalled_floods =
-        MessageStream::for_match_rule(flood_rule()?, &stalled, Some(NonZeroUsize::MIN)).await?;
-    let flooder = connect(&address).await?;
-    let flooding = zruntime::spawn(async move {
-        flood(&flooder, FLOOD_SIGNALS).await?;
-
-        anyhow::Ok(flooder)
-    });
-    SharedRuntime::current()?.sleep(SHORT_TIMEOUT).await;
-    ensure!(!flooding.is_finished(), "the flood didn't wait");
-
-    // Meanwhile, which borrows each part of the state of the bus to change it: a client connects,
-    // asks for a name and releases it, and for the credentials of the stalled client, which a
-    // lookup through the connection of that client would wait for the flood to go on for, and gets
-    // a signal from another one, and a third one becomes a monitor.
-    let stalled_name = BusName::from(stalled.unique_name().context("no unique name")?.clone());
-    let runtime = SharedRuntime::current()?;
-    runtime
-        .timeout(LONG_TIMEOUT / 4, async {
-            let newcomer = connect(&address).await?;
-            let dbus = DBusProxy::new(&newcomer).await?;
-            let uid = dbus.get_connection_unix_user(stalled_name).await?;
-            ensure!(
-                uid == busd::process::getuid(),
-                "the stalled client's UID is {uid}"
-            );
-            let name = WellKnownName::try_from("org.zbus.Others")?;
-            dbus.request_name(name.clone(), RequestNameFlags::empty())
-                .await?;
-            dbus.release_name(name).await?;
-            let rule = MatchRule::builder()
-                .msg_type(message::Type::Signal)
-                .interface("org.zbus.Others")
-                .build()?;
-            let mut signals = MessageStream::for_match_rule(rule, &newcomer, None).await?;
-            let other = connect(&address).await?;
-            other
-                .emit_signal(
-                    newcomer.unique_name().map(|name| name.as_str()),
-                    "/org/zbus/Others",
-                    "org.zbus.Others",
-                    "Hi",
-                    &(),
-                )
-                .await?;
-            signals.next().await.context("the stream ended")??;
-            let (_monitor, _) = monitor(&address, &[]).await?;
-
-            anyhow::Ok(())
-        })
-        .await
-        .context("the bus held up the others")??;
-
-    // Once the stalled client goes, the flood goes on, and the flooder stays.
-    ensure!(!flooding.is_finished(), "the flood didn't wait");
-    drop((stalled, stalled_floods));
-    let flooder = flooding.await??;
-    DBusProxy::new(&flooder).await?.get_id().await?;
-
-    Ok(())
+    busd::testing::block_on(with_bus(partial_write_));
 }
 
 async fn slow_client_(address: String) -> anyhow::Result<()> {
@@ -382,30 +238,65 @@ async fn slow_client_(address: String) -> anyhow::Result<()> {
     let slow = connect(&address).await?;
     let mut floods =
         MessageStream::for_match_rule(flood_rule()?, &slow, Some(NonZeroUsize::MIN)).await?;
+
+    // The sockets between the bus and the client can't take the flood. The bus takes all of it all
+    // the same, and only then answers the flooder.
     let flooder = connect(&address).await?;
-    let flooding = zruntime::spawn(async move {
-        let started = Instant::now();
-        flood(&flooder, FLOOD_SIGNALS).await?;
+    flood(&flooder, 0..FLOOD_SIGNALS).await?;
+    check_served(&flooder).await?;
+    // Meanwhile, it serves everyone else, and tells the credentials of the client.
+    let newcomer = connect(&address).await?;
+    let slow_name = BusName::from(slow.unique_name().unwrap().clone());
+    let uid = DBusProxy::new(&newcomer)
+        .await?
+        .get_connection_unix_user(slow_name)
+        .await?;
+    ensure!(uid == busd::process::getuid(), "the client's UID is {uid}");
 
-        anyhow::Ok((flooder, started.elapsed()))
-    });
-
-    // The client reads again after a pause, well within the time limit.
-    SharedRuntime::current()?.sleep(PAUSE).await;
-    in_order(&mut floods, FLOOD_SIGNALS).await?;
-    let (flooder, took) = flooding.await??;
-    // The sockets can't take the flood, so the flooder had to wait for the client to read again.
-    ensure!(took >= PAUSE / 2, "the flood took only {took:?}");
-
-    // Neither the client nor the flooder got disconnected.
-    DBusProxy::new(&slow).await?.get_id().await?;
-    DBusProxy::new(&flooder).await?.get_id().await?;
+    in_order(&mut floods, 0..FLOOD_SIGNALS).await?;
+    check_served(&slow).await?;
 
     Ok(())
 }
 
-async fn stalled_owner_(address: String) -> anyhow::Result<()> {
-    let observer = connect(&address).await?;
+async fn stalled_client_(bus: TestBus) -> anyhow::Result<()> {
+    let (stalled, _signals) = stalled_subscriber(&bus).await?;
+    let stalled_name = stalled.unique_name().unwrap().to_owned();
+    let observer = bus.connect().await?;
+    let mut owner_changes = owner_changes(&observer, &stalled_name).await?;
+    let reader = bus.connect().await?;
+    let mut floods = floods(&reader).await?;
+
+    // Far more signals than the bus keeps for a user. The client that reads gets each part of them
+    // before the flooder goes on, so the bus never keeps much for that client.
+    let flooder = bus.connect().await?;
+    for start in (0..FLOOD_SIGNALS).step_by(FLOOD_PART) {
+        let part = start..start + FLOOD_PART as u32;
+        flood(&flooder, part.clone()).await?;
+        in_order(&mut floods, part).await?;
+    }
+    disconnected(&mut owner_changes, &stalled_name).await?;
+
+    // The bus still answers everyone else, the flooder and a client that connects now included.
+    check_served(&flooder).await?;
+    let client = bus.connect().await?;
+    let dbus = DBusProxy::new(&client).await?;
+    let name = WellKnownName::try_from("org.zbus.Stalled")?;
+    for _ in 0..10 {
+        dbus.request_name(name.clone(), RequestNameFlags::empty())
+            .await?;
+        dbus.release_name(name.clone()).await?;
+    }
+    // The bus keeps nothing for the client that it disconnected anymore, so it takes another one
+    // of the same user.
+    let another = bus.connect_as(ANOTHER_ID, other_uid()).await?;
+    check_served(&another).await?;
+
+    Ok(())
+}
+
+async fn stalled_owner_(bus: TestBus) -> anyhow::Result<()> {
+    let observer = bus.connect().await?;
     let dbus = DBusProxy::new(&observer).await?;
     let queued = WellKnownName::try_from("org.zbus.Queued")?;
     dbus.request_name(queued.clone(), RequestNameFlags::empty())
@@ -413,7 +304,7 @@ async fn stalled_owner_(address: String) -> anyhow::Result<()> {
     let mut changes = all_owner_changes(&observer).await?;
 
     // A client that owns two names, and waits in the queue for a third, stops reading.
-    let stalled = connect(&address).await?;
+    let stalled = bus.connect_as(STALLED_ID, other_uid()).await?;
     let stalled_name = stalled.unique_name().unwrap().to_owned();
     let owned = ["org.zbus.Owned1", "org.zbus.Owned2"];
     let stalled_dbus = DBusProxy::new(&stalled).await?;
@@ -439,8 +330,8 @@ async fn stalled_owner_(address: String) -> anyhow::Result<()> {
         "the queue for `{queued}` is {queue:?}"
     );
     let _signals = stall(&stalled).await?;
-    let flooder = connect(&address).await?;
-    flood(&flooder, FLOOD_SIGNALS).await?;
+    let flooder = bus.connect().await?;
+    flood(&flooder, 0..FLOOD_SIGNALS).await?;
 
     // The bus releases the names of the client, and then its unique name.
     let mut released = vec![];
@@ -481,136 +372,31 @@ async fn stalled_owner_(address: String) -> anyhow::Result<()> {
             .any(|name| name.as_str() == stalled_name.as_str()),
         "`{stalled_name}` is still listed"
     );
+    no_more_changes_of(&mut changes, &stalled_name).await?;
 
     Ok(())
 }
 
-async fn stalled_monitor_(address: String) -> anyhow::Result<()> {
+async fn stalled_monitor_(bus: TestBus) -> anyhow::Result<()> {
     // A monitor of every message, whose stream takes one: once a message is in it, the monitor
     // reads nothing more from its socket.
-    let stalled = connection::Builder::address(address.as_str())
+    let stalled = connection::Builder::address(bus.address())
         .max_queued(NonZeroUsize::MIN)
         .build()
         .await?;
     become_monitor(&stalled, &[]).await?;
     let stalled_messages = MessageStream::from(&stalled);
-    // A monitor of the flood, which reads all of it.
-    let (_monitor, mut monitored) = monitor(&address, &[flood_rule()?]).await?;
 
-    let flooder = connect(&address).await?;
-    flood(&flooder, FLOOD_SIGNALS).await?;
+    // Only clients of the user of the bus and of root may become monitors, so the monitor is of
+    // the user of the bus, and the flooder of another one.
+    let flooder = bus.connect_as(ANOTHER_ID, other_uid()).await?;
+    flood(&flooder, 0..FLOOD_SIGNALS).await?;
+    check_served(&flooder).await?;
 
-    // The monitor that reads gets every signal, in order.
-    in_order(&mut monitored, FLOOD_SIGNALS).await?;
-
-    // The bus disconnected the stalled monitor: once the monitor reads again, it finds its
-    // connection closed.
+    // The bus disconnected the monitor: once the monitor reads again, it finds its connection
+    // closed.
     drop(stalled_messages);
     closed(&stalled).await?;
-    DBusProxy::new(&flooder).await?.get_id().await?;
-
-    Ok(())
-}
-
-async fn concurrent_timeouts_(address: String) -> anyhow::Result<()> {
-    let observer = connect(&address).await?;
-    let mut changes = all_owner_changes(&observer).await?;
-
-    // A peer that owns a name stops reading, and so does a monitor.
-    let stalled = connect(&address).await?;
-    let stalled_name = stalled.unique_name().unwrap().to_owned();
-    let name = WellKnownName::try_from("org.zbus.Concurrent")?;
-    DBusProxy::new(&stalled)
-        .await?
-        .request_name(name.clone(), RequestNameFlags::empty())
-        .await?;
-    let _signals = stall(&stalled).await?;
-    let stalled_monitor = connection::Builder::address(address.as_str())
-        .max_queued(NonZeroUsize::MIN)
-        .build()
-        .await?;
-    become_monitor(&stalled_monitor, &[flood_rule()?]).await?;
-    let stalled_messages = MessageStream::from(&stalled_monitor);
-
-    // Two flooders, at once.
-    let mut flooders = vec![];
-    for _ in 0..2 {
-        flooders.push(connect(&address).await?);
-    }
-    try_join_all(flooders.iter().map(|flooder| flood(flooder, FLOOD_SIGNALS))).await?;
-
-    // The peer goes once: its name, and then itself.
-    let mut gone = vec![];
-    while gone.len() < 2 {
-        let (changed, old_owner, new_owner) = next_owner_change(&mut changes).await?;
-        if old_owner == stalled_name.as_str() {
-            ensure!(new_owner.is_empty(), "`{changed}` went to `{new_owner}`");
-            gone.push(changed);
-        }
-    }
-    ensure!(
-        gone == [name.as_str(), stalled_name.as_str()],
-        "the bus said {gone:?} went"
-    );
-    no_more_changes_of(&mut changes, &stalled_name).await?;
-
-    // So does the monitor, and neither flooder.
-    drop(stalled_messages);
-    closed(&stalled_monitor).await?;
-    for flooder in &flooders {
-        DBusProxy::new(flooder).await?.get_id().await?;
-    }
-
-    Ok(())
-}
-
-async fn stalled_subscribers_(address: String) -> anyhow::Result<()> {
-    let observer = connect(&address).await?;
-    let mut changes = all_owner_changes(&observer).await?;
-    let mut stalled = vec![];
-    for _ in 0..STALLED_SUBSCRIBERS {
-        stalled.push(stalled_subscriber(&address).await?);
-    }
-    let mut left: Vec<_> = stalled
-        .iter()
-        .map(|(conn, _)| conn.unique_name().unwrap().to_string())
-        .collect();
-
-    let flooder = connect(&address).await?;
-    let started = Instant::now();
-    // The bus disconnects the stalled clients once it has waited on them for the time limit. They
-    // are timed as they go, while the rest of the flood still goes through the bus, which takes a
-    // while longer.
-    let gone = async {
-        while !left.is_empty() {
-            let (changed, old_owner, new_owner) = next_owner_change(&mut changes).await?;
-            if old_owner == changed && new_owner.is_empty() {
-                left.retain(|name| *name != changed);
-            }
-        }
-
-        anyhow::Ok(started.elapsed())
-    };
-    let (waited, flooded) = join(gone, flood(&flooder, FLOOD_SIGNALS)).await;
-    flooded?;
-    let waited = waited?;
-    ensure!(
-        waited >= SHORT_TIMEOUT,
-        "the stalled clients went after {waited:?}"
-    );
-    // The bus waits at once on those that stop taking the flood at the same signal, while waiting
-    // on them in turn would take the time limit as many times as there are of them. The sockets of
-    // those that connected first hold a few more of the bus's signals from before the flood, about
-    // the clients after them, so they can stop taking it a signal or so sooner than the others,
-    // which the bus then waits on for a time limit of their own.
-    let in_turn = SHORT_TIMEOUT * STALLED_SUBSCRIBERS as u32;
-    ensure!(
-        waited < in_turn - SHORT_TIMEOUT,
-        "the stalled clients went after {waited:?}, as if the bus waited on them in turn"
-    );
-
-    // The flooder stays.
-    DBusProxy::new(&flooder).await?.get_id().await?;
 
     Ok(())
 }
@@ -618,20 +404,17 @@ async fn stalled_subscribers_(address: String) -> anyhow::Result<()> {
 async fn leaving_client_(address: String) -> anyhow::Result<()> {
     let observer = connect(&address).await?;
     let mut changes = all_owner_changes(&observer).await?;
-    let (stalled, signals) = stalled_subscriber(&address).await?;
+    let stalled = connect(&address).await?;
+    let signals = stall(&stalled).await?;
     let stalled_name = stalled.unique_name().unwrap().to_owned();
 
-    // The client goes while the bus waits for it to read, before the time limit.
+    // The bus answers the flooder once it took the flood, most of which it keeps for the client.
     let flooder = connect(&address).await?;
-    let flooding = zruntime::spawn(async move {
-        flood(&flooder, FLOOD_SIGNALS).await?;
-
-        anyhow::Ok(flooder)
-    });
-    SharedRuntime::current()?.sleep(SHORT_TIMEOUT / 2).await;
+    flood(&flooder, 0..FLOOD_SIGNALS).await?;
+    check_served(&flooder).await?;
     drop((stalled, signals));
 
-    // The bus says once that it went.
+    // The bus says once that the client went.
     loop {
         let (changed, old_owner, new_owner) = next_owner_change(&mut changes).await?;
         if old_owner == stalled_name.as_str() {
@@ -642,13 +425,12 @@ async fn leaving_client_(address: String) -> anyhow::Result<()> {
             break;
         }
     }
-    let flooder = flooding.await??;
     no_more_changes_of(&mut changes, &stalled_name).await?;
 
     // And it carries on.
-    DBusProxy::new(&flooder).await?.get_id().await?;
+    check_served(&flooder).await?;
     let newcomer = connect(&address).await?;
-    DBusProxy::new(&newcomer).await?.get_id().await?;
+    check_served(&newcomer).await?;
 
     Ok(())
 }
@@ -782,11 +564,11 @@ async fn call_to_client_without_fds_(address: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn refused_call_to_client_without_fds_(address: String) -> anyhow::Result<()> {
-    let (client, _) = client_on_socket(&address).await?;
+async fn refused_call_to_client_without_fds_(bus: TestBus) -> anyhow::Result<()> {
+    let (client, _) = client_on_socket(bus.address()).await?;
     let client_name = client.unique_name().unwrap().to_owned();
     let mut calls = MessageStream::from(&client);
-    let caller = connect(&address).await?;
+    let caller = bus.connect().await?;
     let mut replies = MessageStream::from(&caller);
     let file = File::open("/dev/null")?;
     let fd = Fd::from(&file);
@@ -864,12 +646,12 @@ async fn client_without_fds_in_a_batch_(address: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn stalled_handshake_counts_(address: String) -> anyhow::Result<()> {
-    stalled_handshake_keeps_others_out(&address).await?;
+async fn stalled_handshake_counts_(bus: TestBus) -> anyhow::Result<()> {
+    stalled_handshake_keeps_others_out(bus.address()).await?;
 
     // Once the bus sees the stalled client go, it takes another client of the user.
-    let deadline = Instant::now() + LONG_TIMEOUT;
-    while connect(&address).await.is_err() {
+    let deadline = Instant::now() + WAIT;
+    while bus.connect().await.is_err() {
         ensure!(
             Instant::now() < deadline,
             "the bus took no other client of the user once the stalled one went"
@@ -892,7 +674,7 @@ async fn stalled_handshake_keeps_others_out(address: &str) -> anyhow::Result<()>
 
     let turned_away = zruntime::unblock(move || {
         let mut stream = UnixStream::connect(&path)?;
-        stream.set_read_timeout(Some(LONG_TIMEOUT))?;
+        stream.set_read_timeout(Some(WAIT))?;
 
         stream.read(&mut [0])
     });
@@ -1017,93 +799,66 @@ async fn partial_write_(address: String) -> anyhow::Result<()> {
         anyhow::Ok((client, name))
     })
     .await?;
-    let observer = connect(&address).await?;
-    let mut owner_changes = owner_changes(&observer, &client_name).await?;
 
-    // A signal far bigger than the socket of the client can take, and while the bus waits to write
-    // the rest of it, another one, which has to wait behind it.
+    // A signal far bigger than the socket of the client can take, and another one behind it. The
+    // bus answers the sender once it took both.
     let sender = connect(&address).await?;
     let big = "x".repeat(BIG_SIGNAL);
-    sender
-        .emit_signal(
-            Some(client_name.as_str()),
-            "/org/zbus/Partial",
-            "org.zbus.Partial",
-            "Big",
-            &big.as_str(),
-        )
-        .await?;
-    SharedRuntime::current()?
-        .sleep(PARTIAL_WRITE_TIMEOUT / 5)
-        .await;
-    let other = connect(&address).await?;
-    other
-        .emit_signal(
-            Some(client_name.as_str()),
-            "/org/zbus/Partial",
-            "org.zbus.Partial",
-            "Small",
-            &"small",
-        )
-        .await?;
-
-    // The bus disconnects the client, which then reads what it has on its socket: the start of the
-    // big signal, and nothing after it. It may have the small signal before it.
-    disconnected(&mut owner_changes, &client_name).await?;
-    let received = zruntime::unblock(move || client.disconnected()).await?;
-    let mut rest = &received[..];
-    while rest.len() >= 16 && message_len(rest) <= rest.len() {
-        let len = message_len(rest);
-        ensure!(len < BIG_SIGNAL, "the client got the whole big signal");
-        rest = &rest[len..];
+    for (member, body) in [("Big", big.as_str()), ("Small", "small")] {
+        sender
+            .emit_signal(
+                Some(client_name.as_str()),
+                "/org/zbus/Partial",
+                "org.zbus.Partial",
+                member,
+                &body,
+            )
+            .await?;
     }
+    check_served(&sender).await?;
+
+    // The bus disconnects the client because it sends something other than a message. The client
+    // then reads what it has on its socket: the start of the big signal, and nothing after it.
+    let received = zruntime::unblock(move || {
+        client.send_with_fds(&[0; 16], &[])?;
+
+        client.disconnected()
+    })
+    .await?;
     ensure!(
-        rest.len() >= 16,
+        received.len() >= 16,
         "the client got no start of the big signal"
     );
     ensure!(
-        rest.len() < message_len(rest),
+        received.len() < message_len(&received),
         "the client got more than the start of the big signal"
     );
-    let body = &rest[body_start(rest)..];
+    let body = &received[body_start(&received)..];
     ensure!(
         body.len() > 4 && body[4..].iter().all(|&byte| byte == b'x'),
         "the client got something other than the big signal after its start"
     );
-
-    // Neither sender got disconnected.
-    DBusProxy::new(&sender).await?.get_id().await?;
-    DBusProxy::new(&other).await?.get_id().await?;
+    check_served(&sender).await?;
 
     Ok(())
 }
 
-/// How long the bus waits for a client to read in the tests where a client stops reading for
-/// good: short, so that the tests don't take long.
-const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
-
-/// How long the bus waits for a client to read in the tests where no client must get
-/// disconnected: long, so that a busy machine doesn't have the bus disconnect one all the same.
-const LONG_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How long the client of `slow_client` doesn't read.
-const PAUSE: Duration = Duration::from_millis(300);
-
-/// How many clients of `stalled_subscribers` stop reading.
-const STALLED_SUBSCRIBERS: usize = 5;
-
-/// How long the bus waits for the client of `partial_write` to read: long enough for the second
-/// signal to come while the bus waits.
-#[cfg(target_os = "linux")]
-const PARTIAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How much the bus keeps for each user in the tests where a client stops reading for good. That
+/// is far less than [`flood`] sends.
+const FEW_BYTES: Resources = Resources {
+    num_bytes: 1024 * 1024,
+    ..Resources::MAX_PER_USER
+};
 
 /// The size of the big signal of `partial_write`.
 #[cfg(target_os = "linux")]
 const BIG_SIGNAL: usize = 4 * 1024 * 1024;
 
-/// How many signals `flood` sends, and how big each one is: far more than the sockets between
-/// the bus and a client can take, and than the bus reads ahead from its clients.
+/// How many signals [`flood`] sends in all, how many of them `stalled_client` sends at a time, and
+/// how big each one is. All of them are far more than the sockets between the bus and a client can
+/// take.
 const FLOOD_SIGNALS: u32 = 512;
+const FLOOD_PART: usize = 32;
 const FLOOD_PAYLOAD: usize = 4096;
 
 /// How many signals the sender of `ordering` sends, and how many times its owner of a name asks
@@ -1111,39 +866,32 @@ const FLOOD_PAYLOAD: usize = 4096;
 const SEQUENCE: u32 = 200;
 const NAME_ROUNDS: usize = 20;
 
-/// Run `test` against a bus of its own, at an address that it is given, which waits for each
-/// client to take a message for `send_timeout`.
-async fn with_bus<F, T>(send_timeout: Duration, test: F)
-where
-    F: FnOnce(String) -> T,
-    T: Future<Output = anyhow::Result<()>>,
-{
-    with_bus_of(send_timeout, Resources::MAX_PER_USER.num_objects, test).await;
-}
-
-/// Run `test` as [`with_bus`] does, against a bus that keeps `max_objects` objects for each user
-/// at most.
-async fn with_bus_of<F, T>(send_timeout: Duration, max_objects: usize, test: F)
-where
-    F: FnOnce(String) -> T,
-    T: Future<Output = anyhow::Result<()>>,
-{
-    let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-    bus.set_send_timeout(send_timeout);
-    bus.set_max_per_user(Resources {
-        num_objects: max_objects,
+/// Per-user limits with room for `num_objects` objects.
+fn objects(num_objects: usize) -> Resources {
+    Resources {
+        num_objects,
         ..Resources::MAX_PER_USER
-    });
-
-    with(bus, |bus| test(bus.address().to_owned())).await;
+    }
 }
 
-/// A client that is subscribed to every signal, and reads none, as [`stall`] has it.
-async fn stalled_subscriber(address: &str) -> anyhow::Result<(Connection, MessageStream)> {
-    let conn = connect(address).await?;
+/// A client of [`other_uid`] that is subscribed to every signal, and reads none: see [`stall`].
+///
+/// What the bus keeps for it doesn't count for the user of the other clients.
+async fn stalled_subscriber(bus: &TestBus) -> anyhow::Result<(Connection, MessageStream)> {
+    let conn = bus.connect_as(STALLED_ID, other_uid()).await?;
     let signals = stall(&conn).await?;
 
     Ok((conn, signals))
+}
+
+/// The numbers of the clients that the tests connect as other users. Those of the clients that
+/// connect through the listening socket of the bus are far lower.
+const STALLED_ID: usize = 1_000_001;
+const ANOTHER_ID: usize = 1_000_002;
+
+/// A user other than the one that runs the test and the bus.
+fn other_uid() -> u32 {
+    busd::process::getuid() + 1
 }
 
 /// Subscribe `conn` to every signal, through a stream that holds one, for it to stop reading.
@@ -1227,7 +975,7 @@ async fn become_monitor(conn: &Connection, rules: &[MatchRule<'_>]) -> zbus::Res
 /// Wait for the connection of a client that the bus disconnects to close.
 async fn closed(conn: &Connection) -> anyhow::Result<()> {
     SharedRuntime::current()?
-        .timeout(LONG_TIMEOUT, conn.closed())
+        .timeout(WAIT, conn.closed())
         .await
         .context("the bus didn't disconnect the client")
 }
@@ -1315,10 +1063,7 @@ async fn no_more_changes_of(
     name: &UniqueName<'_>,
 ) -> anyhow::Result<()> {
     let runtime = SharedRuntime::current()?;
-    while let Ok(change) = runtime
-        .timeout(3 * SHORT_TIMEOUT, next_owner_change(changes))
-        .await
-    {
+    while let Ok(change) = runtime.timeout(PAUSE, next_owner_change(changes)).await {
         let (changed, old_owner, _) = change?;
         ensure!(
             old_owner != name.as_str(),
@@ -1328,6 +1073,9 @@ async fn no_more_changes_of(
 
     Ok(())
 }
+
+/// How long the tests wait to see that nothing more comes, or before they try something again.
+const PAUSE: Duration = Duration::from_millis(300);
 
 fn flood_rule() -> zbus::Result<MatchRule<'static>> {
     MatchRule::builder()
@@ -1344,10 +1092,10 @@ async fn floods(conn: &Connection) -> anyhow::Result<MessageStream> {
     Ok(MessageStream::for_match_rule(flood_rule()?, conn, max_queued).await?)
 }
 
-/// Broadcast `count` signals of [`FLOOD_PAYLOAD`] bytes, each with its number.
-async fn flood(conn: &Connection, count: u32) -> zbus::Result<()> {
+/// Broadcast the signals of `numbers`, each with its number and [`FLOOD_PAYLOAD`] bytes.
+async fn flood(conn: &Connection, numbers: Range<u32>) -> zbus::Result<()> {
     let payload = "x".repeat(FLOOD_PAYLOAD);
-    for i in 0..count {
+    for i in numbers {
         conn.emit_signal(
             None::<&str>,
             "/org/zbus/Flood",
@@ -1361,10 +1109,10 @@ async fn flood(conn: &Connection, count: u32) -> zbus::Result<()> {
     Ok(())
 }
 
-/// Read the first `count` signals of [`flood`] from `stream`, which must come in order.
-async fn in_order(stream: &mut MessageStream, count: u32) -> anyhow::Result<()> {
-    let mut expected = 0;
-    while expected < count {
+/// Read the signals of `numbers` that [`flood`] sends from `stream`, which must come in order.
+async fn in_order(stream: &mut MessageStream, numbers: Range<u32>) -> anyhow::Result<()> {
+    let mut expected = numbers.start;
+    while expected < numbers.end {
         let msg = stream.next().await.context("the stream ended")??;
         if msg
             .header()

@@ -84,7 +84,7 @@ impl Driver {
                 Some(passed.chain([reply(&header, &()).unwrap()]).collect())
             }
             FOLLOWING_PATH => {
-                peers.send_from_bus(&[reply(&header, &()).unwrap()]).await;
+                peers.send_from_bus(&[reply(&header, &()).unwrap()]);
                 hook.follow.pass().await;
                 let followed = Message::signal(FOLLOWING_PATH, FOLLOWING_INTERFACE, "Followed")
                     .sender(BUS_NAME)

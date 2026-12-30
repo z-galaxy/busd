@@ -2,7 +2,6 @@ use std::{
     cell::{Ref, RefCell, RefMut},
     fmt, iter,
     rc::{self, Rc},
-    time::Duration,
 };
 
 use anyhow::{anyhow, Result};
@@ -18,7 +17,7 @@ use crate::{
     connection::Connection,
     fdo,
     match_rules::MatchRules,
-    peer::{Peer, Recipient, Stream},
+    peer::{Peer, Stream},
     policy::{Ids, PeerPolicy, Policy},
     user::{Resources, Users},
     warn,
@@ -36,6 +35,7 @@ mod stats;
 mod turns;
 
 pub(crate) use chores::{Chore, Chores};
+use forward::Unforwarded;
 use outbox::Outbox;
 pub use routing::Routing;
 use serve::Served;
@@ -47,24 +47,24 @@ use turns::Turns;
 ///
 /// The bus forwards the messages of each peer from the task that serves the peer, a batch after the
 /// other: each batch is the messages that the peer sent by the time the bus gets to them, up to
-/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`]. Each recipient gets its messages of a batch in
-/// one go, so that its socket takes them with as few writes as it can, in the order that the peer
-/// sent them, monitors included. The bus picks the recipients of the messages of a batch in one
-/// borrow of its [`Routing`], and only sends the messages once it has let go of it, as a send may
-/// wait for its recipient to read. It sends the batch to all of its recipients at once, so that
-/// those that don't read hold it up for as long as the slowest of them, rather than for as long as
-/// all of them together, and goes on to the next batch once each recipient has taken its messages
-/// or been disconnected.
+/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`]. The bus queues the messages of a batch for their
+/// recipients, monitors included, in one borrow of its [`Routing`], and then writes to each
+/// recipient. So the socket of a recipient takes its messages of the batch with as few writes as it
+/// can, in the order that the peer sent them. The bus writes earlier if it can't keep more for a
+/// user otherwise ([`User::charge`]). It never waits for a recipient to read, so a slow reader
+/// never delays other recipients. The connection of each recipient keeps what its socket doesn't
+/// take ([`Connection`]).
 ///
 /// The bus isn't among its peers, but it forwards its own messages, its replies, errors and
 /// signals, in the same way, in batches of the same bounds. It forwards each of them from the task
 /// that makes it send the message. One such task answers the calls to the bus ([`fdo`]), and sends
 /// its answer to each call in order. Another cleans up after a peer that goes, and there are
-/// others. The calls to the bus go to the queue of the task that answers them, as the messages for
-/// a peer go to its socket.
+/// others. The calls to the bus go to the queue of the task that answers them.
 ///
 /// A handle: cheap to clone, and all clones refer to the same peers. It stays on the thread that
 /// runs the bus, whose `LocalRuntime` runs every task of the bus.
+///
+/// [`User::charge`]: crate::user::User::charge
 #[derive(Clone, Debug)]
 pub struct Peers {
     inner: Rc<Inner>,
@@ -88,12 +88,16 @@ impl Peers {
     /// If the calling thread runs no `LocalRuntime`, which runs the task that answers the calls to
     /// the bus.
     pub fn new(guid: OwnedGuid) -> Self {
-        let users = Users::new(Resources::MAX_PER_USER);
+        let outbox = Rc::new(Outbox::default());
+        let users = Users::with_make_room(Resources::MAX_PER_USER, {
+            let outbox = outbox.clone();
+            move || outbox.flush()
+        });
         let uid = crate::process::getuid();
         let chores = Chores::default();
         let (calls, queue) = fdo::Calls::new(chores.clone());
         let itself = Itself {
-            recipient: Recipient::bus(calls),
+            calls,
             served: Served::bus(),
             policy: PeerPolicy::unrestricted(),
         };
@@ -101,6 +105,7 @@ impl Peers {
             inner: Rc::new(Inner {
                 routing: RefCell::new(Routing::default()),
                 itself,
+                outbox,
                 users,
                 uid,
                 chores,
@@ -125,12 +130,6 @@ impl Peers {
         WeakPeers {
             inner: Rc::downgrade(&self.inner),
         }
-    }
-
-    /// Note a chore of the bus, under way until the returned guard is dropped. See
-    /// [`Chores::start`].
-    pub(crate) fn chore(&self) -> Chore {
-        self.inner.chores.start()
     }
 
     /// The users of the peers.
@@ -200,8 +199,7 @@ impl Peers {
 
     /// Add a client that connected on `socket`, and charge its connection to the user of `uid`.
     ///
-    /// The client has `credentials`, as its socket reports them. The bus gives the client
-    /// `send_timeout` to take each message. The client authenticates by `credentials`.
+    /// The client has `credentials`, as its socket reports them, and authenticates by them.
     ///
     /// `uid` is the user of `credentials`, except for the clients of other users that the tests
     /// connect. The credentials of those clients are those of the user that runs the test.
@@ -218,7 +216,6 @@ impl Peers {
         id: usize,
         socket: std::os::unix::net::UnixStream,
         credentials: ConnectionCredentials,
-        send_timeout: Duration,
         uid: u32,
     ) -> Result<()> {
         let user = self.users().user(uid);
@@ -229,7 +226,7 @@ impl Peers {
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow
         // that the answer to `Hello` takes.
-        let handshake = Peer::new(guid, id, socket, credentials, send_timeout, charge);
+        let handshake = Peer::new(guid, id, socket, credentials, charge);
         // Dropping the handshake closes the connection, and lets go of the charge.
         #[cfg(target_os = "linux")]
         let Some(handshake) = self.unless_sealed(handshake).await
@@ -288,7 +285,7 @@ impl Peers {
 
     /// Turn the peer `peer_name` into a monitor with `match_rules`, and return whether the bus has
     /// that peer.
-    pub async fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
+    pub fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
         let waiting = {
             let mut routing = self.routing_mut();
             // A monitor makes no calls and answers none, as with a peer that goes. The calls that
@@ -308,7 +305,7 @@ impl Peers {
 
             waiting
         };
-        if let Err(e) = self.finish_clean_up(&[], &waiting).await {
+        if let Err(e) = self.finish_clean_up(&[], &waiting) {
             warn!("Failed to answer the calls that waited on `{peer_name}`: {e}");
         }
 
@@ -320,19 +317,18 @@ impl Peers {
     /// The bus sends them in batches, one after the other. Each batch holds up to [`MAX_BATCH`]
     /// messages, and ends with the message that brings it to [`MAX_BATCH_BYTES`] or more, if any.
     /// The policy has its say on each message, and the monitors get each of them.
-    pub(crate) async fn send_from_bus(&self, msgs: &[Message]) {
+    ///
+    /// The bus tries to write each batch before it queues the next. So a burst of messages, such as
+    /// the signals of the names of a peer that goes, mostly takes up no more than a batch for a
+    /// client that reads. What the client's socket doesn't take at once still counts for the
+    /// client's user.
+    pub(crate) fn send_from_bus(&self, msgs: &[Message]) {
         for batch in batches(msgs) {
-            // A batch that fails to be routed may leave its messages in the outbox, so each batch
-            // gets its own outbox.
-            let mut outbox = Outbox::default();
-            match self
-                .route(&self.inner.itself.served, batch, &mut outbox)
-                .await
-            {
-                // The bus makes no calls, which it would refuse itself.
-                Ok(rejected) => debug_assert!(rejected.is_empty(), "the bus refused its own calls"),
-                Err(e) => warn!("Failed to send {} messages from the bus: {e}", batch.len()),
-            }
+            let Unforwarded { to_bus, rejected } = self.route(&self.inner.itself.served, batch);
+            debug_assert!(
+                to_bus.is_empty() && rejected.is_empty(),
+                "a call of the bus"
+            );
         }
     }
 
@@ -386,6 +382,8 @@ struct Inner {
     routing: RefCell<Routing>,
     /// The bus itself, as forwarding has it.
     itself: Itself,
+    /// The recipients that the bus has yet to write to. The accounts of the users flush it too.
+    outbox: Rc<Outbox>,
     /// The users of the peers.
     users: Users,
     /// The uid of the user that the bus itself runs as.
@@ -413,7 +411,7 @@ struct Inner {
 #[derive(Debug)]
 struct Itself {
     /// Where the calls to the bus go: the queue of the task that answers them.
-    recipient: Recipient,
+    calls: fdo::Calls,
     /// The bus, as the sender of its replies, errors and signals.
     served: Served,
     /// What the policy has for the bus: it may send and receive everything.

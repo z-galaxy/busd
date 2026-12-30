@@ -44,7 +44,7 @@ use crate::{
     bus::Bus,
     connection::num_queued,
     fdo::{BUS_NAME, PATH},
-    peer::{MAX_MESSAGE_FDS, SEND_TIMEOUT},
+    peer::MAX_MESSAGE_FDS,
     peers::{Peers, WeakPeers},
     process::getuid,
     user::Resources,
@@ -114,7 +114,7 @@ where
     with(bus, test).await;
 }
 
-/// Run `test` against `bus`. The caller sets the bus up: its time limit, its quota and its policy.
+/// Run `test` against `bus`. The caller sets the bus up: its limits and its policy.
 ///
 /// The bus is stopped and its socket file removed before the outcome of `test` is looked at, so a
 /// test that returns an error leaves nothing behind. A test that panics skips this clean-up and
@@ -165,9 +165,7 @@ impl TestBus {
     pub async fn connect_as(&self, id: usize, uid: u32) -> anyhow::Result<Connection> {
         let (ours, theirs) = UnixStream::pair()?;
         let credentials = ConnectionCredentials::from_socket(&theirs)?;
-        let adding = self
-            .peers
-            .add(&self.guid, id, theirs, credentials, SEND_TIMEOUT, uid);
+        let adding = self.peers.add(&self.guid, id, theirs, credentials, uid);
         let connecting = connection::Builder::unix_stream(ours).build();
         let (added, conn) = join(adding, connecting).await;
         added?;

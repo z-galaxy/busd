@@ -454,8 +454,10 @@ async fn properties_client(address: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Send `calls` from `conn`, one after the other, without waiting for any reply, and the replies to
-/// them, which come in meanwhile: a client that didn't read them would hold the bus up itself.
+/// Send `calls` from `conn`, one after the other, without waiting for any reply, and return the
+/// replies to them.
+///
+/// The replies come in meanwhile. The bus disconnects a client that leaves too many of them unread.
 async fn burst(conn: &Connection, calls: &[Message]) -> anyhow::Result<Vec<Message>> {
     let mut messages = MessageStream::from(conn);
     let mut waiting: HashSet<_> = calls

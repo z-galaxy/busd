@@ -19,7 +19,6 @@ use std::{
 
 use busd::{
     bus::{Bus, STORE_KEY},
-    peer::SEND_TIMEOUT,
     user::Resources,
 };
 use futures_util::future::{select, try_join_all, Either};
@@ -177,15 +176,9 @@ impl Drop for RestartingBus {
 async fn restart_in_process(bus: Bus) -> Bus {
     let handover = bus.hand_over().await.expect("the bus hands over");
 
-    Bus::take_over(
-        handover,
-        None,
-        SEND_TIMEOUT,
-        Rc::default(),
-        Resources::MAX_PER_USER,
-    )
-    .await
-    .expect("the next instance takes over")
+    Bus::take_over(handover, None, Rc::default(), Resources::MAX_PER_USER)
+        .await
+        .expect("the next instance takes over")
 }
 
 /// The next instance of `bus`, which hands its clients over through `store`, the store of

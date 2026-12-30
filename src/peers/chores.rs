@@ -21,9 +21,9 @@ impl Chores {
     /// Note a chore of the bus, under way until the returned guard goes.
     ///
     /// A chore is work that the bus does on its own, besides forwarding the messages of its peers,
-    /// and that sends messages, such as its clean-up after a peer that goes. A call to the bus is a
-    /// chore too, from the moment its caller's task queues it for the bus until the bus has
-    /// answered it. A hand-over waits for them.
+    /// and that sends messages. Each call to the bus is one, from the moment its caller's task
+    /// queues it for the bus until the bus has answered it. So is taking what a client sent before
+    /// it went, if it went while the bus paused to hand over. A hand-over waits for them.
     pub(crate) fn start(&self) -> Chore {
         {
             let mut counts = self.inner.counts();

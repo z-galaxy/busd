@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     str::FromStr,
-    time::Duration,
 };
 use zbus::{
     address::{
@@ -32,7 +31,7 @@ mod systemd;
 #[cfg(target_os = "linux")]
 pub use systemd::STORE_KEY;
 
-use crate::{config::Config, peer::SEND_TIMEOUT, peers::Peers, policy::Policy, user::Resources};
+use crate::{config::Config, peers::Peers, policy::Policy, user::Resources};
 
 /// The bus.
 ///
@@ -50,7 +49,6 @@ pub struct Bus {
     guid: OwnedGuid,
     /// The number of the last client that connected.
     next_id: usize,
-    send_timeout: Duration,
 }
 
 impl Bus {
@@ -87,20 +85,13 @@ impl Bus {
         &self.address
     }
 
-    /// Set how long the bus waits for a client to take a message, before it disconnects the client.
-    ///
-    /// It is [`SEND_TIMEOUT`] unless set otherwise, or given to `Bus::take_over`, and applies to
-    /// the clients that connect from then on.
-    pub fn set_send_timeout(&mut self, timeout: Duration) {
-        self.send_timeout = timeout;
-    }
-
     /// Set how much the bus keeps for each user at most, of what [`Users`] accounts.
     ///
     /// The bus refuses a connection of a user beyond the maximum. It disconnects a client that
-    /// sends more of a message that isn't whole yet than it may keep for the client's user. It
-    /// answers a call to a connection of a user beyond the maximum with a `LimitsExceeded` error.
-    /// The calls of other users only get a share of the maximum: see [`User::charge`].
+    /// sends more of a message that isn't whole yet than it may keep for the client's user, and a
+    /// client that it can't keep a reply for, or a signal that the client subscribed to. It answers
+    /// a call to a connection of a user beyond the maximum with a `LimitsExceeded` error. The calls
+    /// of other users only get a share of the maximum: see [`User::charge`].
     ///
     /// The maximum is [`Resources::MAX_PER_USER`] unless set otherwise, or given to
     /// `Bus::take_over`, and applies to every user at once.
@@ -180,7 +171,6 @@ impl Bus {
             peers,
             guid,
             next_id: 0,
-            send_timeout: SEND_TIMEOUT,
         }
     }
 
@@ -191,7 +181,6 @@ impl Bus {
         let id = self.next_id();
         let peers = self.peers.clone();
         let guid = self.guid.clone();
-        let send_timeout = self.send_timeout;
         spawn_local(async move {
             let res = async {
                 // The client is an object of its user from the start, before its handshake, so
@@ -211,9 +200,7 @@ impl Bus {
 
                     return Ok(());
                 }
-                peers
-                    .add(&guid, id, stream, credentials, send_timeout, uid)
-                    .await
+                peers.add(&guid, id, stream, credentials, uid).await
             };
             if let Err(e) = res.await {
                 warn!("Failed to establish connection: {}", e);

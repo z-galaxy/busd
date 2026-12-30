@@ -30,7 +30,6 @@ use crate::{
         QUEUED,
     },
     match_rules::MatchRules,
-    peer::SEND_TIMEOUT,
     peers::MAX_BATCH_BYTES,
     testing::call_bus,
 };
@@ -93,13 +92,13 @@ fn last_signal_of_a_client_that_closes_its_end_is_handed_over() {
     });
 }
 
-/// A client that sends a last signal and goes while the bus settles, and that a send of the
+/// A client that sends a last signal and goes while the bus settles, and that a write of the
 /// bus fails to then, as it went, has its signal passed on all the same, though the bus is
 /// disconnecting it, and is cleaned up after: the bus hands over no client that it disconnects,
 /// so it serves the client to the end of its input, as any client that went.
 #[test]
 #[timeout(30000)]
-fn last_signal_of_a_client_that_a_send_fails_to_is_passed_on() {
+fn last_signal_of_a_client_that_a_write_fails_to_is_passed_on() {
     crate::testing::block_on(async {
         let bus = Bus::for_address(Some(&address())).await.unwrap();
         let peers = bus.peers().clone();
@@ -607,7 +606,7 @@ fn monitor_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
         let peers = bus.peers().clone();
         let (client, socket) = connect(&bus, 1).await;
         let name = client.unique_name().unwrap().clone();
-        assert!(peers.make_monitor(&name, MatchRules::default()).await);
+        assert!(peers.make_monitor(&name, MatchRules::default()));
         // The bus is done with what it sent as the client connected, and, once the runtime ran what
         // was ready, the task that serves the monitor waits for it to send something.
         peers.inner.chores.done().await;
@@ -663,7 +662,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let uid = crate::process::getuid();
         let credentials = ConnectionCredentials::from_socket(&theirs).unwrap();
-        let adding = peers.add(bus.guid(), 1, theirs, credentials, SEND_TIMEOUT, uid);
+        let adding = peers.add(bus.guid(), 1, theirs, credentials, uid);
         let cutting_off = async {
             // The client authenticates, but never begins.
             let mut ours = unblock(move || {
@@ -720,7 +719,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
     });
 }
 
-/// A client that the bus disconnects once it has paused, because a send to the client fails, isn't
+/// A client that the bus disconnects once it has paused, because a write to the client fails, isn't
 /// handed over. The bus leaves it out, for the next instance to clean up after it as after a client
 /// that went.
 #[test]
@@ -733,22 +732,14 @@ fn client_that_the_bus_disconnects_once_it_paused_is_left_out() {
         let name = receiver.unique_name().unwrap().to_string();
         peers.pause(STOP_TIMEOUT).await.unwrap();
         peers.settle().await;
-        {
-            // The test lets go of the recipient once the send is done, as a send of the bus does.
-            let recipient = peers
-                .routing()
-                .peers
-                .get(name.as_str())
-                .map(|peer| peer.client().recipient())
-                .unwrap();
-
-            // The receiver shut its end down, so the send to it fails.
-            socket.shutdown(Shutdown::Both).unwrap();
-            let signal = Message::signal("/org/zbus/Test", "org.zbus.Test", "Gone")
-                .build(&())
-                .unwrap();
-            recipient.send(&[signal]).await;
-        }
+        // The receiver shut its end down, so the write to it fails.
+        socket.shutdown(Shutdown::Both).unwrap();
+        let signal = Message::signal(fdo::PATH, fdo::BUS_NAME, "Gone")
+            .sender(fdo::BUS_NAME)
+            .destination(name)
+            .build(&())
+            .unwrap();
+        peers.send_from_bus(&[signal]);
         let (snapshot, clients) = peers.hand_over();
         assert!(
             clients.iter().all(|client| client.id != 1),
@@ -764,8 +755,7 @@ fn client_that_the_bus_disconnects_once_it_paused_is_left_out() {
 /// closes the connection instead, which disconnects the client. Whoever holds the connection then
 /// sends nothing more to the client. The bus leaves the client out, and the next instance cleans up
 /// after it as after a client that went. Nothing in the bus but the client holds its connection
-/// once the bus is paused and settled, since the bus sends nothing then and has let go of what it
-/// sent.
+/// once the bus is paused, since no task writes to the client then.
 #[test]
 #[timeout(30000)]
 fn client_whose_connection_is_still_held_is_disconnected() {
@@ -776,12 +766,11 @@ fn client_whose_connection_is_still_held_is_disconnected() {
         let name = receiver.unique_name().unwrap().to_string();
         peers.pause(STOP_TIMEOUT).await.unwrap();
         peers.settle().await;
-        // The clone holds the client's connection, as a send to the client does while it lasts.
-        let _recipient = peers
+        let _connection = peers
             .routing()
             .peers
             .get(name.as_str())
-            .map(|peer| peer.client().recipient())
+            .map(|peer| peer.client().connection().clone())
             .unwrap();
 
         let (snapshot, clients) = peers.hand_over();
@@ -852,10 +841,7 @@ impl HandedOver {
             })
             .collect();
         let peers = Peers::new(guid);
-        peers
-            .restore(snapshot, clients, SEND_TIMEOUT)
-            .await
-            .unwrap();
+        peers.restore(snapshot, clients).await.unwrap();
 
         peers
     }
@@ -958,9 +944,7 @@ async fn connect(bus: &Bus, id: usize) -> (Connection, UnixStream) {
     let socket = ours.try_clone().unwrap();
     let uid = crate::process::getuid();
     let credentials = ConnectionCredentials::from_socket(&theirs).unwrap();
-    let adding = bus
-        .peers()
-        .add(bus.guid(), id, theirs, credentials, SEND_TIMEOUT, uid);
+    let adding = bus.peers().add(bus.guid(), id, theirs, credentials, uid);
     let connecting = connection::Builder::unix_stream(ours).build();
     let (added, conn) = join(adding, connecting).await;
     added.unwrap();

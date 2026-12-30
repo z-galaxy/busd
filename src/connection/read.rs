@@ -1,7 +1,14 @@
 //! The reader of a client's messages.
 
 use std::{
-    borrow::Cow, collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc,
+    borrow::Cow,
+    cell::RefCell,
+    collections::VecDeque,
+    fmt,
+    future::poll_fn,
+    io, mem,
+    os::fd::{AsFd, OwnedFd},
+    rc::Rc,
     task::Poll,
 };
 
@@ -17,9 +24,10 @@ use super::{
     handshake::{write_answer, Server},
     num_queued,
     sender::add_sender,
+    write::{refuses_fds, Outgoing},
 };
 use crate::{
-    trace,
+    debug, trace,
     user::{Charge, Resources, User},
 };
 
@@ -49,6 +57,11 @@ use crate::{
 /// messages. That is each file descriptor that no message took, and each message longer than 4 KiB,
 /// by its whole length from its start on. If the bus keeps as much for the user as it may already,
 /// that is an error.
+///
+/// What is left to write to the client counts for the user too. The client may have read since the
+/// bus last wrote to it. So before the reader charges anything, it writes to the client what the
+/// client's socket takes at once. If that write fails, the bus disconnects the client. What was
+/// left to write then no longer counts. The reader goes on with what the socket still holds.
 ///
 /// # Flags
 ///
@@ -100,7 +113,11 @@ use crate::{
 ///
 /// The error comes once, and nothing after it.
 pub struct Reader {
-    socket: Rc<UnixStream<Local>>,
+    pub(super) socket: Rc<UnixStream<Local>>,
+    /// What is left to write to the client. The client's [`Connection`] shares it.
+    ///
+    /// [`Connection`]: super::Connection
+    pub(super) outgoing: Rc<RefCell<Outgoing>>,
     /// The client's user. The reader charges what it keeps to this user.
     user: User,
     /// The sender for the messages without a sender field, if the reader adds the field.
@@ -140,6 +157,7 @@ impl Reader {
     pub fn new(socket: Rc<UnixStream<Local>>, user: User) -> Self {
         Self {
             socket,
+            outgoing: Rc::new(RefCell::new(Outgoing::new())),
             user,
             sender: None,
             buffer: Vec::new(),
@@ -158,7 +176,8 @@ impl Reader {
     /// The reader of the client of `user` at the other end of `socket`, taken over from the
     /// previous instance.
     ///
-    /// It yields the messages of `unread` first, and then what it reads from the socket.
+    /// It yields the messages of `unread` first, and then what it reads from the socket. The
+    /// previous instance left `outgoing` to write to the client.
     ///
     /// The FDs of `unread` wait as one set, which stands for the sets that waited in the previous
     /// instance. There was at least one such set, so no more sets wait here than waited there.
@@ -167,7 +186,12 @@ impl Reader {
     /// start of if [`Unread::message_charged`] is set. The reader charges the same, whatever the
     /// quota of `user`.
     #[cfg(target_os = "linux")]
-    pub(super) fn taken_over(socket: Rc<UnixStream<Local>>, user: User, unread: Unread) -> Self {
+    pub(super) fn taken_over(
+        socket: Rc<UnixStream<Local>>,
+        outgoing: Outgoing,
+        user: User,
+        unread: Unread,
+    ) -> Self {
         let Unread {
             mut bytes,
             fds,
@@ -179,7 +203,7 @@ impl Reader {
             // it, in the same allocation.
             Ok((_, len)) if message_charged => {
                 bytes.reserve_exact(len.saturating_sub(bytes.len()));
-                let charge = user.charge_taken_over(&user, Resources::bytes(len));
+                let charge = user.charge_taken_over(user.uid(), Resources::bytes(len));
 
                 (len, Some(charge))
             }
@@ -188,11 +212,14 @@ impl Reader {
         };
         let fd_sets = match fds.len() {
             0 => VecDeque::new(),
-            num_fds => VecDeque::from([user.charge_taken_over(&user, Resources::fds(num_fds))]),
+            num_fds => {
+                VecDeque::from([user.charge_taken_over(user.uid(), Resources::fds(num_fds))])
+            }
         };
 
         Self {
             socket,
+            outgoing: Rc::new(RefCell::new(outgoing)),
             user,
             sender: None,
             start: 0,
@@ -295,7 +322,7 @@ impl Reader {
     /// It doesn't wait, and it is false where the socket can't be asked.
     #[cfg(target_os = "linux")]
     pub fn is_closed(&self) -> bool {
-        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::fd::AsRawFd;
 
         let mut fd = libc::pollfd {
             fd: self.socket.as_fd().as_raw_fd(),
@@ -545,9 +572,12 @@ impl Reader {
 
     /// Charge `amounts` to the client's user, for what the bus keeps of what the client sent.
     ///
-    /// It fails with [`io::ErrorKind::QuotaExceeded`] if the bus would then keep more for the user
-    /// than it may.
+    /// This first writes what is left for the client, as far as the client's socket takes it at
+    /// once. It fails with [`io::ErrorKind::QuotaExceeded`] if the bus would still keep more for
+    /// the user than it may.
     fn charge(&self, amounts: Resources) -> io::Result<Charge> {
+        self.write_outgoing();
+
         self.user.charge(&self.user, amounts).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::QuotaExceeded,
@@ -557,6 +587,25 @@ impl Reader {
                 ),
             )
         })
+    }
+
+    /// Write what is left to write to the client, as far as the client's socket takes it at once.
+    ///
+    /// If the write fails, the bus disconnects the client. If Linux refuses to pass the file
+    /// descriptors of a message, that message stays in the queue. The bus drops it later.
+    fn write_outgoing(&self) {
+        let mut outgoing = self.outgoing.borrow_mut();
+        match outgoing.write(self.socket.as_fd()) {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || refuses_fds(&e) => (),
+            Err(e) => {
+                debug!(
+                    "Disconnecting a client of the user {}, as a write to it failed: {e}",
+                    self.user.uid()
+                );
+                outgoing.disconnect(&self.socket);
+            }
+        }
     }
 
     /// Move the bytes in the buffer to its start.

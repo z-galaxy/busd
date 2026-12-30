@@ -96,10 +96,7 @@ use anyhow::{bail, Context, Result};
 use zoter::{Passed, Restored, Save, Store};
 
 use super::{handover::State, Bus, ClientHandover, Handover};
-use crate::{
-    connection, debug, error, info, peer::SEND_TIMEOUT, policy::Policy, runtime, user::Resources,
-    warn,
-};
+use crate::{connection, debug, error, info, policy::Policy, runtime, user::Resources, warn};
 
 impl Bus {
     /// Create a bus that systemd runs, out of the FDs that systemd passed, `passed`, and the store
@@ -257,14 +254,7 @@ impl Bus {
         };
         let clients = handover.clients.len();
         let fallback = activation.try_clone()?;
-        let taking_over = Self::take_over(
-            handover,
-            Some(activation),
-            SEND_TIMEOUT,
-            policy,
-            max_per_user,
-        );
-        match taking_over.await {
+        match Self::take_over(handover, Some(activation), policy, max_per_user).await {
             Ok(bus) => {
                 info!("Took {clients} clients over from the previous instance of the bus.");
 
