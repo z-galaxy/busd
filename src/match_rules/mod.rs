@@ -4,7 +4,7 @@ use std::collections::{hash_map::Entry, HashMap};
 
 use zbus::{
     fdo::{Error, Result},
-    MatchRule, OwnedMatchRule,
+    OwnedMatchRule,
 };
 
 use crate::{
@@ -161,11 +161,8 @@ fn parse(rule: &str) -> Result<OwnedMatchRule> {
         )));
     }
 
-    let rule = MatchRule::try_from(rule).map_err(|e| Error::MatchRuleInvalid(e.to_string()))?;
-
-    // The parsed rule has room for many more arguments than it has, which takes 4 KiB. A copy of it
-    // has room for its own arguments alone.
-    Ok(rule.to_owned().into())
+    rule.parse()
+        .map_err(|e: zbus::Error| Error::MatchRuleInvalid(e.to_string()))
 }
 
 /// How many bytes long a rule can be. The reference implementation of D-Bus and dbus-broker have

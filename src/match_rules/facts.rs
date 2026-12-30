@@ -68,7 +68,7 @@ impl<'m> Facts<'m> {
                 .iter()
                 .all(|(n, value)| self.argument(*n) == Argument::String(value.as_bytes()))
             && rule
-                .arg_paths()
+                .path_args()
                 .iter()
                 .all(|(n, path)| self.argument(*n).is_path_along(path))
     }

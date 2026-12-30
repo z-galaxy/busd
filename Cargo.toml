@@ -62,7 +62,7 @@ self_named_module_files = "warn"
 # `core` and `core-p2p` features alone, without zbus's connections. `core-p2p` is for the GUID that
 # the bus generates for its end of each client's connection, where the bus is the server. It is also
 # for the credentials that the bus looks up from each client's socket.
-zbus = { version = "6.7.0", features = ["core", "core-p2p"], default-features = false }
+zbus = { version = "6.12.0", features = ["core", "core-p2p"], default-features = false }
 clap = { version = "4.5.4", features = [
     "derive",
     "std",
@@ -124,7 +124,7 @@ busd = { path = ".", default-features = false, features = ["testing"] }
 # serve their own interfaces on its clients, none of which the binary itself needs. The
 # benchmarks send byte arrays with `serde_bytes`, which (de)serializes them whole rather than byte
 # by byte.
-zbus = { version = "6.7.0", features = [
+zbus = { version = "6.12.0", features = [
     "default-rt",
     "p2p",
     "proxy",
@@ -157,11 +157,11 @@ version = "0.3.0"
 default-features = false
 features = ["testing"]
 
-# The next release of zbus adds API that busd needs: whether a message has header fields that zbus
-# doesn't know. Until it is out, busd builds on a commit of zbus.
+# The next release of zbus checks the length of a name before it parses the name. Until it is out,
+# busd builds on a commit of zbus.
 [patch.crates-io.zbus]
 git = "https://github.com/z-galaxy/zbus"
-rev = "9f53475f54790380e97bb433f397985d4784a4b8"
+rev = "bb179ee6e6404c1d49f92b041ab60e276c8adcf6"
 
 [profile.release]
 lto = "fat"

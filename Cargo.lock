@@ -90,7 +90,7 @@ dependencies = [
  "winnow",
  "zbus",
  "zbus_xml",
- "zocket 0.3.0",
+ "zocket",
  "zoter",
  "zruntime",
 ]
@@ -1225,8 +1225,8 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.9.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=9f53475f54790380e97bb433f397985d4784a4b8#9f53475f54790380e97bb433f397985d4784a4b8"
+version = "6.12.0"
+source = "git+https://github.com/z-galaxy/zbus?rev=bb179ee6e6404c1d49f92b041ab60e276c8adcf6#bb179ee6e6404c1d49f92b041ab60e276c8adcf6"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -1247,15 +1247,15 @@ dependencies = [
  "zbus_macros",
  "zbus_utils",
  "zcheapstr",
- "zocket 0.2.2",
+ "zocket",
  "zoter",
  "zruntime",
 ]
 
 [[package]]
 name = "zbus_macros"
-version = "6.9.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=9f53475f54790380e97bb433f397985d4784a4b8#9f53475f54790380e97bb433f397985d4784a4b8"
+version = "6.12.0"
+source = "git+https://github.com/z-galaxy/zbus?rev=bb179ee6e6404c1d49f92b041ab60e276c8adcf6#bb179ee6e6404c1d49f92b041ab60e276c8adcf6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1265,8 +1265,8 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.0"
-source = "git+https://github.com/z-galaxy/zbus?rev=9f53475f54790380e97bb433f397985d4784a4b8#9f53475f54790380e97bb433f397985d4784a4b8"
+version = "6.3.0"
+source = "git+https://github.com/z-galaxy/zbus?rev=bb179ee6e6404c1d49f92b041ab60e276c8adcf6#bb179ee6e6404c1d49f92b041ab60e276c8adcf6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1322,16 +1322,6 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "zocket"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
@@ -1348,7 +1338,7 @@ checksum = "b726c9307cab4f40398255f35c4fcab7388ab2a842a1833cef0c33d25c7e35b8"
 dependencies = [
  "libc",
  "tracing",
- "zocket 0.3.0",
+ "zocket",
 ]
 
 [[package]]
@@ -1363,5 +1353,5 @@ dependencies = [
  "libc",
  "tracing",
  "windows-sys 0.101.0",
- "zocket 0.3.0",
+ "zocket",
 ]
