@@ -353,6 +353,11 @@ fn error(header: &Header<'_>, error: &Error) -> zbus::Result<Message> {
 const NOT_PRIVILEGED: &str =
     "The caller does not have the necessary privileged to call this method";
 
+/// The error of a call that would have the bus keep more for the user of its caller than it may.
+pub(crate) fn quota_exceeded() -> Error {
+    Error::LimitsExceeded(QUOTA_EXCEEDED.to_string())
+}
+
 /// The error with which a call fails when the bus fails to build or send its answer.
 fn failed(e: zbus::Error) -> Error {
     Error::Failed(e.to_string())
@@ -362,6 +367,10 @@ fn failed(e: zbus::Error) -> Error {
 fn unknown_method(member: &MemberName<'_>) -> Error {
     Error::UnknownMethod(format!("Unknown method '{member}'"))
 }
+
+/// The message that dbus-broker uses if a sender exceeds its own quota, or its share of another
+/// user's quota.
+pub(crate) const QUOTA_EXCEEDED: &str = "Sending user's quota exceeded";
 
 /// The name of the bus, and of its interface.
 pub const BUS_NAME: &str = "org.freedesktop.DBus";

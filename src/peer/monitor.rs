@@ -1,6 +1,6 @@
 use zbus::names::BusName;
 
-use crate::name_registry::NameRegistry;
+use crate::{match_rules::Facts, name_registry::NameRegistry};
 
 use super::Client;
 
@@ -20,22 +20,11 @@ impl Monitor {
         &self.client
     }
 
-    /// Whether the monitor gets `msg`. A monitor without match rules gets every message. Otherwise
-    /// it gets the messages that one of its rules matches, and the messages for the monitor itself.
-    ///
-    /// # Panics
-    ///
-    /// Same as [`MatchRules::matches`].
-    ///
-    /// [`MatchRules::matches`]: crate::match_rules::MatchRules::matches
-    pub fn interested(&self, msg: &zbus::Message, name_registry: &NameRegistry) -> bool {
-        let match_rules = self.client.match_rules();
-        if match_rules.is_empty()
-            || msg.header().destination() == Some(&BusName::from(self.client.unique_name()))
-        {
-            return true;
-        }
-        match_rules.matches(msg, name_registry)
+    /// Whether the monitor gets the message of `facts`. It gets the messages that one of its match
+    /// rules matches, and the messages for the monitor itself.
+    pub fn interested(&self, facts: &Facts<'_>, name_registry: &NameRegistry) -> bool {
+        facts.header().destination() == Some(&BusName::from(self.client.unique_name()))
+            || self.client.match_rules().matches(facts, name_registry)
     }
 
     /// The monitor, as a client of the bus, as a mutable reference.

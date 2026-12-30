@@ -123,7 +123,8 @@ argument parsing via clap). Key modules:
   objects the bus keeps for the clients of each user, up to a maximum of each, and on behalf of
   which users.
 - **`name_registry/`** — ownership of well-known bus names.
-- **`match_rules.rs`** — match-rule parsing and signal delivery.
+- **`match_rules/`** — the match rules of the clients (`mod.rs`), and what they look at in a message
+  (`facts.rs`). The bus reads that once for all rules.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one
   at a time, out of a queue that the peers' tasks fill (`mod.rs`). The bus forwards its replies
   and signals as it forwards a peer's messages. It serves `org.freedesktop.DBus` (`dbus.rs`),

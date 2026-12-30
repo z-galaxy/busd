@@ -243,7 +243,7 @@ impl State {
 ///
 /// A bus of this version answers the calls to it that it took before it hands over, so nothing is
 /// on its way to or from the bus at that point.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 #[cfg(test)]
 mod tests {
@@ -253,25 +253,22 @@ mod tests {
     };
 
     use super::*;
-    use crate::match_rules::MatchRules;
 
     #[test]
     fn state() {
         let name = |id: u32| OwnedUniqueName::try_from(format!(":busd.{id}")).unwrap();
-        let mut match_rules = MatchRules::default();
         let rule = OwnedMatchRule::try_from("type='signal',sender='org.zbus.Test'").unwrap();
-        match_rules.add(rule);
         let state = State {
             guid: zbus::Guid::generate().into(),
             last_id: 3,
             peers: vec![PeerState {
                 id: 1,
                 greeted: true,
-                match_rules,
+                match_rules: vec![(rule, 1)],
             }],
             monitors: vec![MonitorState {
                 id: 3,
-                match_rules: MatchRules::default(),
+                match_rules: Vec::new(),
             }],
             names: vec![NameState {
                 name: OwnedWellKnownName::try_from("org.zbus.Test").unwrap(),
@@ -312,16 +309,16 @@ mod tests {
         assert_eq!(format!("{decoded:?}"), format!("{state:?}"));
     }
 
-    /// A bus doesn't take over from a state of version 3, the version before this one, as a bus
+    /// A bus doesn't take over from a state of version 4, the version before this one, as a bus
     /// takes over from no other version.
     #[test]
-    fn state_of_version_3_is_refused() {
+    fn state_of_version_4_is_refused() {
         let mut encoded = pinned_state().encode().unwrap();
-        encoded[..4].copy_from_slice(&3u32.to_le_bytes());
+        encoded[..4].copy_from_slice(&4u32.to_le_bytes());
 
         let error = State::decode(&encoded).unwrap_err();
 
-        assert!(error.to_string().contains("version 3"), "{error}");
+        assert!(error.to_string().contains("version 4"), "{error}");
     }
 
     /// A bus doesn't take over from a state that it can't decode, rather than panic: garbage, the
@@ -354,13 +351,7 @@ mod tests {
     /// The state that `encoding_of_the_state_is_pinned` encodes.
     fn pinned_state() -> State {
         let name = |id: u32| OwnedUniqueName::try_from(format!(":busd.{id}")).unwrap();
-        // At most one rule per peer, because a peer's rules are in no particular order.
-        let rules = |rule: &str| {
-            let mut rules = MatchRules::default();
-            rules.add(OwnedMatchRule::try_from(rule).unwrap());
-
-            rules
-        };
+        let rules = |rule: &str, times| vec![(OwnedMatchRule::try_from(rule).unwrap(), times)];
 
         State {
             guid: zbus::Guid::from_static_str("0123456789abcdef0123456789abcdef")
@@ -371,17 +362,17 @@ mod tests {
                 PeerState {
                     id: 1,
                     greeted: true,
-                    match_rules: rules("type='signal',sender='org.zbus.Test'"),
+                    match_rules: rules("type='signal',sender='org.zbus.Test'", 2),
                 },
                 PeerState {
                     id: 2,
                     greeted: false,
-                    match_rules: MatchRules::default(),
+                    match_rules: Vec::new(),
                 },
             ],
             monitors: vec![MonitorState {
                 id: 3,
-                match_rules: rules("type='method_call'"),
+                match_rules: rules("type='method_call'", 1),
             }],
             names: vec![NameState {
                 name: OwnedWellKnownName::try_from("org.zbus.Test").unwrap(),
@@ -397,13 +388,13 @@ mod tests {
 
     /// The state of [`pinned_state`], encoded by this version, in hexadecimal.
     const ENCODED: &str = concat!(
-        "04000000000000002000000030313233343536373839616263646566303132333435363738396162",
-        "63646566000000000300000000000000500000000000000001000000000000000100000029000000",
+        "05000000000000002000000030313233343536373839616263646566303132333435363738396162",
+        "63646566000000000300000000000000580000000000000001000000000000000100000038000000",
         "24000000747970653d277369676e616c272c73656e6465723d276f72672e7a6275732e5465737427",
-        "00000000000000000200000000000000000000000000000023000000000000000300000000000000",
-        "1700000012000000747970653d276d6574686f645f63616c6c270000440000000d0000006f72672e",
-        "7a6275732e546573740000002c000000070000003a627573642e3100000000000100000000000000",
-        "070000003a627573642e320001000000000000001400000002000000000000000100000000000000",
-        "07000000",
+        "00000000000000000200000000000000020000000000000000000000000000003000000000000000",
+        "0300000000000000200000000000000012000000747970653d276d6574686f645f63616c6c270000",
+        "010000000000000044000000000000000d0000006f72672e7a6275732e546573740000002c000000",
+        "070000003a627573642e3100000000000100000000000000070000003a627573642e320001000000",
+        "00000000140000000200000000000000010000000000000007000000",
     );
 }

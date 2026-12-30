@@ -28,7 +28,7 @@ fn broadcast_signals() {
 
 #[instrument]
 async fn broadcast_signals_(address: &str) -> anyhow::Result<()> {
-    // A monitor of signals alone, which has a match rule, unlike a monitor of every message.
+    // A monitor of signals alone.
     let monitor = connection::Builder::address(address).build().await?;
     let mut monitored = MessageStream::from(&monitor);
     let signals = MatchRule::builder()

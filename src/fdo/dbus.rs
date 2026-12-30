@@ -6,7 +6,7 @@ use zbus::{
     fdo::{ConnectionCredentials, Error, RequestNameFlags, Result, StartServiceReply},
     message::{self, Header},
     names::{BusName, MemberName, OwnedBusName, OwnedUniqueName, UniqueName, WellKnownName},
-    Message, OwnedMatchRule,
+    Message,
 };
 
 use super::{args, failed, unknown_method, Answer, Driver, BUS_NAME, MONITORING, PATH, STATS};
@@ -38,14 +38,14 @@ impl Driver {
                 Answer::reply(header, &owner)
             }
             "AddMatch" => {
-                let rule: OwnedMatchRule = args(&body)?;
-                peers.routing_mut().add_match_rule(sender, rule)?;
+                peers.routing_mut().add_match_rule(sender, args(&body)?)?;
 
                 Answer::reply(header, &())
             }
             "RemoveMatch" => {
-                let rule: OwnedMatchRule = args(&body)?;
-                peers.routing_mut().remove_match_rule(sender, rule)?;
+                peers
+                    .routing_mut()
+                    .remove_match_rule(sender, args(&body)?)?;
 
                 Answer::reply(header, &())
             }

@@ -402,7 +402,11 @@ async fn get_all_match_rules_(address: String) -> anyhow::Result<()> {
     ]);
     ensure!(listed == expected, "unexpected rules: {listed:?}");
 
-    // Each connection has its own rules, and one that is removed is listed no more.
+    // Each connection has its own rules. One that a connection added twice is listed until it is
+    // removed twice.
+    a_dbus.remove_match_rule(plain.clone()).await?;
+    let listed = all_match_rules(&a_stats).await?;
+    ensure!(listed == expected, "unexpected rules: {listed:?}");
     b_dbus.add_match_rule(plain.clone()).await?;
     a_dbus.remove_match_rule(plain.clone()).await?;
     let listed = all_match_rules(&a_stats).await?;
