@@ -24,8 +24,7 @@ use zocket::Socket;
 use {
     futures_util::FutureExt,
     std::{
-        env, fs,
-        process::Command,
+        fs,
         sync::{
             atomic::{AtomicBool, Ordering},
             mpsc, Arc,
@@ -34,6 +33,8 @@ use {
 };
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::testing::{drop_privileges, in_own_process, FdsRefused};
 use crate::{
     testing::{unread, within},
     user::{Resource, Users},
@@ -926,6 +927,7 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
     ) {
         return;
     }
+    drop_privileges();
     crate::testing::block_on(async {
         let (bus, client) = pair();
         let connection = connection(bus);
@@ -934,7 +936,10 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
         let with_fds = signal_with_fds(&[&theirs]);
         let msgs = [signal(10, 1), with_fds.clone(), signal(10, 2)];
 
-        with_fds_refused(|| send(&connection, &msgs));
+        {
+            let _refused = FdsRefused::new();
+            send(&connection, &msgs);
+        }
         for msg in [&msgs[0], &msgs[2]] {
             assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
         }
@@ -2788,32 +2793,6 @@ pub(super) fn assert_read_end_closed(write_end: &io::PipeWriter) {
     );
 }
 
-/// Whether `test`, a test of `module`, runs in this process on its own.
-///
-/// A test that changes what the whole process may do, such as how many file descriptors it may
-/// have open, can't run among the threads of the other tests. In the test's own process, which
-/// runs that test alone, this is true, and the test goes on. Anywhere else, this runs the test in
-/// its own process and checks that it passed, and the test is done.
-#[cfg(target_os = "linux")]
-pub(super) fn in_own_process(module: &str, test: &str) -> bool {
-    if env::var_os(OWN_PROCESS).is_some() {
-        return true;
-    }
-    // A test goes by its path in the crate, which leaves the name of the crate out.
-    let (_, module) = module.split_once("::").expect("the module is in the crate");
-    let test = format!("{module}::{test}");
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", &test])
-        .env(OWN_PROCESS, "1")
-        .output()
-        .unwrap();
-    // A process that finds no test of that name succeeds all the same.
-    let passed = String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok"));
-    assert!(output.status.success() && passed, "{output:?}");
-
-    false
-}
-
 /// What `f` gives, called while the process has as many file descriptors open as it may, so that
 /// opening or duplicating an FD in `f` fails.
 #[cfg(target_os = "linux")]
@@ -2839,43 +2818,3 @@ where
 
     given
 }
-
-/// What `f` gives, called while Linux refuses to pass any more file descriptors for the process.
-///
-/// Linux limits how many file descriptors a user may have on their way, but for a process with
-/// certain capabilities. So this process goes on without the privileges of root, if it has them.
-#[cfg(target_os = "linux")]
-fn with_fds_refused<F, T>(f: F) -> T
-where
-    F: FnOnce() -> T,
-{
-    if crate::process::geteuid() == 0 {
-        // SAFETY: The call has no preconditions.
-        let ret = unsafe { libc::setuid(NOBODY) };
-        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
-    }
-    // These FDs are on their way for as long as nobody reads them.
-    let (sender, _receiver) = net::UnixStream::pair().unwrap();
-    let stderr = io::stderr();
-    send_raw(&sender, b"!", &[stderr.as_fd(); 200]);
-
-    // The limit is that of the files that the process may have open.
-    let limit = crate::process::fd_limit().unwrap();
-    let below = libc::rlimit {
-        rlim_cur: 100,
-        ..limit
-    };
-    crate::process::set_fd_limit(&below).unwrap();
-    let given = f();
-    crate::process::set_fd_limit(&limit).unwrap();
-
-    given
-}
-
-/// The uid of a user without privileges on Linux.
-#[cfg(target_os = "linux")]
-const NOBODY: u32 = 65534;
-
-/// The environment variable that tells a test that it runs in its own process.
-#[cfg(target_os = "linux")]
-const OWN_PROCESS: &str = "BUSD_TEST_OWN_PROCESS";

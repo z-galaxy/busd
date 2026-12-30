@@ -27,6 +27,8 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{collections::HashSet, fs, ptr};
+#[cfg(all(test, target_os = "linux"))]
+use std::{env, process::Command};
 
 use anyhow::ensure;
 use futures_util::future::{join, select, Either};
@@ -535,6 +537,92 @@ pub fn limit_spare_fds(child: &Child, num_spare: usize) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether `test`, a test of `module`, runs in this process on its own.
+///
+/// A test that changes what the whole process may do, such as how many file descriptors it may
+/// have open, can't run among the threads of the other tests. In the test's own process, which
+/// runs that test alone, this is true, and the test goes on. Anywhere else, this runs the test in
+/// its own process and checks that it passed, and the test is done.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn in_own_process(module: &str, test: &str) -> bool {
+    if env::var_os(OWN_PROCESS).is_some() {
+        return true;
+    }
+    // A test goes by its path in the crate, which leaves the name of the crate out.
+    let (_, module) = module.split_once("::").expect("the module is in the crate");
+    let test = format!("{module}::{test}");
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", &test])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .unwrap();
+    // A process that finds no test of that name succeeds all the same.
+    let passed = String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok"));
+    assert!(output.status.success() && passed, "{output:?}");
+
+    false
+}
+
+/// The environment variable that tells a test that it runs in its own process.
+#[cfg(all(test, target_os = "linux"))]
+const OWN_PROCESS: &str = "BUSD_TEST_OWN_PROCESS";
+
+/// Have the process go on as a user without privileges, if it runs as root.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn drop_privileges() {
+    if crate::process::geteuid() == 0 {
+        // SAFETY: The call has no preconditions.
+        let ret = unsafe { libc::setuid(NOBODY) };
+        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+    }
+}
+
+/// The uid of a user without privileges on Linux.
+#[cfg(all(test, target_os = "linux"))]
+const NOBODY: u32 = 65534;
+
+/// Linux refuses to pass any more file descriptors for the process while this lives.
+///
+/// Linux limits how many file descriptors a user may have on their way, but for a process with
+/// certain capabilities. So a test that runs as root has to call [`drop_privileges`] first.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct FdsRefused {
+    /// The limit of open file descriptors that the process had before.
+    limit: libc::rlimit,
+    /// A socket that nobody reads, with more file descriptors on their way than Linux allows now.
+    _socket: (UnixStream, UnixStream),
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl FdsRefused {
+    pub(crate) fn new() -> Self {
+        let socket = UnixStream::pair().unwrap();
+        let stderr = io::stderr();
+        let fds = [stderr.as_fd(); 200];
+        let msg = zocket::Message::new(b"!").with_fds(&fds);
+        zocket::Socket::new(&socket.0).send(&msg).unwrap();
+        // The limit is that of the files that the process may have open.
+        let limit = crate::process::fd_limit().unwrap();
+        let below = libc::rlimit {
+            rlim_cur: 100,
+            ..limit
+        };
+        crate::process::set_fd_limit(&below).unwrap();
+
+        Self {
+            limit,
+            _socket: socket,
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for FdsRefused {
+    fn drop(&mut self) {
+        crate::process::set_fd_limit(&self.limit).unwrap();
+    }
 }
 
 /// Note the bus of `peers` for [`block_on`] to wait for, if `block_on` runs on this thread.

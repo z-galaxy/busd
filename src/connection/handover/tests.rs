@@ -19,15 +19,15 @@ use crate::{
         read::{fds_dropped_error, Unread},
         tests::{
             assert_read_end_closed, at_the_fd_limit, concat, fd_pair, fill, halves, halves_of,
-            in_own_process, is_io_error, long_signal_with_fds, name, next, pair, poll_once,
-            read_exact, read_fill, read_to_end, reader_of, recv_exact, send, send_raw, signal,
-            signal_with_fds, uid, user, write_all,
+            is_io_error, long_signal_with_fds, name, next, pair, poll_once, read_exact, read_fill,
+            read_to_end, reader_of, recv_exact, send, send_raw, signal, signal_with_fds, uid, user,
+            write_all,
         },
         write::Chunk,
         Connection,
     },
     runtime,
-    testing::{within, WAIT},
+    testing::{in_own_process, within, WAIT},
     user::{Resources, User, Users},
 };
 
