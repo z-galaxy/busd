@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     mem,
 };
 use zbus::{
@@ -16,7 +16,11 @@ use crate::{
 
 #[derive(Debug)]
 pub struct NameRegistry {
-    names: HashMap<OwnedWellKnownName, NameEntry>,
+    /// The names that have an owner.
+    ///
+    /// A B-tree frees memory as names go, and never moves all of its entries at once. A
+    /// [`HashMap`] keeps its memory, and moves all of its entries to grow.
+    names: BTreeMap<OwnedWellKnownName, NameEntry>,
     /// The current and peak name counts of each owner, kept up to date as names change owners, so
     /// that neither takes a pass over the names. An entry stays after its owner released its last
     /// name, to preserve the peak: `release_all` removes it, when the peer disconnects or becomes
@@ -41,7 +45,7 @@ impl Default for NameRegistry {
         let name = WellKnownName::from_static_str_unchecked(fdo::BUS_NAME).into();
 
         Self {
-            names: HashMap::new(),
+            names: BTreeMap::new(),
             owned: HashMap::new(),
             names_of: HashMap::from([(bus, BTreeSet::from([name]))]),
             peak_names: 0,
@@ -358,7 +362,7 @@ impl NameRegistry {
         self.names.get(name.as_str()).map(|e| &e.owner.unique_name)
     }
 
-    pub fn all_names(&self) -> &HashMap<OwnedWellKnownName, NameEntry> {
+    pub fn all_names(&self) -> &BTreeMap<OwnedWellKnownName, NameEntry> {
         &self.names
     }
 
