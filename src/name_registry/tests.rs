@@ -326,6 +326,29 @@ fn asking_not_to_queue_leaves_the_queue() {
     assert_eq!(changed.unwrap().new_owner.unwrap(), ":busd.3");
 }
 
+/// The clients that left the queue for a name take up no room any more, however many they were.
+#[test]
+fn queue_gives_its_room_back() {
+    let mut registry = NameRegistry::default();
+    let clients: Vec<_> = (0..1000).map(|i| format!(":busd.{i}")).collect();
+    for client in &clients {
+        let flags = RequestNameFlags::empty();
+        request(&mut registry, "org.busd.One", client, flags);
+    }
+
+    // The first half own the name, one after the other. Most of the others leave the queue.
+    for client in clients[..500].iter().chain(&clients[510..750]) {
+        release(&mut registry, "org.busd.One", client);
+    }
+    for client in &clients[750..] {
+        let unqueued = RequestNameFlags::DO_NOT_QUEUE;
+        request(&mut registry, "org.busd.One", client, unqueued);
+    }
+    assert_eq!(queue(&registry, "org.busd.One"), clients[501..510]);
+    let capacity = registry.names["org.busd.One"].waiting_list.capacity();
+    assert!(capacity < 100, "{capacity}");
+}
+
 /// The registry tells how many names an owner has and the most that it had. Releasing a name
 /// keeps the peak, and `release_all`, as for a peer that disconnects, resets both.
 #[test]

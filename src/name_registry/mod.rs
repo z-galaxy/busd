@@ -10,7 +10,7 @@ use zbus::{
 };
 
 use crate::{
-    fdo,
+    capacity, fdo,
     user::{Charge, Resources, User},
 };
 
@@ -63,6 +63,19 @@ impl NameEntry {
 
     pub fn waiting_list(&self) -> impl Iterator<Item = &NameOwner> {
         self.waiting_list.iter()
+    }
+
+    /// Take the client at `index` in the queue for the name out of the queue.
+    ///
+    /// The queue gives the room back that it no longer needs.
+    fn take_waiting(&mut self, index: usize) -> Option<NameOwner> {
+        let client = self.waiting_list.remove(index)?;
+        let capacity = capacity::shrunk(self.waiting_list.capacity(), self.waiting_list.len());
+        if let Some(capacity) = capacity {
+            self.waiting_list.shrink_to(capacity);
+        }
+
+        Some(client)
     }
 }
 
@@ -197,7 +210,7 @@ impl NameRegistry {
         if flags.contains(RequestNameFlags::REPLACE_EXISTING) && entry.owner.allow_replacement {
             // The peer has the name from now on, so it queues for it no more: left in the queue, it
             // would get the name again later, even once it is gone.
-            let new_owner = match queued.and_then(|i| entry.waiting_list.remove(i)) {
+            let new_owner = match queued.and_then(|i| entry.take_waiting(i)) {
                 Some(mut queued) => {
                     queued.set_flags(flags);
 
@@ -235,7 +248,7 @@ impl NameRegistry {
         } else {
             // The peer doesn't want to wait for the name any more, if it did before.
             if let Some(i) = queued {
-                entry.waiting_list.remove(i);
+                entry.take_waiting(i);
                 self.remove_name_of(&unique_name, &name);
             }
 
@@ -252,7 +265,7 @@ impl NameRegistry {
             Some(entry) => {
                 if *entry.owner.unique_name == owner {
                     let owner = entry.owner.unique_name.clone();
-                    let new_owner_name = match entry.waiting_list.pop_front() {
+                    let new_owner_name = match entry.take_waiting(0) {
                         Some(next) => {
                             entry.owner = next;
 
@@ -284,7 +297,7 @@ impl NameRegistry {
                 } else {
                     for (i, waiting) in entry.waiting_list.iter().enumerate() {
                         if *waiting.unique_name == owner {
-                            entry.waiting_list.remove(i);
+                            entry.take_waiting(i);
                             self.remove_name_of(&owner, &name);
 
                             return (ReleaseNameReply::Released, None);
