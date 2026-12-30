@@ -16,8 +16,9 @@ use futures_util::StreamExt;
 use ntest::timeout;
 use tracing::instrument;
 use zbus::{
-    fdo::{self, DBusProxy, MonitoringProxy},
+    fdo::{self, DBusProxy, MonitoringProxy, RequestNameFlags, RequestNameReply},
     message,
+    names::OwnedWellKnownName,
     wire::Fd,
     Connection, MatchRule, Message, MessageStream,
 };
@@ -159,6 +160,23 @@ fn monitor_of_every_message() {
             monitor_of_every_message_(bus, rules)
         }));
     }
+}
+
+/// The bus refuses names beyond the objects that it may keep for the user of the client, whether
+/// the client would own them or queue for them. It takes another one once a client of that user
+/// releases one.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn names() {
+    init_tracing();
+
+    // Two are the clients, so the bus may keep two names.
+    let max = Resources {
+        num_objects: 4,
+        ..Resources::MAX_PER_USER
+    };
+    busd::testing::block_on(with_max_per_user(max, names_));
 }
 
 async fn connections_(bus: TestBus) -> anyhow::Result<()> {
@@ -428,6 +446,43 @@ async fn monitor_of_every_message_(bus: TestBus, rules: &[MatchRule<'_>]) -> any
         matches!(added, Err(fdo::Error::LimitsExceeded(_))),
         "with a monitor of {rules:?}, another client got {added:?}"
     );
+
+    Ok(())
+}
+
+async fn names_(bus: TestBus) -> anyhow::Result<()> {
+    let first = DBusProxy::new(&bus.connect().await?).await?;
+    let second = DBusProxy::new(&bus.connect().await?).await?;
+    let [a, b] = ["A", "B"].map(|name| {
+        let name = format!("{INTERFACE}.{name}");
+
+        OwnedWellKnownName::try_from(name).unwrap().into_inner()
+    });
+    let flags = RequestNameFlags::empty();
+    let reply = first.request_name(a.clone(), flags).await?;
+    ensure!(
+        reply == RequestNameReply::PrimaryOwner,
+        "the first client got {reply:?}"
+    );
+    let reply = second.request_name(a.clone(), flags).await?;
+    ensure!(
+        reply == RequestNameReply::InQueue,
+        "the second client got {reply:?}"
+    );
+
+    let refused = second.request_name(b.clone(), flags).await;
+    ensure!(
+        matches!(refused, Err(fdo::Error::LimitsExceeded(_))),
+        "the second client got {refused:?}"
+    );
+    let other = bus.connect_as(1_000_001, uid(1)).await?;
+    DBusProxy::new(&other)
+        .await?
+        .request_name(a.clone(), flags)
+        .await?;
+
+    first.release_name(a).await?;
+    first.request_name(b, flags).await?;
 
     Ok(())
 }

@@ -18,12 +18,14 @@ use crate::warn;
 /// - each message that is left to write to the client, and on Linux, the file descriptors that the
 ///   client has yet to read, to the same user: see [`Connection::queue`];
 /// - each match rule of the client, to the same user: see [`MatchRules`];
+/// - each name that the client owns or queues for, to the same user: see [`NameOwner`];
 /// - each call that waits for its reply, as an object of the user of the callee.
 ///
 /// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
 /// [`Reader`]: crate::connection::Reader
 /// [`Connection::queue`]: crate::connection::Connection::queue
 /// [`MatchRules`]: crate::match_rules::MatchRules
+/// [`NameOwner`]: crate::name_registry::NameOwner
 ///
 /// A handle: cheap to clone, and all clones refer to the same users.
 #[derive(Clone, Debug)]
@@ -308,7 +310,8 @@ pub enum Resource {
     Fds,
     /// The match rules of the clients.
     MatchRules,
-    /// The connections, and the calls that wait for replies.
+    /// The connections, the names that clients own or queue for, and the calls that wait for
+    /// replies.
     Objects,
 }
 

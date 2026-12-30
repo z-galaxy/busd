@@ -224,10 +224,11 @@ impl Peers {
                     "Request to own name refused by policy".to_string(),
                 ));
             }
+            let user = peer.user().clone();
 
             routing
                 .names_mut()
-                .request_name(name, sender.clone(), flags)
+                .request_name(name, sender.clone(), flags, &user)?
         };
 
         Ok(Answer {

@@ -1,15 +1,18 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    iter,
+    mem,
 };
 use zbus::{
-    fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
+    fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply, Result},
     names::{
         BusName, OwnedBusName, OwnedUniqueName, OwnedWellKnownName, UniqueName, WellKnownName,
     },
 };
 
-use crate::fdo;
+use crate::{
+    fdo,
+    user::{Charge, Resources, User},
+};
 
 #[derive(Debug)]
 pub struct NameRegistry {
@@ -47,7 +50,7 @@ impl Default for NameRegistry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct NameEntry {
     owner: NameOwner,
     waiting_list: VecDeque<NameOwner>,
@@ -63,32 +66,58 @@ impl NameEntry {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A client that owns a name, or that queues for it.
+#[derive(Debug)]
 pub struct NameOwner {
     unique_name: OwnedUniqueName,
     allow_replacement: bool,
     do_not_queue: bool,
+    /// The charge for this. It counts for as long as the client owns or queues for the name.
+    _charge: Charge,
 }
 
 impl NameOwner {
-    /// An owner of a name, or one that queues for it, which lets another take the name over from
-    /// it if `allow_replacement`, and doesn't queue for the name once that happens if
-    /// `do_not_queue`.
-    pub fn new(unique_name: OwnedUniqueName, allow_replacement: bool, do_not_queue: bool) -> Self {
+    /// What the bus keeps of the client `unique_name` of `user` that asks for a name with `flags`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bus keeps as much for `user` as it may.
+    fn new(unique_name: OwnedUniqueName, flags: RequestNameFlags, user: &User) -> Result<Self> {
+        let charge = user
+            .charge(user, Self::RESOURCES)
+            .ok_or_else(fdo::quota_exceeded)?;
+        let mut owner = Self {
+            unique_name,
+            allow_replacement: false,
+            do_not_queue: false,
+            _charge: charge,
+        };
+        owner.set_flags(flags);
+
+        Ok(owner)
+    }
+
+    /// What the bus keeps of the client `unique_name` of `user` that owns or queues for a name, as
+    /// another instance of the bus handed it over. It is charged to `user` whatever its quota.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn taken_over(
+        unique_name: OwnedUniqueName,
+        allow_replacement: bool,
+        do_not_queue: bool,
+        user: &User,
+    ) -> Self {
         Self {
             unique_name,
             allow_replacement,
             do_not_queue,
+            _charge: user.charge_taken_over(user.uid(), Self::RESOURCES),
         }
     }
 
-    /// An owner of a name, or one that queues for it, configured by the flags of its request.
-    pub fn with_flags(unique_name: OwnedUniqueName, flags: RequestNameFlags) -> Self {
-        Self::new(
-            unique_name,
-            flags.contains(RequestNameFlags::ALLOW_REPLACEMENT),
-            flags.contains(RequestNameFlags::DO_NOT_QUEUE),
-        )
+    /// Go by `flags`, those of the latest request of the client for the name.
+    fn set_flags(&mut self, flags: RequestNameFlags) {
+        self.allow_replacement = flags.contains(RequestNameFlags::ALLOW_REPLACEMENT);
+        self.do_not_queue = flags.contains(RequestNameFlags::DO_NOT_QUEUE);
     }
 
     pub fn unique_name(&self) -> &OwnedUniqueName {
@@ -104,6 +133,14 @@ impl NameOwner {
     pub fn do_not_queue(&self) -> bool {
         self.do_not_queue
     }
+
+    /// What the bus keeps for each name that a client owns or queues for: an object, and about as
+    /// much memory as this.
+    const RESOURCES: Resources = Resources {
+        num_bytes: 1024,
+        num_objects: 1,
+        ..Resources::NONE
+    };
 }
 
 /// The names of one owner.
@@ -116,102 +153,93 @@ pub struct Owned {
 }
 
 impl NameRegistry {
+    /// Give `name` to the client `unique_name` of `user`, or have the client queue for it, as
+    /// `flags` ask for.
+    ///
+    /// Returns the reply to the client, and the change of the owner of the name, if it changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bus keeps as much for `user` as it may. Nothing changes then.
     pub fn request_name(
         &mut self,
         name: WellKnownName<'_>,
         unique_name: UniqueName<'_>,
         flags: RequestNameFlags,
-    ) -> (RequestNameReply, Option<NameOwnerChanged>) {
-        match self.names.get_mut(&*name) {
-            Some(entry) => {
-                if entry.owner.unique_name == unique_name {
-                    // The flags of an owner are those of its last request.
-                    entry.owner.allow_replacement =
-                        flags.contains(RequestNameFlags::ALLOW_REPLACEMENT);
-                    entry.owner.do_not_queue = flags.contains(RequestNameFlags::DO_NOT_QUEUE);
+        user: &User,
+    ) -> Result<(RequestNameReply, Option<NameOwnerChanged>)> {
+        let unique_name = OwnedUniqueName::from(unique_name);
+        let Some(entry) = self.names.get_mut(name.as_str()) else {
+            let name = OwnedWellKnownName::from(name);
+            let entry = NameEntry {
+                owner: NameOwner::new(unique_name.clone(), flags, user)?,
+                waiting_list: VecDeque::new(),
+            };
+            self.names.insert(name.clone(), entry);
+            self.note_gained(&unique_name);
+            self.add_name_of(&unique_name, &name);
+            let change = NameOwnerChanged::well_known(name, None, Some(unique_name));
 
-                    (RequestNameReply::AlreadyOwner, None)
-                } else if flags.contains(RequestNameFlags::REPLACE_EXISTING)
-                    && entry.owner.allow_replacement
-                {
-                    let unique_name = OwnedUniqueName::from(unique_name.clone());
-                    let new_owner = NameOwner::with_flags(unique_name.clone(), flags);
-                    let replaced = std::mem::replace(&mut entry.owner, new_owner);
-                    let old_owner = replaced.unique_name.clone();
-                    // It has the name now, so it queues for it no more: left in the queue, it
-                    // would get the name again later, even once it is gone.
-                    entry
-                        .waiting_list
-                        .retain(|waiting| waiting.unique_name != unique_name);
-                    // The one that it took the name from is first in line to get it back, unless
-                    // it asked not to queue.
-                    if replaced.do_not_queue {
-                        self.remove_name_of(&old_owner, &name);
-                    } else {
-                        entry.waiting_list.push_front(replaced);
-                    }
-                    self.note_lost(&old_owner);
-                    self.note_gained(&unique_name);
-                    self.add_name_of(&unique_name, &name);
+            return Ok((RequestNameReply::PrimaryOwner, Some(change)));
+        };
+        if entry.owner.unique_name == unique_name {
+            entry.owner.set_flags(flags);
 
-                    (
-                        RequestNameReply::PrimaryOwner,
-                        Some(NameOwnerChanged::well_known(
-                            name.into(),
-                            Some(old_owner),
-                            Some(unique_name),
-                        )),
-                    )
-                } else if !flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
-                    let allow_replacement = flags.contains(RequestNameFlags::ALLOW_REPLACEMENT);
-                    // A peer is in the queue once, however many times it asks: a second entry
-                    // would outlast the release of the first, and get the name for a peer that
-                    // let go of it, or that is gone.
-                    let queued = entry
-                        .waiting_list
-                        .iter_mut()
-                        .find(|waiting| waiting.unique_name == unique_name);
-                    match queued {
-                        Some(queued) => queued.allow_replacement = allow_replacement,
-                        None => entry.waiting_list.push_back(NameOwner::new(
-                            OwnedUniqueName::from(unique_name.clone()),
-                            allow_replacement,
-                            false,
-                        )),
-                    }
-                    self.add_name_of(&unique_name, &name);
+            return Ok((RequestNameReply::AlreadyOwner, None));
+        }
 
-                    (RequestNameReply::InQueue, None)
-                } else {
-                    // The peer may have queued for the name before.
-                    entry
-                        .waiting_list
-                        .retain(|waiting| waiting.unique_name != unique_name);
-                    self.remove_name_of(&unique_name, &name);
+        // A peer is in the queue once, however many times it asks: a second entry would outlast the
+        // release of the first, and get the name for a peer that let go of it, or that is gone.
+        let queued = entry
+            .waiting_list
+            .iter()
+            .position(|waiting| waiting.unique_name == unique_name);
+        if flags.contains(RequestNameFlags::REPLACE_EXISTING) && entry.owner.allow_replacement {
+            // The peer has the name from now on, so it queues for it no more: left in the queue, it
+            // would get the name again later, even once it is gone.
+            let new_owner = match queued.and_then(|i| entry.waiting_list.remove(i)) {
+                Some(mut queued) => {
+                    queued.set_flags(flags);
 
-                    (RequestNameReply::Exists, None)
+                    queued
+                }
+                None => NameOwner::new(unique_name.clone(), flags, user)?,
+            };
+            let replaced = mem::replace(&mut entry.owner, new_owner);
+            let old_owner = replaced.unique_name.clone();
+            // The one that it took the name from is first in line to get it back, unless it asked
+            // not to queue.
+            if replaced.do_not_queue {
+                self.remove_name_of(&old_owner, &name);
+            } else {
+                entry.waiting_list.push_front(replaced);
+            }
+            self.note_lost(&old_owner);
+            self.note_gained(&unique_name);
+            self.add_name_of(&unique_name, &name);
+            let change =
+                NameOwnerChanged::well_known(name.into(), Some(old_owner), Some(unique_name));
+
+            Ok((RequestNameReply::PrimaryOwner, Some(change)))
+        } else if !flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
+            match queued {
+                Some(i) => entry.waiting_list[i].set_flags(flags),
+                None => {
+                    let waiting = NameOwner::new(unique_name.clone(), flags, user)?;
+                    entry.waiting_list.push_back(waiting);
                 }
             }
-            None => {
-                let unique_name = OwnedUniqueName::from(unique_name.clone());
-                let name = OwnedWellKnownName::from(name);
-                let owner = NameOwner::with_flags(unique_name.clone(), flags);
+            self.add_name_of(&unique_name, &name);
 
-                self.names.insert(
-                    name.clone(),
-                    NameEntry {
-                        owner,
-                        waiting_list: VecDeque::new(),
-                    },
-                );
-                self.note_gained(&unique_name);
-                self.add_name_of(&unique_name, &name);
-
-                (
-                    RequestNameReply::PrimaryOwner,
-                    Some(NameOwnerChanged::well_known(name, None, Some(unique_name))),
-                )
+            Ok((RequestNameReply::InQueue, None))
+        } else {
+            // The peer doesn't want to wait for the name any more, if it did before.
+            if let Some(i) = queued {
+                entry.waiting_list.remove(i);
+                self.remove_name_of(&unique_name, &name);
             }
+
+            Ok((RequestNameReply::Exists, None))
         }
     }
 
@@ -321,28 +349,33 @@ impl NameRegistry {
         &self.names
     }
 
-    /// Give `name` to `owner`, with `waiting_list` queuing for it, in that order, as another
-    /// instance of the bus had it when it handed over.
+    /// Give `name` to the first of `owners`, with the others queuing for it, in that order.
+    ///
+    /// That is how another instance of the bus had them when it handed over, but for those that
+    /// went since. If none of them are left, nobody has the name.
     pub fn insert(
         &mut self,
         name: OwnedWellKnownName,
-        owner: NameOwner,
-        waiting_list: impl IntoIterator<Item = NameOwner>,
+        owners: impl IntoIterator<Item = NameOwner>,
     ) {
+        let mut owners = owners.into_iter();
+        let Some(owner) = owners.next() else {
+            return;
+        };
         let owner_name = owner.unique_name.clone();
+        self.add_name_of(&owner_name, &name);
+        // From a `Vec`, `collect` would take over the whole allocation, even if nobody is left.
+        let mut waiting_list = VecDeque::new();
+        for waiting in owners {
+            self.add_name_of(&waiting.unique_name, &name);
+            waiting_list.push_back(waiting);
+        }
         let entry = NameEntry {
             owner,
-            waiting_list: waiting_list.into_iter().collect(),
+            waiting_list,
         };
-        let peers: Vec<_> = iter::once(&entry.owner)
-            .chain(&entry.waiting_list)
-            .map(|peer| peer.unique_name.clone())
-            .collect();
-        self.names.insert(name.clone(), entry);
+        self.names.insert(name, entry);
         self.note_gained(&owner_name);
-        for peer in &peers {
-            self.add_name_of(peer, &name);
-        }
     }
 
     /// The most names that had an owner at a time.

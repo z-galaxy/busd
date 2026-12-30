@@ -92,7 +92,7 @@ impl Bus {
     /// client that it can't keep a reply for, or a signal that the client subscribed to. It answers
     /// a call to a connection of a user beyond the maximum with a `LimitsExceeded` error. The calls
     /// of other users only get a share of the maximum: see [`User::charge`]. The same error answers
-    /// a client that asks for match rules beyond the maximum.
+    /// a client that asks for match rules or names beyond the maximum.
     ///
     /// The maximum is [`Resources::MAX_PER_USER`] unless set otherwise, or given to
     /// `Bus::take_over`, and applies to every user at once.

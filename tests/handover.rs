@@ -210,10 +210,10 @@ async fn call_to_a_missing_client(max: Resources) -> zbus::Result<Message> {
     reply
 }
 
-/// Like the instance that hands over, the next one keeps the clients, their match rules, and the
-/// calls that wait for their replies, for their users. If those are all that it may keep for their
-/// user, it takes no other match rule until a client removes one, and no other client until the
-/// call gets its reply.
+/// Like the instance that hands over, the next one keeps the clients, their names and match rules,
+/// and the calls that wait for their replies, for their users. If those are all that it may keep
+/// for their user, it takes no other match rule until a client removes one, and no other client or
+/// name until the call gets its reply.
 #[test]
 #[timeout(30000)]
 fn what_the_bus_keeps_for_users_is_handed_over() {
@@ -238,11 +238,11 @@ fn what_the_bus_keeps_for_users_is_handed_over() {
         let caller_dbus = DBusProxy::new(&caller).await.unwrap();
         service_dbus.add_match_rule(signal_rule("A")).await.unwrap();
 
-        // The two clients and the call are all of the objects that the next instance keeps for
-        // their user, the user of the tests.
+        // The two clients, the name and the call are all of the objects that the next instance
+        // keeps for their user, the user of the tests.
         let max = Resources {
             num_match_rules: 1,
-            num_objects: 3,
+            num_objects: 4,
             ..Resources::MAX_PER_USER
         };
         let handover = bus.hand_over().await;
@@ -260,6 +260,16 @@ fn what_the_bus_keeps_for_users_is_handed_over() {
         caller_dbus.add_match_rule(signal_rule("B")).await.unwrap();
         let refused = connection::Builder::address(address.as_str()).build().await;
         assert!(refused.is_err(), "the bus took another client of the user");
+        let requested = caller_dbus
+            .request_name(
+                "org.zbus.Another".try_into().unwrap(),
+                RequestNameFlags::empty(),
+            )
+            .await;
+        assert!(
+            matches!(requested, Err(fdo::Error::LimitsExceeded(_))),
+            "the client that requests a name got {requested:?}"
+        );
 
         service.reply(&ping.header(), &"Pong").await.unwrap();
         within(call).await.unwrap().unwrap();
@@ -727,15 +737,19 @@ fn names_of_missing_clients_pass_on() {
     busd::testing::block_on(async {
         let (bus, address) = start().await;
         let names = [format!("{LEAVER}0"), format!("{LEAVER}1")];
-        let mut leavers = Vec::new();
+        let leavers = [connect(&address).await, connect(&address).await];
+        for (leaver, name) in leavers.iter().zip(&names) {
+            request_name(leaver, name).await;
+        }
+        // Each of those that go queues for the name of the other one too.
+        for (leaver, name) in leavers.iter().rev().zip(&names) {
+            request_name(leaver, name).await;
+        }
         let mut heirs = Vec::new();
         for name in &names {
-            let leaver = connect(&address).await;
-            request_name(&leaver, name).await;
             let heir = connect(&address).await;
             request_name(&heir, name).await;
             let calls = MessageStream::from(&heir);
-            leavers.push(leaver);
             heirs.push((heir, calls));
         }
         let caller = connect(&address).await;
