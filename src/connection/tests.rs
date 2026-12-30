@@ -2032,7 +2032,14 @@ mod linux {
 
                 reader_of(bus)
             };
-            assert!(reader.is_closed());
+            // If another test starts a process meanwhile, that one holds a copy of the client's end
+            // until it runs its own program. The end only closes then.
+            within(async {
+                while !reader.is_closed() {
+                    yield_now().await;
+                }
+            })
+            .await;
 
             let (bus, _client) = pair();
             let reader = reader_of(bus.clone());
