@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    os::fd::{AsFd, AsRawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
 };
 
 /// How many bytes `socket` holds for the bus to read.
@@ -45,4 +45,28 @@ pub(super) fn read_urgent_data(socket: impl AsFd) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether the client at the other end of `socket` has yet to read some of what the bus wrote.
+///
+/// Only Linux tells. Elsewhere, this is never the case.
+pub(super) fn has_unread(socket: BorrowedFd<'_>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut num_bytes: libc::c_int = 0;
+        // SAFETY: The call writes one `int`, to `num_bytes`. The socket stays open for as long as
+        // the call lasts.
+        let ret = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut num_bytes) };
+
+        // The kernel counts the memory that unread writes take. That is more than 128 bytes for a
+        // write of a single byte. The kernel can still count a byte while it reports that the
+        // client read the last of them.
+        ret == 0 && num_bytes > 128
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+
+        false
+    }
 }

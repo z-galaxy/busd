@@ -14,7 +14,7 @@
 //! ```text
 //! offset  size            field
 //!      0  8               b"busd-cnx"
-//!      8  2               format version, 4
+//!      8  2               format version, 5
 //!     10  2               flags: bit 0 if the client passes file descriptors, bit 1 if the
 //!                         kernel dropped file descriptors that came in over the socket, bit 2 if
 //!                         the bus charged the client's user for the message that the unread
@@ -25,7 +25,11 @@
 //!     32  4               F, the number of file descriptors of the unread bytes
 //!     36  4               the uid of the user that the bus keeps the rest on behalf of, 0 if there
 //!                         is no rest
-//!     40  16 × W          for each whole message: its length, its number of file descriptors, the
+//!     40  4               the number of file descriptors that the bus wrote, and that the client
+//!                         may have yet to read
+//!     44  4               the uid of the user that the bus keeps those on behalf of, 0 if there
+//!                         are none
+//!     48  16 × W          for each whole message: its length, its number of file descriptors, the
 //!                         uid of the user that the bus keeps it on behalf of, and 0, 4 bytes each
 //!         U               the unread bytes, then zeros up to a multiple of 8
 //!         C + the W       the rest, then the whole messages, then zeros up to a multiple of 8,
@@ -96,6 +100,7 @@ impl fmt::Debug for Handover {
             .field("message_charged", &self.unread.message_charged)
             .field("unwritten_len", &self.unwritten_len())
             .field("unwritten_fds", &self.undelivered.fds().count())
+            .field("fds_in_flight", &self.undelivered.fds_in_flight)
             .finish()
     }
 }
@@ -133,6 +138,9 @@ impl Save for Handover {
         let kept = &self.undelivered.kept;
         let num_kept = count(kept.len())?;
         let unread_fds = count(self.unread.fds.len())?;
+        let (num_fds_in_flight, in_flight_actor) =
+            self.undelivered.fds_in_flight.unwrap_or_default();
+        let num_fds_in_flight = count(num_fds_in_flight)?;
         let table = kept
             .iter()
             .map(|(msg, actor)| {
@@ -163,6 +171,8 @@ impl Save for Handover {
         record.put(&(rest.len() as u64).to_le_bytes());
         record.put(&unread_fds.to_le_bytes());
         record.put(&rest_actor.to_le_bytes());
+        record.put(&num_fds_in_flight.to_le_bytes());
+        record.put(&in_flight_actor.to_le_bytes());
         for field in table.as_flattened() {
             record.put(&field.to_le_bytes());
         }
@@ -226,6 +236,8 @@ impl Restore for Handover {
         let (unread, rest) = (len_at(record, 16)?, len_at(record, 24)?);
         let unread_fds = count_at(record, 32)?;
         let rest_actor = uid_at(record, 36)?;
+        let num_fds_in_flight = count_at(record, 40)?;
+        let in_flight_actor = uid_at(record, 44)?;
         let table_len = kept.checked_mul(ENTRY).ok_or_else(malformed)?;
         let table: Vec<_> = bytes(record, HEADER, table_len)?
             .as_chunks()
@@ -285,6 +297,8 @@ impl Restore for Handover {
             undelivered: Undelivered {
                 rest: (!rest.is_empty()).then(|| (rest.to_vec(), rest_actor)),
                 kept,
+                fds_in_flight: (num_fds_in_flight > 0)
+                    .then_some((num_fds_in_flight, in_flight_actor)),
             },
         })
     }
@@ -390,7 +404,7 @@ fn invalid_input(reason: &'static str) -> io::Error {
 /// The bytes that start a record.
 const MAGIC: &[u8] = b"busd-cnx";
 /// Record format version. Readers reject records with a newer version.
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 /// The flag of a record of a client that passes file descriptors.
 const FD_PASSING: u16 = 1;
 /// The flag of a record of a connection whose kernel dropped file descriptors that came in over its
@@ -400,7 +414,7 @@ const FDS_DROPPED: u16 = 1 << 1;
 /// the unread bytes are the start of.
 const MESSAGE_CHARGED: u16 = 1 << 2;
 /// The length of a record's header, after which comes the table of the whole messages.
-const HEADER: usize = 40;
+const HEADER: usize = 48;
 /// The length of an entry of the table, which [`entry`] reads.
 const ENTRY: usize = 16;
 

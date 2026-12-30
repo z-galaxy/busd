@@ -18,10 +18,12 @@ use crate::{
     connection::{
         read::{fds_dropped_error, Unread},
         tests::{
-            assert_read_end_closed, at_the_fd_limit, concat, fd_pair, fill, halves, in_own_process,
-            is_io_error, name, next, pair, poll_once, read_exact, read_fill, read_to_end,
-            recv_exact, send, send_raw, signal, signal_with_fds, uid, user, write_all,
+            assert_read_end_closed, at_the_fd_limit, concat, fd_pair, fill, halves, halves_of,
+            in_own_process, is_io_error, long_signal_with_fds, name, next, pair, poll_once,
+            read_exact, read_fill, read_to_end, reader_of, recv_exact, send, send_raw, signal,
+            signal_with_fds, uid, user, write_all,
         },
+        write::Chunk,
         Connection,
     },
     runtime,
@@ -30,9 +32,10 @@ use crate::{
 };
 
 /// A hand-over goes through its record and its file descriptors whole: the socket, whether the
-/// client passes FDs, what the bus read and didn't take, and what is left to write. The unread
-/// bytes run from the start of a message. What is left to write is the rest of a message, and whole
-/// messages with their FDs, each with the uid of the user that the bus keeps it on behalf of.
+/// client passes FDs, what the bus read and didn't take, what is left to write, and how many FDs
+/// the client may have yet to read. The unread bytes run from the start of a message. What is left
+/// to write is the rest of a message, and whole messages with their FDs. With each part of what the
+/// bus has yet to deliver goes the uid of the user that the bus keeps it on behalf of.
 #[test]
 fn records_go_through_whole() {
     let pairs: Vec<_> = (0..4).map(|_| fd_pair()).collect();
@@ -98,6 +101,8 @@ fn records_go_through_whole() {
     ];
     for (fd_passing, bytes, num_fds, fds_dropped, message_charged, rest, kept) in cases {
         let (socket, _peer) = net::UnixStream::pair().unwrap();
+        // A client that doesn't pass FDs gets none either.
+        let fds_in_flight = fd_passing.then_some((5, 1002));
         let handover = Handover {
             socket: socket.into(),
             fd_passing,
@@ -107,7 +112,11 @@ fn records_go_through_whole() {
                 fds_dropped,
                 message_charged,
             },
-            undelivered: Undelivered { rest, kept },
+            undelivered: Undelivered {
+                rest,
+                kept,
+                fds_in_flight,
+            },
         };
 
         let (record, fds) = saved(&handover);
@@ -134,6 +143,7 @@ fn records_are_saved_into_their_length_alone() {
         undelivered: Undelivered {
             rest: None,
             kept: vec![(signal(10, 1), 1000)],
+            fds_in_flight: None,
         },
     };
     let len = handover.saved_len().unwrap();
@@ -168,6 +178,7 @@ fn malformed_records_are_refused() {
         undelivered: Undelivered {
             rest: Some((vec![7; 13], 1000)),
             kept: kept.iter().map(|msg| (msg.clone(), 1001)).collect(),
+            fds_in_flight: None,
         },
     };
     let (record, fds) = saved(&handover);
@@ -202,10 +213,10 @@ fn malformed_records_are_refused() {
             invalid,
         ),
         ("version 0", Box::new(|r| u16_at(r, 8, 0)), 4, invalid),
-        ("version 3", Box::new(|r| u16_at(r, 8, 3)), 4, invalid),
+        ("version 4", Box::new(|r| u16_at(r, 8, 4)), 4, invalid),
         (
-            "version 5",
-            Box::new(|r| u16_at(r, 8, 5)),
+            "version 6",
+            Box::new(|r| u16_at(r, 8, 6)),
             4,
             io::ErrorKind::Unsupported,
         ),
@@ -593,8 +604,9 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     for _ in 0..3 {
         took.push(next(&mut reader).await);
     }
-    // The socket takes as much as fits, including the start of a message longer than the socket can
-    // hold. The rest of that message, and what comes after it, are left to write.
+    // Once the client has read the FD, the socket takes as much as fits, the start of a message
+    // longer than the socket can hold. The rest of that message, and what comes after it, are left
+    // to write.
     let to_client = [
         signal_with_fds(&[theirs(2)]),
         signal(4 * filled, 1),
@@ -602,6 +614,10 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     ];
     send(&connection, &to_client);
     read_fill(&client, filled).await;
+    let (bytes, fds) = recv_exact(&client, to_client[0].data().len()).await;
+    assert_eq!(bytes, to_client[0].data().bytes());
+    assert_eq!(fds.len(), 1);
+    assert_eq!(identity(fds[0].as_fd()), identity(theirs(2).as_fd()));
     let unwritten = |msgs: &[Message]| msgs.iter().map(|msg| msg.data().len()).sum::<usize>();
     let left = unwritten(&to_client[1..]);
     within(async {
@@ -639,10 +655,6 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     // so once it has written some of the rest of the long message while paused. The socket took
     // those bytes once the client read some of what came before.
     connection.pause();
-    let (bytes, fds) = recv_exact(&client, to_client[0].data().len()).await;
-    assert_eq!(bytes, to_client[0].data().bytes());
-    assert_eq!(fds.len(), 1);
-    assert_eq!(identity(fds[0].as_fd()), identity(theirs(2).as_fd()));
     let read = went / 2;
     assert_eq!(read_exact(&client, read).await, long[..read]);
     let unwritten = connection.unwritten_len();
@@ -683,6 +695,65 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     assert_eq!(read_exact(&client, rest.len()).await, rest);
     assert_eq!(connection.unwritten_len(), 0);
     assert!(!connection.is_disconnecting());
+}
+
+/// The next instance charges the file descriptors that the client has yet to read to the client's
+/// user, on behalf of the same user as the previous instance did. It writes nothing until the
+/// client has read them. All of this also goes for the file descriptors of a partly written
+/// message. The bytes of a message count in both instances until all of them are written.
+#[test]
+#[timeout(30000)]
+fn fds_in_flight_are_handed_over() {
+    crate::testing::block_on(async {
+        let (_ours, theirs) = fd_pair();
+        let fds = [&theirs, &theirs];
+        let last = signal(10, 1);
+        let num_bytes = |msg: &Message| Chunk::Message(msg.clone()).resources().num_bytes;
+        for (first, partly) in [
+            (signal_with_fds(&fds), false),
+            (long_signal_with_fds(&fds), true),
+        ] {
+            // Eight file descriptors are left besides those of the connection. The sender can have
+            // two of them at most. It can also have as many bytes as the first message takes up,
+            // but not twice as many.
+            let first_bytes = Resources::bytes(num_bytes(&first));
+            let max = Resources {
+                num_bytes: Connection::RESOURCES.num_bytes
+                    + 3 * first_bytes.num_bytes
+                    + num_bytes(&last),
+                num_fds: Connection::RESOURCES.num_fds + 8,
+                ..Resources::MAX_PER_USER
+            };
+            let (bus, client) = pair();
+            let [user, sender] = client_and_sender(max);
+            let (reader, connection) = halves_of(bus, &user);
+            connection.pause();
+            connection.queue(&first, &sender).unwrap();
+            connection.queue(&last, &user).unwrap();
+            connection.flush();
+            assert_eq!(user.charge(&sender, first_bytes).is_none(), partly);
+
+            let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
+            let undelivered = &handover.undelivered;
+            assert_eq!(undelivered.fds_in_flight, Some((2, sender.uid())));
+            assert_eq!(undelivered.kept.len(), 1);
+            let unwritten = handover.unwritten_len();
+            let [user, sender] = client_and_sender(max);
+            let (_reader, connection) = Connection::taken_over(handover, name(), &user).unwrap();
+            let connection = Rc::new(connection);
+            connection.flush();
+            assert_eq!(connection.unwritten_len(), unwritten);
+            assert!(user.charge(&user, Resources::fds(7)).is_none());
+            assert!(user.charge(&sender, Resources::fds(1)).is_none());
+            assert_eq!(user.charge(&sender, first_bytes).is_none(), partly);
+
+            let mut client = reader_of(Rc::new(client));
+            for msg in [&first, &last] {
+                assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
+            }
+            assert!(user.charge(&user, Resources::fds(8)).is_some());
+        }
+    });
 }
 
 /// `connection` by value, as a hand-over takes it, now that nothing else holds it.
@@ -741,6 +812,10 @@ fn assert_same(restored: &Handover, handover: &Handover) {
         };
         assert_eq!(fds(restored), fds(kept));
     }
+    assert_eq!(
+        restored.undelivered.fds_in_flight,
+        handover.undelivered.fds_in_flight
+    );
     assert_eq!(restored.unread_len(), handover.unread_len());
     assert_eq!(restored.unwritten_len(), handover.unwritten_len());
 }

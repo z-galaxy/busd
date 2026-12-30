@@ -63,6 +63,10 @@ use crate::{
 /// client's socket takes at once. If that write fails, the bus disconnects the client. What was
 /// left to write then no longer counts. The reader goes on with what the socket still holds.
 ///
+/// On Linux, the file descriptors that the bus wrote to the client also count, until the client has
+/// read them. The write stops charging those that the client has read. Those that other clients of
+/// the user have read may count a little longer.
+///
 /// # Flags
 ///
 /// The reader clears the flags that the bus doesn't know, so that the bus passes none of them on.

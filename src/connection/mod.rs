@@ -45,7 +45,8 @@ use write::{refuses_fds, Chunk, Outgoing};
 /// them. On a taken-over connection, what the previous instance left to write goes out before them.
 ///
 /// The bus charges each message to the client's user until the message is written. So it keeps only
-/// so much for the clients of a user that don't read.
+/// so much for the clients of a user that don't read. On Linux, it charges the file descriptors of
+/// a message until the client has read them, and writes nothing more to the client until then.
 ///
 /// The task that writes the rest keeps the connection. So a client that only shuts its writes down
 /// still gets what the bus queued for it before, unless the bus hands over before it wrote all of
@@ -54,7 +55,9 @@ use write::{refuses_fds, Chunk, Outgoing};
 /// If a write to the client fails, the bus disconnects the client. The bus then writes nothing more
 /// to the client, drops what is left to write, and shuts the socket down. The client's reader then
 /// yields what the socket still holds, which the client sent before, and then EOF. The bus does the
-/// same to a client whose connection it closes ([`Connection::close`]).
+/// same to a client whose connection it closes ([`Connection::close`]). On Linux, the connection
+/// stays, and counts for the client's user, for as long as the client has file descriptors to read
+/// and doesn't close its end.
 ///
 /// If Linux refuses to pass the file descriptors of a message, the bus drops that message, and the
 /// client stays connected.
@@ -73,7 +76,8 @@ pub struct Connection {
     /// The task that writes what is left as the client reads, once the socket didn't take all of
     /// it at once.
     ///
-    /// The task ends once nothing is left to write.
+    /// The task ends once nothing is left to write. On Linux, the client also has to have read the
+    /// file descriptors that it got.
     writer: RefCell<Option<Task<(), Local>>>,
     /// Whether the bus pauses to hand over, so that no such task writes the rest.
     #[cfg(target_os = "linux")]
@@ -142,8 +146,9 @@ impl Connection {
     /// before anything else once the connection is flushed ([`Connection::flush`]). The client goes
     /// by `unique_name`.
     ///
-    /// The connection is charged to `user`, and so is what the `Reader` keeps and what is left to
-    /// write, whatever the quota of `user`.
+    /// The connection is charged to `user`, and so is what the `Reader` keeps, what is left to
+    /// write, and the file descriptors that the client may have yet to read, whatever the quota of
+    /// `user`.
     ///
     /// The socket goes on the `LocalRuntime` that runs the calling code.
     ///
@@ -201,7 +206,8 @@ impl Connection {
     /// The caller has to [`flush`](Self::flush) the connection once it is done queueing messages.
     ///
     /// The bus keeps the message for the client's user, on behalf of the user `sender`, until it is
-    /// written. This drops the message if the bus is disconnecting the client.
+    /// written. On Linux, its file descriptors count until the client has read them. This drops the
+    /// message if the bus is disconnecting the client.
     ///
     /// # Errors
     ///
@@ -250,11 +256,13 @@ impl Connection {
         self.flush_due.set(false);
         let written = self.outgoing().write(self.socket.as_fd());
         match written {
-            Ok(true) => return,
-            Ok(false) => (),
+            Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) if refuses_fds(&e) => self.drop_refused(&e),
-            Err(e) => return self.write_failed(&e),
+            Err(e) => self.write_failed(&e),
+        }
+        if self.outgoing().is_done() {
+            return;
         }
         #[cfg(target_os = "linux")]
         if self.paused.get() {
@@ -325,7 +333,10 @@ impl Connection {
     ///
     /// This does nothing if the bus is disconnecting the client already.
     pub fn close(&self) {
-        if self.outgoing().disconnect(&self.socket) {
+        if !self.outgoing().disconnect(&self.socket) {
+            return;
+        }
+        if self.outgoing().is_done() {
             // Dropping the task ends it.
             let _ = self.writer.take();
         }
@@ -368,8 +379,8 @@ impl Connection {
         takes
     }
 
-    /// Write what is left to write as the client reads, until nothing is left, or until a write
-    /// fails.
+    /// Write what is left to write as the client reads, until nothing is left. On Linux, this also
+    /// waits until the client has read the file descriptors that it got.
     ///
     /// This drops the messages whose file descriptors Linux refuses to pass. If a write fails in
     /// another way, the bus disconnects the client.
@@ -384,11 +395,14 @@ impl Connection {
                 // The client reads as fast as the bus writes. The others have their turn before the
                 // bus goes on.
                 Ok(false) => yield_now().await,
+                // The bus writes nothing any more, so it was the wait for the client that failed.
+                // Another one would fail too.
+                Err(_) if self.outgoing().disconnecting => return,
                 Err(e) if refuses_fds(&e) => {
                     self.drop_refused(&e);
                     yield_now().await;
                 }
-                Err(e) => return self.write_failed(&e),
+                Err(e) => self.write_failed(&e),
             }
         }
     }

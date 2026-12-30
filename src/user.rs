@@ -15,7 +15,8 @@ use crate::warn;
 ///
 /// - each connection, to the user of its client: see [`Connection::RESOURCES`];
 /// - what the client sent of messages that aren't whole yet, to the same user: see [`Reader`];
-/// - each message that is left to write to the client, to the same user: see [`Connection::queue`];
+/// - each message that is left to write to the client, and on Linux, the file descriptors that the
+///   client has yet to read, to the same user: see [`Connection::queue`];
 /// - each call that waits for its reply, as an object of the user of the callee.
 ///
 /// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
@@ -95,7 +96,8 @@ impl User {
     /// behalf of. Both count the new amount in. So `actor` has at most 1/(n + 1) of what no other
     /// user has: of what is left, and what `actor` has itself.
     ///
-    /// The messages that the bus has yet to write count too, even if their recipients read. So
+    /// The messages that the bus has yet to write count too, even if their recipients read. On
+    /// Linux, so do the file descriptors that a client has read since the bus last wrote to it. So
     /// before it refuses, the bus makes room ([`Users::with_make_room`]) and looks again. If it is
     /// at a batch, it then writes to the recipients of the batch, as much as their sockets take at
     /// once. It writes to no other client. It still refuses if that doesn't make enough room, for

@@ -17,7 +17,8 @@ use crate::{
 /// then, the messages count for the users of their recipients, even if the recipients read. So the
 /// bus also writes before it refuses to keep more for a user: see [`Users::with_make_room`].
 ///
-/// The messages that are left to write from before count in the same way. So a recipient is in the
+/// The messages that are left to write from before count in the same way. On Linux, so do the file
+/// descriptors that a recipient has read since the bus last wrote to it. So a recipient is in the
 /// outbox before the bus queues a message for it.
 ///
 /// All batches go through the same outbox, one after the other. So the outbox doesn't allocate for
@@ -95,8 +96,11 @@ impl Outbox {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::os::unix::net::UnixStream;
+
     use anyhow::Result;
     use ntest::timeout;
+    use zbus::wire::Fd;
     use zruntime::unblock;
 
     use super::*;
@@ -126,6 +130,27 @@ mod tests {
             num_sent += 1;
             received.extend(client.read_available()?);
             assert!(received.ends_with(&msg.data().repeat(num_sent)));
+
+            Ok(())
+        });
+    }
+
+    /// The same goes for the file descriptors that the client has just read.
+    #[test]
+    #[timeout(30000)]
+    fn recipient_that_just_read_fds() {
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let msg = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+            .build(&(Fd::from(&theirs), "a".repeat(1000)))
+            .unwrap();
+
+        with_room_for(&msg, |send, _, client| {
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                send();
+                received.extend(client.read_available()?);
+            }
+            assert!(received.ends_with(&msg.data().repeat(3)));
 
             Ok(())
         });

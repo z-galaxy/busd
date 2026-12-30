@@ -982,6 +982,80 @@ fn messages_wait_for_the_client_in_order() {
     });
 }
 
+/// A flush leaves a task for what the client has yet to get, and only for that, however many writes
+/// the flush took. That includes the file descriptors that the client has yet to read.
+#[test]
+#[timeout(30000)]
+fn only_a_rest_takes_a_task() {
+    crate::testing::block_on(async {
+        let (_ours, theirs) = fd_pair();
+        for num_msgs in 1..=8 {
+            for last in [signal(10, 1), signal_with_fds(&[&theirs])] {
+                let (bus, _client) = pair();
+                let connection = connection(bus);
+                // Each of these messages goes in a write of its own.
+                let mut msgs = vec![signal(16 * 1024, 1); num_msgs];
+                msgs.push(last);
+                send(&connection, &msgs);
+
+                let outgoing = connection.outgoing();
+                let has_rest = !outgoing.chunks.is_empty() || outgoing.fds_in_flight.is_some();
+                assert_eq!(connection.writer.borrow().is_some(), has_rest);
+            }
+        }
+    });
+}
+
+/// Only Linux tells when a client has read its file descriptors. On other platforms, they count
+/// until they are written. So a flush that writes everything leaves no task there, even if its last
+/// write took file descriptors.
+#[cfg(not(target_os = "linux"))]
+#[test]
+#[timeout(30000)]
+fn fds_count_until_they_are_written() {
+    crate::testing::block_on(async {
+        // As many as a flush writes at most. Each of these messages goes in a write of its own.
+        const NUM_MSGS: usize = 4;
+
+        let (_ours, theirs) = fd_pair();
+        let user = user_with_room_for_fds(NUM_MSGS);
+        let (bus, _client) = pair();
+        let connection = connection_of(bus, &user);
+        send(&connection, &vec![signal_with_fds(&[&theirs]); NUM_MSGS]);
+
+        assert!(connection.outgoing().chunks.is_empty());
+        assert!(connection.writer.borrow().is_none());
+        let _ = user.charge(&user, Resources::fds(NUM_MSGS)).unwrap();
+    });
+}
+
+/// A flush whose write fails leaves a task only if the client has file descriptors to read. The bus
+/// wrote those before, with a part of their message.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn failed_write_leaves_a_task_only_for_unread_fds() {
+    crate::testing::block_on(async {
+        let (_ours, theirs) = fd_pair();
+        let with_fds = long_signal_with_fds(&[&theirs]);
+        for (msg, has_unread_fds) in [(signal(10, 1), false), (with_fds, true)] {
+            let (bus, client) = pair();
+            let connection = connection(bus);
+            connection.queue(&msg, connection.user()).unwrap();
+            if has_unread_fds {
+                // The reader of the client writes like this to make room, and starts no task.
+                let _ = connection.outgoing().write(connection.socket.as_fd());
+                assert_ne!(connection.outgoing().front_written, 0);
+            }
+            client.shutdown(Shutdown::Read).unwrap();
+            connection.flush();
+
+            assert_disconnecting(&connection);
+            assert_eq!(connection.writer.borrow().is_some(), has_unread_fds);
+        }
+    });
+}
+
 /// The queue gives back the room that a lot of messages took, once the client has read them.
 #[test]
 #[timeout(30000)]
@@ -1107,6 +1181,155 @@ fn read_messages_make_room_at_once() {
         assert!(poll_once(&mut reader).await.is_pending());
         assert!(connection.outgoing().chunks.is_empty());
     });
+}
+
+/// On Linux, the file descriptors of a message count for the client's user until the client has
+/// read them. The bus writes nothing more until then. The bytes of the message only count until
+/// they are written.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn fds_count_until_the_client_reads_them() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let (_ours, theirs) = fd_pair();
+        let with_fds = signal_with_fds(&[&theirs, &theirs]);
+        let after = signal(10, 1);
+        let resources = |msg: &Message| Chunk::Message(msg.clone()).resources();
+        // Just enough room for a connection and both messages.
+        let mut max = Connection::RESOURCES;
+        max += resources(&with_fds);
+        max += resources(&after);
+        let user = Users::new(max).user(uid());
+        let connection = connection_of(bus, &user);
+        let mut client = reader_of(Rc::new(client));
+
+        for _ in 0..3 {
+            send(&connection, &[with_fds.clone(), after.clone()]);
+            for _ in 0..10 {
+                yield_now().await;
+            }
+            assert_eq!(connection.unwritten_len(), after.data().len());
+            let bytes = Resources::bytes(resources(&with_fds).num_bytes);
+            assert!(user.charge(&user, bytes).is_some());
+            assert!(user.charge(&user, Resources::fds(1)).is_none());
+
+            assert_eq!(next(&mut client).await.data().fds().len(), 2);
+            assert_eq!(next(&mut client).await.data().bytes(), after.data().bytes());
+            assert!(user.charge(&user, Resources::fds(2)).is_some());
+        }
+    });
+}
+
+/// Once the client has read the file descriptors that it got, there is room for those that it
+/// sends, even if the task that writes to the client had no turn since.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn read_fds_make_room_at_once() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let (_ours, theirs) = fd_pair();
+        let msg = signal_with_fds(&[&theirs, &theirs]);
+        let user = user_with_room_for_fds(2);
+        let (mut reader, connection) = halves_of(bus, &user);
+        let client = Rc::new(client);
+        let mut client_reader = reader_of(client.clone());
+
+        for _ in 0..3 {
+            send(&connection, slice::from_ref(&msg));
+            assert!(connection.queue(&msg, &user).is_err());
+            assert_eq!(next(&mut client_reader).await.data().fds().len(), 2);
+
+            send_raw(&client, msg.data().bytes(), &[theirs.as_fd(); 2]);
+            let Poll::Ready(Some(Ok(sent))) = poll_once(&mut reader).await else {
+                panic!("the bus didn't take what the client sent");
+            };
+            assert_eq!(sent.data().fds().len(), 2);
+        }
+    });
+}
+
+/// The file descriptors that a client got make room as soon as the client closes its end, even if
+/// it never read them. That includes those of a message that the bus only wrote a part of. So the
+/// bus still takes the ones that the client sent before.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn unread_fds_make_room_once_the_client_goes() {
+    let (_ours, theirs) = fd_pair();
+    let whole = signal_with_fds(&[&theirs, &theirs]);
+    let long = long_signal_with_fds(&[&theirs, &theirs]);
+    for msg in [&whole, &long] {
+        crate::testing::block_on(async {
+            let (bus, client) = pair();
+            let (mut reader, connection) = halves_of(bus.clone(), &user_with_room_for_fds(2));
+            send(&connection, slice::from_ref(msg));
+            {
+                let client = client;
+                send_raw(&client, whole.data().bytes(), &[theirs.as_fd(); 2]);
+            }
+            // A child process of another test may have a copy of the client's end for a moment. The
+            // task that writes to the client has no turn meanwhile.
+            while socket::has_unread(bus.as_fd()) {
+                thread::yield_now();
+            }
+
+            let Poll::Ready(Some(Ok(sent))) = poll_once(&mut reader).await else {
+                panic!("the bus didn't take what the client sent");
+            };
+            assert_eq!(sent.data().fds().len(), 2);
+        });
+    }
+}
+
+/// A connection that the bus closed stays, and counts for the client's user, until the client has
+/// read the file descriptors that it got, or closed its end. That includes those of a message that
+/// the bus only wrote a part of.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn closed_connection_with_unread_fds() {
+    let (_ours, theirs) = fd_pair();
+    let whole = signal_with_fds(&[&theirs, &theirs]);
+    let long = long_signal_with_fds(&[&theirs, &theirs]);
+    for msg in [whole, long] {
+        for reads in [true, false] {
+            crate::testing::block_on(async {
+                let (bus, client) = pair();
+                let user = user_with_room_for_fds(2);
+                let connection = {
+                    let connection = connection_of(bus, &user);
+                    send(&connection, slice::from_ref(&msg));
+                    connection.close();
+                    assert_disconnecting(&connection);
+
+                    Rc::downgrade(&connection)
+                };
+                for _ in 0..10 {
+                    yield_now().await;
+                }
+                assert_eq!(connection.strong_count(), 1);
+                assert!(user.charge(&user, Resources::fds(1)).is_none());
+
+                if reads {
+                    let read = within(read_to_end(&client)).await;
+                    assert_eq!(read, msg.data().bytes()[..read.len()]);
+                } else {
+                    drop(client);
+                }
+                within(async {
+                    while connection.strong_count() > 0 {
+                        yield_now().await;
+                    }
+                })
+                .await;
+                // Nothing counts for the user any more.
+                let all = Resources::fds(Connection::RESOURCES.num_fds + 2);
+                assert!(user.charge(&user, all).is_some());
+            });
+        }
+    }
 }
 
 /// The bus keeps a message on behalf of the user that sent it. A user other than the client's gets
@@ -2179,7 +2402,7 @@ pub(super) fn halves(bus: Rc<UnixStream<Local>>) -> (Reader, Rc<Connection>) {
 
 /// Both halves of a connection to the client of `user` at the other end of `bus`. The client passes
 /// file descriptors.
-fn halves_of(bus: Rc<UnixStream<Local>>, user: &User) -> (Reader, Rc<Connection>) {
+pub(super) fn halves_of(bus: Rc<UnixStream<Local>>, user: &User) -> (Reader, Rc<Connection>) {
     let reader = Reader::new(bus, user.clone());
     let charge = user.charge(user, Connection::RESOURCES).unwrap();
     let connection = Connection::new(&reader, name(), true, charge);
@@ -2210,7 +2433,6 @@ where
 
 /// The user that runs the tests, with just enough room for `num_fds` file descriptors besides those
 /// of a connection.
-#[cfg(target_os = "linux")]
 fn user_with_room_for_fds(num_fds: usize) -> User {
     let max = Resources {
         num_fds: Connection::RESOURCES.num_fds + num_fds,
@@ -2276,6 +2498,16 @@ pub(super) fn signal_with_fds(fds: &[&net::UnixStream]) -> Message {
 
     Message::signal("/org/busd/Test", "org.busd.Test", "Fds")
         .build(&(fds,))
+        .unwrap()
+}
+
+/// A signal that carries duplicates of `fds`, longer than what a socket holds.
+#[cfg(target_os = "linux")]
+pub(super) fn long_signal_with_fds(fds: &[&net::UnixStream]) -> Message {
+    let fds: Vec<_> = fds.iter().map(|&fd| Fd::from(fd)).collect();
+
+    Message::signal("/org/busd/Test", "org.busd.Test", "Fds")
+        .build(&(fds, Bytes::new(&vec![0; 4 * 1024 * 1024])))
         .unwrap()
 }
 

@@ -10,6 +10,7 @@ use std::{
 use zbus::Message;
 use zruntime::{net::unix::UnixStream, Local};
 
+use super::socket::has_unread;
 #[cfg(target_os = "linux")]
 use crate::user::User;
 use crate::{
@@ -24,6 +25,10 @@ pub(super) struct Outgoing {
     pub(super) chunks: VecDeque<(Chunk, Charge)>,
     /// How much of the first chunk is written.
     pub(super) front_written: usize,
+    /// The charge of the file descriptors of the last message with any that the bus wrote, for as
+    /// long as the client may have yet to read them. Only Linux tells when that is over. On other
+    /// platforms, there is never such a charge.
+    pub(super) fds_in_flight: Option<Charge>,
     /// Whether the bus stopped writing to the client for good, because a write failed or because
     /// the bus closed the connection.
     pub(super) disconnecting: bool,
@@ -35,17 +40,25 @@ impl Outgoing {
         Self {
             chunks: VecDeque::new(),
             front_written: 0,
+            fds_in_flight: None,
             disconnecting: false,
         }
     }
 
-    /// What the previous instance left to write to a client, to write before anything else.
+    /// What the previous instance had yet to deliver to a client, to write before anything else.
     ///
     /// All of it is charged to `user`, the user of the client, whatever the quota of `user`. The
-    /// bus keeps each part of it on behalf of the same user as the previous instance did.
+    /// bus keeps each part of it on behalf of the same user as the previous instance did. That
+    /// instance charged all bytes of a partly written message. Only the bytes that are left of it
+    /// count here. Its file descriptors went along with its first byte, and still count until the
+    /// client has read them.
     #[cfg(target_os = "linux")]
     pub(super) fn taken_over(undelivered: Undelivered, user: &User) -> Self {
-        let Undelivered { rest, kept } = undelivered;
+        let Undelivered {
+            rest,
+            kept,
+            fds_in_flight,
+        } = undelivered;
         let rest = rest.map(|(rest, actor)| (Chunk::Rest(rest), actor));
         let kept = kept
             .into_iter()
@@ -60,15 +73,27 @@ impl Outgoing {
             })
             .collect();
 
+        let fds_in_flight = fds_in_flight
+            .map(|(num_fds, actor)| user.charge_taken_over(actor, Resources::fds(num_fds)));
+
         Self {
             chunks,
+            fds_in_flight,
             ..Self::new()
         }
     }
 
-    /// What is left to write, for the next instance to write.
+    /// What the client has yet to get, for the next instance to deliver.
     #[cfg(target_os = "linux")]
     pub(super) fn into_undelivered(self) -> Undelivered {
+        // The file descriptors of a partly written message went along with its first byte.
+        let front = self.chunks.front().filter(|_| self.front_written > 0);
+        let fds_in_flight = self
+            .fds_in_flight
+            .as_ref()
+            .or(front.map(|(_, charge)| charge))
+            .map(|charge| (charge.amounts().num_fds, charge.actor()))
+            .filter(|(num_fds, _)| *num_fds > 0);
         let Self {
             mut chunks,
             front_written: written,
@@ -99,25 +124,39 @@ impl Outgoing {
             })
             .collect();
 
-        Undelivered { rest, kept }
+        Undelivered {
+            rest,
+            kept,
+            fds_in_flight,
+        }
     }
 
     /// Write to `socket`, that of the client, what it takes now, from the front of the queue, and
-    /// return whether nothing is left to write.
+    /// return whether that is all: see [`Outgoing::is_done`].
     ///
     /// The chunks go in writes as [`Outgoing::next_write`] groups them, in up to
     /// [`WRITES_PER_TURN`] writes. This fails with [`io::ErrorKind::WouldBlock`] once the socket
     /// takes no more, even if the socket took some of the chunks, and with the error of a write
     /// that fails.
     ///
-    /// Linux can refuse the file descriptors of a message, whatever the client did. For example, it
-    /// limits how many of them a user without privileges may have on their way, in all of its
-    /// processes together. This then fails with an error that [`refuses_fds`] tells from the
-    /// others. The message stays at the front of the queue, for the caller to drop it or to try
-    /// again.
+    /// Linux limits how many file descriptors a user without privileges may have on their way to
+    /// their receivers, in all of its processes together. So on Linux, the bus keeps charging those
+    /// of a message to the user of the client until the client has read them. As in dbus-broker,
+    /// nothing goes out after such a message until then, and this fails with
+    /// [`io::ErrorKind::WouldBlock`]. Linux only tells whether the client read everything, so the
+    /// bus would learn of it later if the client had more to read.
+    ///
+    /// Linux can still refuse the file descriptors of a message, whatever the client did, since
+    /// other processes of the user of the bus count too. This then fails with an error that
+    /// [`refuses_fds`] tells from the others. The message stays at the front of the queue, for the
+    /// caller to drop it or to try again.
     pub(super) fn write(&mut self, socket: BorrowedFd<'_>) -> io::Result<bool> {
         let socket = zocket::Socket::new(socket);
         for _ in 0..WRITES_PER_TURN {
+            self.release_read_fds(socket.as_fd());
+            if self.fds_in_flight.is_some() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             let Some((front, _)) = self.chunks.front() else {
                 break;
             };
@@ -138,20 +177,31 @@ impl Outgoing {
             self.advance(sent);
         }
 
-        Ok(self.chunks.is_empty())
+        Ok(self.is_done())
+    }
+
+    /// Whether nothing is left to write. On Linux, the client also has to have read the file
+    /// descriptors that it got.
+    pub(super) fn is_done(&self) -> bool {
+        self.chunks.is_empty() && self.fds_in_flight.is_none()
     }
 
     /// Disconnect the client at the other end of `socket`, and return whether this did.
     ///
     /// The bus then writes nothing more, drops what is left to write, file descriptors and all, and
-    /// shuts the socket down. This does nothing if the bus is disconnecting the client already.
+    /// shuts the socket down. The client can still read the file descriptors that it got. So on
+    /// Linux, those still count, unless the client closed its end. This does nothing if the bus is
+    /// disconnecting the client already.
     pub(super) fn disconnect(&mut self, socket: &UnixStream<Local>) -> bool {
         if self.disconnecting {
             return false;
         }
         self.disconnecting = true;
+        if self.front_written > 0 {
+            self.pop_written();
+        }
         self.chunks = VecDeque::new();
-        self.front_written = 0;
+        self.release_read_fds(socket.as_fd());
         if let Err(e) = socket.shutdown(Shutdown::Both) {
             debug!("Failed to shut the socket of a client down: {e}");
         }
@@ -220,6 +270,14 @@ impl Outgoing {
         Some(front)
     }
 
+    /// Stop charging the file descriptors that the client at the other end of `socket` got, if it
+    /// has read them.
+    fn release_read_fds(&mut self, socket: BorrowedFd<'_>) {
+        if self.fds_in_flight.is_some() && !has_unread(socket) {
+            self.fds_in_flight = None;
+        }
+    }
+
     /// Note that a write took `sent` more bytes off the front of the queue.
     fn advance(&mut self, mut sent: usize) {
         while let Some((front, _)) = self.chunks.front() {
@@ -230,14 +288,30 @@ impl Outgoing {
                 return;
             }
             sent -= left;
-            self.front_written = 0;
-            self.pop();
+            self.pop_written();
+        }
+    }
+
+    /// Take the first chunk off the queue. It is written at least in part.
+    ///
+    /// The bus no longer keeps its bytes. Its file descriptors went along with its first byte. On
+    /// Linux, they still count until the client has read them.
+    fn pop_written(&mut self) {
+        self.front_written = 0;
+        self.fds_in_flight = None;
+        let Some((chunk, mut charge)) = self.pop() else {
+            return;
+        };
+        if cfg!(target_os = "linux") && chunk.carries_fds() {
+            charge.release(Resources::bytes(charge.amounts().num_bytes));
+            self.fds_in_flight = Some(charge);
         }
     }
 }
 
-/// What the bus has yet to deliver to a client as it hands the client's connection over, in the
-/// order that it goes out.
+/// What the bus has yet to deliver to a client as it hands the client's connection over.
+///
+/// What is left to write goes out in the order of the fields.
 #[cfg(target_os = "linux")]
 pub(super) struct Undelivered {
     /// The rest of a partly written message, if there is one, and the uid of the user that the bus
@@ -246,6 +320,9 @@ pub(super) struct Undelivered {
     /// The whole messages, with their file descriptors, each with the uid of the user that the bus
     /// keeps it on behalf of.
     pub(super) kept: Vec<(Message, u32)>,
+    /// How many file descriptors the bus wrote that the client may have yet to read, if any, and
+    /// the uid of the user that the bus keeps them on behalf of.
+    pub(super) fds_in_flight: Option<(usize, u32)>,
 }
 
 #[cfg(target_os = "linux")]
