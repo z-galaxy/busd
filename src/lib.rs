@@ -9,6 +9,7 @@
 #![deny(clippy::await_holding_refcell_ref)]
 
 pub mod bus;
+mod capacity;
 pub mod config;
 pub mod connection;
 pub mod fdo;

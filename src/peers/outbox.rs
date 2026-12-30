@@ -1,112 +1,185 @@
-use std::{
-    collections::{hash_map::Entry, HashMap},
-    ops::Range,
-};
+use std::{cell::RefCell, rc::Rc};
 
-use futures_util::future::join_all;
 use zbus::Message;
 
-use crate::peer::Recipient;
+use crate::{
+    capacity,
+    connection::{Connection, Refusal},
+    peer::Client,
+    user::User,
+    warn,
+};
 
-/// The messages of a batch that each recipient gets.
+/// The connections of the recipients of a batch, for the bus to write to.
 ///
-/// The task that serves a peer keeps its outbox from one batch to the next, as it keeps the vector
-/// of the batch, so that the outbox only allocates where a batch takes more room than those before
-/// it did, rather than for every batch.
-#[derive(Default)]
-pub(super) struct Outbox {
-    /// Each recipient, by its number, and its share, in the order of their first messages.
-    sends: Vec<(usize, Recipient, Share)>,
-    /// Where each recipient is in `sends`, by its number.
-    ///
-    /// The recipients of the first message come up once each, so that they need no lookup, and
-    /// they only go in here once the recipients of another message are looked up among them. A
-    /// batch of one message, as most are when a peer waits for each reply, needs none at all.
-    index: HashMap<usize, usize, foldhash::fast::RandomState>,
-}
+/// The bus queues each message of a batch for each of its recipients, and only then writes to them.
+/// So each recipient gets its messages of the batch in as few writes as its socket takes. Until
+/// then, the messages count for the users of their recipients, even if the recipients read. So the
+/// bus also writes before it refuses to keep more for a user: see [`Users::with_make_room`].
+///
+/// The messages that are left to write from before count in the same way. On Linux, so do the file
+/// descriptors that a recipient has read since the bus last wrote to it. So a recipient is in the
+/// outbox before the bus queues a message for it.
+///
+/// All batches go through the same outbox, one after the other. So the outbox doesn't allocate for
+/// each batch, unless its batches go to many recipients.
+///
+/// [`Users::with_make_room`]: crate::user::Users::with_make_room
+#[derive(Debug, Default)]
+pub(super) struct Outbox(RefCell<Vec<Rc<Connection>>>);
 
 impl Outbox {
-    /// Add the message at `i` in `batch` to the share of the recipient whose number is `id`, which
-    /// takes the message. `recipient` makes the recipient, and is only called where the recipient
-    /// has no share in the batch yet.
+    /// Queue `msg` for `client`, on behalf of the user `sender`.
     ///
-    /// A peer's number is its client's number, [`Client::id`]. A monitor keeps the number of the
-    /// peer that it was, so no two recipients share a number.
+    /// # Errors
     ///
-    /// [`Client::id`]: crate::peer::Client::id
-    pub(super) fn add<F>(&mut self, batch: &[Message], id: usize, recipient: F, i: usize)
+    /// Same as [`Connection::queue`].
+    pub(super) fn queue(
+        &self,
+        client: &Client,
+        msg: &Message,
+        sender: &User,
+    ) -> Result<(), Refusal> {
+        self.add(client);
+        client.connection().queue(msg, sender)?;
+        // If the bus had to make room for `msg`, it emptied the outbox.
+        self.add(client);
+
+        Ok(())
+    }
+
+    /// Have the next flush write to `client`.
+    pub(super) fn add(&self, client: &Client) {
+        let connection = client.connection();
+        if connection.set_flush_due() {
+            self.0.borrow_mut().push(connection.clone());
+        }
+    }
+
+    /// Queue `msg` for `client`, on behalf of the client's own user.
+    ///
+    /// The bus sends a client this way what the client asked for, such as the replies to its calls
+    /// and the signals that it subscribed to. As dbus-broker does, the bus disconnects the client
+    /// if it can't keep the message for the client's user, since the client would miss it
+    /// otherwise.
+    ///
+    /// A client that can't take the file descriptors of `msg` doesn't get it.
+    pub(super) fn queue_own(&self, client: &Client, msg: &Message) {
+        match self.queue(client, msg, client.user()) {
+            Ok(()) | Err(Refusal::UnexpectedFds) => (),
+            Err(Refusal::QuotaExceeded) => {
+                warn!(
+                    "Disconnecting `{}`, as the bus can't keep {msg:?} for it",
+                    client.unique_name()
+                );
+                client.connection().close();
+            }
+        }
+    }
+
+    /// Write to each recipient what the bus queued for it.
+    ///
+    /// The outbox lets go of the connections right away. The next batch may be a long time coming,
+    /// and a connection stays open for as long as anything holds it.
+    pub(super) fn flush(&self) {
+        let mut connections = self.0.take();
+        for connection in connections.drain(..) {
+            connection.flush();
+        }
+        if let Some(capacity) = capacity::shrunk(connections.capacity(), 0) {
+            connections.shrink_to(capacity);
+        }
+        let queued = self.0.replace(connections);
+        debug_assert!(queued.is_empty(), "the bus queued messages during a flush");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use anyhow::Result;
+    use ntest::timeout;
+    use zbus::wire::Fd;
+    use zruntime::unblock;
+
+    use super::*;
+    use crate::{
+        testing::{path_of, with_max_per_user, RawClient},
+        user::Resources,
+    };
+
+    /// Before the bus refuses to keep a message, it writes what is left for the recipient from
+    /// before. The client may have read since the bus last wrote to it, and the task that writes
+    /// what is left may have yet to have its turn.
+    #[test]
+    #[timeout(30000)]
+    fn recipient_that_just_read() {
+        let msg = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+            .build(&"a".repeat(1000))
+            .unwrap();
+
+        with_room_for(&msg, |send, recipient, client| {
+            let mut num_sent = 0;
+            while recipient.connection().unwritten_len() == 0 {
+                send();
+                num_sent += 1;
+            }
+            let mut received = client.read_available()?;
+            send();
+            num_sent += 1;
+            received.extend(client.read_available()?);
+            assert!(received.ends_with(&msg.data().repeat(num_sent)));
+
+            Ok(())
+        });
+    }
+
+    /// The same goes for the file descriptors that the client has just read.
+    #[test]
+    #[timeout(30000)]
+    fn recipient_that_just_read_fds() {
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let msg = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+            .build(&(Fd::from(&theirs), "a".repeat(1000)))
+            .unwrap();
+
+        with_room_for(&msg, |send, _, client| {
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                send();
+                received.extend(client.read_available()?);
+            }
+            assert!(received.ends_with(&msg.data().repeat(3)));
+
+            Ok(())
+        });
+    }
+
+    /// Run `test` with a client whose user has room for the connection of the client and for `msg`.
+    /// The messages that the client gets as it connects have to be no longer than `msg`.
+    ///
+    /// `test` gets a closure that sends `msg` to the client as the bus sends a batch, the client as
+    /// the bus has it, and the client's own end. No task of the bus has a turn while `test` runs.
+    fn with_room_for<F>(msg: &Message, test: F)
     where
-        F: FnOnce() -> Recipient,
+        F: FnOnce(&dyn Fn(), &Client, &RawClient) -> Result<()>,
     {
-        if i > 0 {
-            for (at, (id, ..)) in self.sends.iter().enumerate().skip(self.index.len()) {
-                self.index.insert(*id, at);
-            }
-            match self.index.entry(id) {
-                Entry::Occupied(at) => {
-                    self.sends[*at.get()].2.add(batch, i);
+        let mut max = Connection::RESOURCES;
+        max += Resources::message(msg.data().len(), msg.data().fds().len());
 
-                    return;
-                }
-                Entry::Vacant(at) => {
-                    at.insert(self.sends.len());
-                }
-            }
-        }
+        crate::testing::block_on(with_max_per_user(max, |bus| async move {
+            let path = path_of(bus.address());
+            let (client, name) = unblock(move || RawClient::connect(&path)).await?;
+            let routing = bus.peers().routing();
+            let recipient = routing.peers[&name].client();
+            let outbox = &bus.peers().inner.outbox;
+            let send = || {
+                outbox.queue(recipient, msg, recipient.user()).unwrap();
+                outbox.flush();
+            };
 
-        self.sends.push((id, recipient(), Share::Run(i..i + 1)));
-    }
-
-    /// Send each recipient its share of `batch`, all of them at once, and empty the outbox for the
-    /// next batch.
-    ///
-    /// The outbox lets go of the recipients, and the messages of their shares, as soon as they are
-    /// sent, rather than with the next batch, which may be a long time coming: a recipient holds
-    /// the connection of its client, which stays open for as long as it is held, and a message the
-    /// file descriptors that it carries.
-    pub(super) async fn send(&mut self, batch: &[Message]) {
-        match &self.sends[..] {
-            [] => (),
-            [(_, recipient, share)] => recipient.send(share.of(batch)).await,
-            sends => {
-                let all = sends
-                    .iter()
-                    .map(|(_, recipient, share)| recipient.send(share.of(batch)));
-                join_all(all).await;
-            }
-        }
-        self.sends.clear();
-        self.index.clear();
-    }
-}
-
-/// The messages of a batch that a recipient gets.
-enum Share {
-    /// The messages in this range of the batch, one after the other, as most shares are.
-    Run(Range<usize>),
-    /// Messages that aren't all next to each other in the batch.
-    Picked(Vec<Message>),
-}
-
-impl Share {
-    /// Add the message at `i` in `batch`, which comes after those in the share.
-    fn add(&mut self, batch: &[Message], i: usize) {
-        match self {
-            Self::Run(run) if run.end == i => run.end += 1,
-            Self::Run(run) => {
-                let mut picked = batch[run.clone()].to_vec();
-                picked.push(batch[i].clone());
-                *self = Self::Picked(picked);
-            }
-            Self::Picked(picked) => picked.push(batch[i].clone()),
-        }
-    }
-
-    /// The messages of the share, out of `batch`.
-    fn of<'s>(&'s self, batch: &'s [Message]) -> &'s [Message] {
-        match self {
-            Self::Run(run) => &batch[run.clone()],
-            Self::Picked(picked) => picked,
-        }
+            test(&send, recipient, &client)
+        }));
     }
 }

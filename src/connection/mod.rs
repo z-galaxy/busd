@@ -21,59 +21,99 @@ pub(crate) use socket::num_queued;
 mod write;
 
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     io,
-    net::Shutdown,
     os::fd::AsFd,
-    pin::pin,
     rc::Rc,
-    time::Duration,
 };
 
-use futures_util::future::{select, Either};
 use zbus::{names::OwnedUniqueName, Message, OwnedGuid};
-use zruntime::{net::unix::UnixStream, Event, Local};
+use zruntime::{net::unix::UnixStream, spawn_local, yield_now, Local, Task};
 
-use crate::{debug, runtime, warn};
-use write::Outgoing;
-#[cfg(target_os = "linux")]
-use write::State;
+use crate::{
+    debug, runtime,
+    user::{Charge, Resources, User},
+    warn,
+};
+use write::{refuses_fds, Chunk, Outgoing};
 
 /// The bus's end of a client's connection, for writing to the client.
 ///
-/// The bus keeps no messages for a client except those of the sends that the client's socket hasn't
-/// taken yet. A send queues its messages, whole, after those of the earlier sends, and waits until
-/// the socket has taken their last byte, within the client's time limit. While it waits, it writes
-/// whatever the socket takes, its own messages or those ahead of them. So the messages of each send
-/// go out together, in the order of the sends. A taken-over connection also holds what the previous
-/// instance left to write, and that goes out before the messages of any send.
+/// The bus never waits for a client to read. It queues the messages for the client
+/// ([`Connection::queue`]), and writes what the socket takes at once ([`Connection::flush`]). A
+/// task writes the rest as the client reads. The messages go out in the order that the bus queued
+/// them. On a taken-over connection, what the previous instance left to write goes out before them.
 ///
-/// The bus disconnects a client if the client doesn't take a send within its time limit, or if a
-/// write to the client fails. The bus then writes nothing more to the client, drops what is left to
-/// write, and shuts the socket down. The client's reader then yields what the socket still holds,
-/// which the client sent before, and then EOF. The bus does the same to a client whose connection
-/// it closes (`Connection::close`).
+/// The bus charges each message to the client's user until the message is written. So it keeps only
+/// so much for the clients of a user that don't read. On Linux, it charges the file descriptors of
+/// a message until the client has read them, and writes nothing more to the client until then.
+///
+/// The task that writes the rest keeps the connection. So a client that only shuts its writes down
+/// still gets what the bus queued for it before, unless the bus hands over before it wrote all of
+/// that. The bus takes such a client for one that went, and hands nothing of it over.
+///
+/// If a write to the client fails, the bus disconnects the client. The bus then writes nothing more
+/// to the client, drops what is left to write, and shuts the socket down. The client's reader then
+/// yields what the socket still holds, which the client sent before, and then EOF. The bus does the
+/// same to a client whose connection it closes ([`Connection::close`]). On Linux, the connection
+/// stays, and counts for the client's user, for as long as the client has file descriptors to read
+/// and doesn't close its end.
+///
+/// If Linux refuses to pass the file descriptors of a message, the bus drops that message, and the
+/// client stays connected.
 #[derive(Debug)]
 pub struct Connection {
     socket: Rc<UnixStream<Local>>,
     unique_name: OwnedUniqueName,
+    /// The charge for the connection itself, to the user of the client: see
+    /// [`Connection::RESOURCES`].
+    charge: Charge,
     fd_passing: bool,
-    timeout: Duration,
-    /// What is left to write to the client, and how the bus writes to it.
-    outgoing: RefCell<Outgoing>,
-    /// Notified when a write completes a message, and when the state changes, so that the sends
-    /// that wait look again.
-    changed: Event,
+    /// What is left to write to the client. The client's [`Reader`] shares it.
+    outgoing: Rc<RefCell<Outgoing>>,
+    /// Whether the bus is to flush the connection: see [`Connection::set_flush_due`].
+    flush_due: Cell<bool>,
+    /// The task that writes what is left as the client reads, once the socket didn't take all of
+    /// it at once.
+    ///
+    /// The task ends once nothing is left to write. On Linux, the client also has to have read the
+    /// file descriptors that it got.
+    writer: RefCell<Option<Task<(), Local>>>,
+    /// Whether the bus pauses to hand over, so that no such task writes the rest.
+    #[cfg(target_os = "linux")]
+    paused: Cell<bool>,
 }
 
 impl Connection {
+    /// What the bus keeps for each connection, whatever its client does: its file descriptors, and
+    /// about as much memory as this.
+    ///
+    /// The file descriptors are the socket and, on Linux, one that refers to the client's process
+    /// ([`ConnectionCredentials::process_fd`]). Linux before 6.5 gives the bus none of the latter,
+    /// but it counts there too.
+    ///
+    /// What waits for the client, and what the client sent of a message that isn't whole yet, come
+    /// on top.
+    ///
+    /// [`ConnectionCredentials::process_fd`]: zbus::fdo::ConnectionCredentials::process_fd
+    pub const RESOURCES: Resources = Resources {
+        num_bytes: 8 * 1024,
+        num_fds: if cfg!(target_os = "linux") { 2 } else { 1 },
+        num_objects: 1,
+        ..Resources::NONE
+    };
+
     /// The two halves of the connection of a client that connected on `socket`, once the client has
     /// authenticated.
     ///
     /// The client authenticates to the bus of `guid` as the user `uid` that its socket reports,
     /// with the `EXTERNAL` mechanism, as with zbus's server. What the client sends after `BEGIN` is
-    /// the start of its first message, and the `Reader` yields that first. The `Connection` gives
-    /// the client `timeout` to take each send. The client goes by `unique_name`.
+    /// the start of its first message, and the `Reader` yields that first. The client goes by
+    /// `unique_name`.
+    ///
+    /// `charge` charges the connection to the user that it is accounted to, for as long as the
+    /// connection lasts: see [`Connection::RESOURCES`]. The `Reader` charges what it keeps to the
+    /// same user.
     ///
     /// The socket goes on the `LocalRuntime` that runs the calling code.
     ///
@@ -87,23 +127,28 @@ impl Connection {
         guid: &OwnedGuid,
         uid: u32,
         unique_name: OwnedUniqueName,
-        timeout: Duration,
+        charge: Charge,
     ) -> zbus::Result<(Reader, Self)> {
         #[cfg(target_os = "linux")]
         socket::read_urgent_data(&socket)?;
         let socket = Rc::new(UnixStream::from_std(&runtime::local()?, socket)?);
-        let mut reader = Reader::new(socket.clone());
+        let mut reader = Reader::new(socket, charge.user().clone());
         let fd_passing = reader.authenticate(guid, uid).await?;
+        let connection = Self::new(&reader, unique_name, fd_passing, charge);
 
-        Ok((reader, Self::new(socket, unique_name, fd_passing, timeout)))
+        Ok((reader, connection))
     }
 
     /// The two halves of a connection that the previous instance handed over in `handover`.
     ///
     /// The `Reader` yields the unread bytes that the previous instance handed over before what it
-    /// reads itself. The `Connection` writes what the previous instance left to write before
-    /// anything else, as part of the next send or flush. The client goes by `unique_name`, and the
-    /// bus gives it `timeout` to take each send.
+    /// reads itself. The `Connection` holds what the previous instance left to write. That goes out
+    /// before anything else once the connection is flushed ([`Connection::flush`]). The client goes
+    /// by `unique_name`.
+    ///
+    /// The connection is charged to `user`, and so is what the `Reader` keeps, what is left to
+    /// write, and the file descriptors that the client may have yet to read, whatever the quota of
+    /// `user`.
     ///
     /// The socket goes on the `LocalRuntime` that runs the calling code.
     ///
@@ -115,117 +160,129 @@ impl Connection {
     pub fn taken_over(
         handover: Handover,
         unique_name: OwnedUniqueName,
-        timeout: Duration,
+        user: &User,
     ) -> io::Result<(Reader, Self)> {
         let Handover {
             socket,
             fd_passing,
             unread,
-            unread_fds,
-            fds_dropped,
-            rest,
-            kept,
+            undelivered,
         } = handover;
         let socket = std::os::unix::net::UnixStream::from(socket);
         let socket = Rc::new(UnixStream::from_std(&runtime::local()?, socket)?);
-        let reader = Reader::taken_over(socket.clone(), unread, unread_fds, fds_dropped);
-        let outgoing = Outgoing::taken_over(rest, kept);
+        let outgoing = Outgoing::taken_over(undelivered, user);
+        let reader = Reader::taken_over(socket, outgoing, user.clone(), unread);
+        let charge = user.charge_taken_over(user.uid(), Self::RESOURCES);
+        let connection = Self::new(&reader, unique_name, fd_passing, charge);
 
-        Ok((
-            reader,
-            Self::with_outgoing(socket, unique_name, fd_passing, timeout, outgoing),
-        ))
+        Ok((reader, connection))
     }
 
-    /// The connection of the client at the other end of `socket`.
+    /// The connection of the client whose messages `reader` reads.
     ///
-    /// The client goes by `unique_name`, and takes file descriptors if `fd_passing`. The bus gives
-    /// the client `timeout` to take each send.
+    /// The client goes by `unique_name`, and takes file descriptors if `fd_passing`. `charge`
+    /// charges the connection to its user.
     pub fn new(
-        socket: Rc<UnixStream<Local>>,
+        reader: &Reader,
         unique_name: OwnedUniqueName,
         fd_passing: bool,
-        timeout: Duration,
+        charge: Charge,
     ) -> Self {
-        Self::with_outgoing(socket, unique_name, fd_passing, timeout, Outgoing::new())
-    }
-
-    /// Whether the client can take the file descriptors of `msg`, if any. A client that didn't
-    /// negotiate passing them takes none.
-    pub fn takes(&self, msg: &Message) -> bool {
-        let takes = self.fd_passing || msg.data().fds().is_empty();
-        if !takes {
-            debug!(
-                "`{}` takes no file descriptors, so it doesn't get {msg:?}",
-                self.unique_name
-            );
+        Self {
+            socket: reader.socket.clone(),
+            unique_name,
+            charge,
+            fd_passing,
+            outgoing: reader.outgoing.clone(),
+            flush_due: Cell::new(false),
+            writer: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            paused: Cell::new(false),
         }
-
-        takes
     }
 
-    /// Send `msgs`, whose file descriptors the client [`takes`](Self::takes), in order, in one go.
+    /// Queue `msg` for the client, after the messages that are queued already.
     ///
-    /// This returns once the socket has taken the last byte of the messages, or once the bus has
-    /// disconnected the client. The bus disconnects the client if the send fails, or if the client
-    /// doesn't take the messages within its time limit. The time limit counts from the start of the
-    /// send, including the wait for what was queued before it. A send that starts once the bus is
-    /// disconnecting the client sends nothing. If the send is dropped, what it didn't write stays
-    /// queued, and the sends after it write that first.
-    pub async fn send(&self, msgs: &[Message]) {
-        debug_assert!(
-            msgs.iter().all(|msg| self.takes(msg)),
-            "file descriptors for a client that takes none"
-        );
-        let target = {
-            let mut outgoing = self.outgoing();
-            if !outgoing.takes_messages() {
-                return;
-            }
-            for msg in msgs {
-                outgoing.push(msg.clone());
-            }
+    /// The caller has to [`flush`](Self::flush) the connection once it is done queueing messages.
+    ///
+    /// The bus keeps the message for the client's user, on behalf of the user `sender`, until it is
+    /// written. On Linux, its file descriptors count until the client has read them. This drops the
+    /// message if the bus is disconnecting the client.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the message has file descriptors that the client can't take, or if the user
+    /// `sender` has as much of what the bus may keep for the client's user as it may.
+    pub fn queue(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
+        if !self.takes(msg) {
+            return Err(Refusal::UnexpectedFds);
+        }
+        let chunk = Chunk::Message(msg.clone());
+        // To make room for the message, this may write to the client. If that fails, the bus
+        // disconnects the client. So the look at the queue comes after this.
+        let charge = self.user().charge(sender, chunk.resources());
+        let mut outgoing = self.outgoing();
+        if outgoing.disconnecting {
+            return Ok(());
+        }
+        let charge = charge.ok_or(Refusal::QuotaExceeded)?;
+        outgoing.chunks.push_back((chunk, charge));
 
-            outgoing.queued
-        };
-        self.write_up_to(target, || format!("{} messages", msgs.len()))
-            .await;
+        Ok(())
     }
 
-    /// Write what is left to write, as a send of nothing does.
+    /// Note that the bus is to flush the connection, and return whether this is new.
     ///
-    /// What is left can be, for example, what a dropped send didn't write. If this fails, or if the
-    /// client doesn't take what is left within its time limit, the bus disconnects the client, as
-    /// for a send.
-    #[cfg(target_os = "linux")]
-    pub async fn flush(&self) {
-        let (target, unwritten) = {
-            let outgoing = self.outgoing();
-            if !outgoing.takes_messages() || outgoing.chunks.is_empty() {
-                return;
-            }
-
-            (outgoing.queued, outgoing.unwritten_len())
-        };
-        self.write_up_to(target, || {
-            format!("the {unwritten} bytes that were left to write to it")
-        })
-        .await;
+    /// The next [`flush`](Self::flush) takes the note back.
+    pub fn set_flush_due(&self) -> bool {
+        !self.flush_due.replace(true)
     }
 
-    /// From now on, no send waits for the client, including the sends that wait already.
+    /// Write some of what is left to write now, if the socket takes it, and the rest as the client
+    /// reads, in a task of its own.
     ///
-    /// Each send writes what the socket takes at once, and leaves the rest for the connection's
-    /// hand-over.
+    /// This writes even while that task waits for the client to read. Linux only wakes the task up
+    /// once the client has read most of what the socket holds, but the socket takes more before
+    /// that. A flush also writes more than a batch of small messages without file descriptors adds.
+    /// So less and less is left of those for a client that reads fast, however many of them the bus
+    /// forwards to it. A flush can write less than a batch of other messages adds. The task writes
+    /// what is left of them.
+    ///
+    /// The task keeps the connection until it is done, even if the client goes meanwhile. While the
+    /// connection is paused, there is no such task, and the rest stays for the hand-over.
+    ///
+    /// If a write fails, the bus disconnects the client.
+    pub fn flush(self: &Rc<Self>) {
+        self.flush_due.set(false);
+        let written = self.outgoing().write(self.socket.as_fd());
+        match written {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e) if refuses_fds(&e) => self.drop_refused(&e),
+            Err(e) => self.write_failed(&e),
+        }
+        if self.outgoing().is_done() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.paused.get() {
+            return;
+        }
+        let mut writer = self.writer.borrow_mut();
+        if writer.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        let connection = self.clone();
+        *writer = Some(spawn_local(async move { connection.write_rest().await }));
+    }
+
+    /// From now on, write only what the socket takes at once, and leave the rest for the
+    /// connection's hand-over.
     #[cfg(target_os = "linux")]
     pub fn pause(&self) {
-        {
-            let mut outgoing = self.outgoing();
-            if outgoing.state == State::Open {
-                outgoing.state = State::Paused;
-            }
-        }
-        self.changed.notify(usize::MAX);
+        self.paused.set(true);
+        // Dropping the task ends it.
+        let _ = self.writer.take();
     }
 
     /// The hand-over of the connection to the next instance, with the unread bytes of `reader`, the
@@ -241,8 +298,8 @@ impl Connection {
     /// fails to be duplicated. The socket closes then, which disconnects the client.
     #[cfg(target_os = "linux")]
     pub fn hand_over(self, reader: Reader) -> Option<Handover> {
-        let outgoing = self.outgoing.into_inner();
-        if outgoing.state == State::Disconnecting {
+        let outgoing = self.outgoing.replace(Outgoing::new());
+        if outgoing.disconnecting {
             debug!(
                 "Leaving `{}` out of the hand-over, as the bus is disconnecting it",
                 self.unique_name
@@ -261,38 +318,35 @@ impl Connection {
                 return None;
             }
         };
-        let (rest, kept) = outgoing.into_unwritten();
-        let fds_dropped = reader.fds_dropped();
-        let (unread, unread_fds) = reader.into_unread();
 
         Some(Handover {
             socket,
             fd_passing: self.fd_passing,
-            unread,
-            unread_fds,
-            fds_dropped,
-            rest,
-            kept,
+            unread: reader.into_unread(),
+            undelivered: outgoing.into_undelivered(),
         })
     }
 
     /// Disconnect the client: write nothing more to it, drop what is left to write, and shut its
-    /// socket down, as when a write to it fails. The client's reader then yields what the socket
-    /// still holds, which the client sent before, and then EOF.
+    /// socket down. The client's reader then yields what the socket still holds, which the client
+    /// sent before, and then EOF.
     ///
     /// This does nothing if the bus is disconnecting the client already.
-    #[cfg(target_os = "linux")]
     pub fn close(&self) {
-        if self.outgoing().cut() {
-            self.shut_down();
+        if !self.outgoing().disconnect(&self.socket) {
+            return;
+        }
+        if self.outgoing().is_done() {
+            // Dropping the task ends it.
+            let _ = self.writer.take();
         }
     }
 
-    /// Whether the bus is disconnecting the client because a write to it failed or timed out, or
-    /// because the bus closed the connection.
+    /// Whether the bus is disconnecting the client because a write to it failed, or because the bus
+    /// closed the connection.
     #[cfg(target_os = "linux")]
     pub fn is_disconnecting(&self) -> bool {
-        self.outgoing().state == State::Disconnecting
+        self.outgoing().disconnecting
     }
 
     /// How many bytes are left to write to the client.
@@ -306,141 +360,74 @@ impl Connection {
         &self.unique_name
     }
 
-    /// The connection of the client at the other end of `socket`, as [`Connection::new`] makes it,
-    /// with `outgoing` to write.
-    fn with_outgoing(
-        socket: Rc<UnixStream<Local>>,
-        unique_name: OwnedUniqueName,
-        fd_passing: bool,
-        timeout: Duration,
-        outgoing: Outgoing,
-    ) -> Self {
-        Self {
-            socket,
-            unique_name,
-            fd_passing,
-            timeout,
-            outgoing: RefCell::new(outgoing),
-            changed: Event::new(),
-        }
+    /// The user of the client. The connection is charged to this user.
+    pub fn user(&self) -> &User {
+        self.charge.user()
     }
 
-    /// Write what was queued up to `target`, of the bytes ever queued, within the client's time
-    /// limit.
-    ///
-    /// If writing `what` to the client fails or takes longer, disconnect the client.
-    async fn write_up_to<W>(&self, target: u64, what: W)
-    where
-        W: FnOnce() -> String,
-    {
-        let failure = match self.write_now(target) {
-            // Most sends end here, since the socket takes their messages at once, with no timer.
-            Ok(true) => return,
-            Ok(false) => {
-                let runtime = self.socket.runtime();
-                match runtime
-                    .timeout(self.timeout, self.until_written(target))
-                    .await
-                {
-                    Ok(Ok(())) => return,
-                    Ok(Err(e)) => Failure::Error(e),
-                    Err(_) => Failure::Timeout,
-                }
-            }
-            Err(e) => Failure::Error(e),
-        };
-        self.disconnect(failure, &what());
-    }
-
-    /// Write what the socket takes now, and return whether the bytes up to `target` leave nothing
-    /// more to wait for.
-    ///
-    /// This writes straight to the socket, rather than once the runtime finds it writable.
-    fn write_now(&self, target: u64) -> io::Result<bool> {
-        let (completed, done) = {
-            let mut outgoing = self.outgoing();
-            let completed = match outgoing.write(self.socket.as_fd()) {
-                Ok(completed) => completed,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
-                Err(e) => return Err(e),
-            };
-
-            (completed, outgoing.done(target))
-        };
-        if completed {
-            self.changed.notify(usize::MAX);
-        }
-
-        Ok(done)
-    }
-
-    /// Wait until the bytes up to `target` are written, or leave nothing more to wait for.
-    ///
-    /// Meanwhile, this writes what the socket takes, as soon as it takes more. The runtime wakes
-    /// the sends that wait for the socket when it finds the socket writable. It doesn't wake them
-    /// when another send writes to the socket, and that send may write what this waits for and
-    /// leave the socket full again. So each write that completes a message, and each change of the
-    /// state, also wakes the waiting sends, through `changed`.
-    async fn until_written(&self, target: u64) -> io::Result<()> {
-        loop {
-            // The listener comes first, so that a change right after the look isn't missed.
-            let changed = self.changed.listen();
-            if self.outgoing().done(target) {
-                return Ok(());
-            }
-            let writing = self.socket.write_with(|stream| {
-                let mut outgoing = self.outgoing();
-                // Since the look above, another send may have written what this waits for, or the
-                // state may have changed. There is nothing to wait for then.
-                if outgoing.done(target) {
-                    return Ok(false);
-                }
-
-                outgoing.write(stream.as_fd())
-            });
-            match select(pin!(writing), changed).await {
-                Either::Left((Ok(true), _)) => {
-                    self.changed.notify(usize::MAX);
-                }
-                Either::Left((Ok(false), _)) | Either::Right(_) => (),
-                Either::Left((Err(e), _)) => return Err(e),
-            }
-        }
-    }
-
-    /// Disconnect the client because writing `what` to it failed or timed out, as `failure` says.
-    ///
-    /// This writes nothing more to the client, drops what is left to write, and shuts the client's
-    /// socket down. It does nothing if the bus is disconnecting the client already, as when another
-    /// write got there first.
-    fn disconnect(&self, failure: Failure, what: &str) {
-        if !self.outgoing().cut() {
-            return;
-        }
-        match failure {
-            Failure::Timeout => warn!(
-                "Disconnecting `{}`, as it didn't take {what} within {:?}",
-                self.unique_name, self.timeout
-            ),
-            Failure::Error(e) => debug!(
-                "Disconnecting `{}`, as sending {what} to it failed: {e}",
-                self.unique_name
-            ),
-        }
-        self.shut_down();
-    }
-
-    /// Shut the client's socket down, and have the sends that wait look again.
-    ///
-    /// The client's reader then reaches EOF, once it has taken what the socket still holds.
-    fn shut_down(&self) {
-        if let Err(e) = self.socket.shutdown(Shutdown::Both) {
+    /// Whether the client can take the file descriptors of `msg`, if any. A client that didn't
+    /// negotiate passing them takes none.
+    fn takes(&self, msg: &Message) -> bool {
+        let takes = self.fd_passing || msg.data().fds().is_empty();
+        if !takes {
             debug!(
-                "Failed to shut the socket of `{}` down: {e}",
+                "`{}` takes no file descriptors, so it doesn't get {msg:?}",
                 self.unique_name
             );
         }
-        self.changed.notify(usize::MAX);
+
+        takes
+    }
+
+    /// Write what is left to write as the client reads, until nothing is left. On Linux, this also
+    /// waits until the client has read the file descriptors that it got.
+    ///
+    /// This drops the messages whose file descriptors Linux refuses to pass. If a write fails in
+    /// another way, the bus disconnects the client.
+    async fn write_rest(&self) {
+        loop {
+            let written = self
+                .socket
+                .write_with(|stream| self.outgoing().write(stream.as_fd()))
+                .await;
+            match written {
+                Ok(true) => return,
+                // The client reads as fast as the bus writes. The others have their turn before the
+                // bus goes on.
+                Ok(false) => yield_now().await,
+                // The bus writes nothing any more, so it was the wait for the client that failed.
+                // Another one would fail too.
+                Err(_) if self.outgoing().disconnecting => return,
+                Err(e) if refuses_fds(&e) => {
+                    self.drop_refused(&e);
+                    yield_now().await;
+                }
+                Err(e) => self.write_failed(&e),
+            }
+        }
+    }
+
+    /// Drop the first message that is left to write, because Linux refused to pass its file
+    /// descriptors with `error`. Nobody tells the sender of the message. dbus-daemon does the same.
+    fn drop_refused(&self, error: &io::Error) {
+        let refused = self.outgoing().pop();
+        let Some((Chunk::Message(msg), _)) = refused else {
+            return;
+        };
+        warn!(
+            "Dropping a message for `{}`, as Linux refuses its {} file descriptors: {error}",
+            self.unique_name,
+            msg.data().fds().len()
+        );
+    }
+
+    /// Disconnect the client because a write to it failed with `error`.
+    fn write_failed(&self, error: &io::Error) {
+        debug!(
+            "Disconnecting `{}`, as a write to it failed: {error}",
+            self.unique_name
+        );
+        self.close();
     }
 
     /// What is left to write to the client.
@@ -449,10 +436,14 @@ impl Connection {
     }
 }
 
-/// Why a write to a client failed.
-enum Failure {
-    Timeout,
-    Error(io::Error),
+/// Why the bus can't queue a message for a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The message has file descriptors, and the client didn't negotiate passing them.
+    UnexpectedFds,
+    /// The bus keeps as much for the client's user, on behalf of the user of the sender, as it
+    /// may.
+    QuotaExceeded,
 }
 
 #[cfg(test)]

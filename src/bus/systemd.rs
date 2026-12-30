@@ -96,7 +96,7 @@ use anyhow::{bail, Context, Result};
 use zoter::{Passed, Restored, Save, Store};
 
 use super::{handover::State, Bus, ClientHandover, Handover};
-use crate::{connection, debug, error, info, peer::SEND_TIMEOUT, policy::Policy, runtime, warn};
+use crate::{connection, debug, error, info, policy::Policy, runtime, user::Resources, warn};
 
 impl Bus {
     /// Create a bus that systemd runs, out of the FDs that systemd passed, `passed`, and the store
@@ -119,13 +119,15 @@ impl Bus {
     /// on the first socket of the socket activation, if systemd passed one, as above, and otherwise
     /// at `address`, as [`Bus::for_address`] does.
     ///
-    /// The bus goes by `policy`, as [`Bus::set_policy`] sets it, and the clients that it takes over
-    /// do from the start, as with [`Bus::take_over`].
+    /// The bus goes by `policy`, as [`Bus::set_policy`] sets it, and keeps up to `max_per_user` for
+    /// each user, as [`Bus::set_max_per_user`] sets it. The clients that it takes over go by both
+    /// from the start, as with [`Bus::take_over`].
     pub async fn for_systemd(
         mut passed: Passed,
         store: Option<&mut Store>,
         address: Option<&str>,
         policy: Rc<Policy>,
+        max_per_user: Resources,
     ) -> Result<Self> {
         let has_store = store.is_some();
         let restored = store.and_then(|store| {
@@ -146,11 +148,12 @@ impl Bus {
             (None, _) => Self::for_address(address).await?,
             (Some(activation), None) => Self::for_listener(activation).await?,
             (Some(activation), Some(restored)) => {
-                Self::out_of_restored(restored, activation, policy.clone()).await?
+                Self::out_of_restored(restored, activation, policy.clone(), max_per_user).await?
             }
         };
-        // A bus that took over goes by the policy already, and any other has no clients yet.
+        // A bus that took over goes by these already, and any other has no clients yet.
         bus.set_policy(policy);
+        bus.set_max_per_user(max_per_user);
 
         Ok(bus)
     }
@@ -227,14 +230,16 @@ impl Bus {
     }
 
     /// The next instance of the bus that handed `restored` over, on `activation`, the listening
-    /// socket of the socket activation, whose clients go by `policy` from the start.
+    /// socket of the socket activation, whose clients go by `policy` and `max_per_user` from the
+    /// start.
     ///
     /// If taking over fails, it is a bus on `activation`, as [`Bus::for_listener`] creates, which
-    /// `policy` is yet to be set on.
+    /// the policy and the maximum are yet to be set on.
     async fn out_of_restored(
         restored: Restored,
         activation: OwnedFd,
         policy: Rc<Policy>,
+        max_per_user: Resources,
     ) -> Result<Self> {
         let handover = match Handover::from_restored(restored) {
             Ok(handover) => handover,
@@ -249,7 +254,7 @@ impl Bus {
         };
         let clients = handover.clients.len();
         let fallback = activation.try_clone()?;
-        match Self::take_over(handover, Some(activation), SEND_TIMEOUT, policy).await {
+        match Self::take_over(handover, Some(activation), policy, max_per_user).await {
             Ok(bus) => {
                 info!("Took {clients} clients over from the previous instance of the bus.");
 

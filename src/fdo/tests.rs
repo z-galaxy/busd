@@ -12,7 +12,7 @@ use crate::{
     bus::Bus,
     config::Config,
     runtime,
-    testing::{connect, unix_address, with, with_bus},
+    testing::{call_bus, connect, unix_address, with, with_bus},
 };
 
 /// The introspection of each object of the bus lists the interfaces that the bus serves on it, and
@@ -247,10 +247,7 @@ fn order_of_the_replies_and_the_signals_of_names() {
             .build()
             .await?;
         let mut messages = MessageStream::from(&conn);
-        let hello = Message::method_call(PATH, "Hello")
-            .destination(BUS_NAME)
-            .interface(BUS_NAME)
-            .build(&())?;
+        let hello = call_bus("Hello", &())?;
         conn.send(&hello).await?;
         let reply = messages.next().await.context("the stream ended")??;
         ensure!(
@@ -268,10 +265,7 @@ fn order_of_the_replies_and_the_signals_of_names() {
             "the bus sent {acquired:?} after the reply"
         );
 
-        let request = Message::method_call(PATH, "RequestName")
-            .destination(BUS_NAME)
-            .interface(BUS_NAME)
-            .build(&("org.busd.Ordered", 0u32))?;
+        let request = call_bus("RequestName", &("org.busd.Ordered", 0u32))?;
         conn.send(&request).await?;
         let acquired = messages.next().await.context("the stream ended")??;
         ensure!(

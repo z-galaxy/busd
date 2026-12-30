@@ -11,6 +11,7 @@ use crate::{debug, warn};
 use anyhow::{Context, Error, Result};
 
 use super::{
+    limits::Limit,
     rule::{
         Access, ConnectOperation, MessageMatch, NameOwnership, Operation, ReceiveOperation, Rule,
         SendOperation,
@@ -230,8 +231,8 @@ pub enum Element {
     /// Only files ending in ".conf" are included.
     Includedir(PathBuf),
     KeepUmask,
+    Limit(Limit, u64),
     Listen(String),
-    Limit,
     Pidfile(PathBuf),
     Policy(Policy),
     Servicedir(PathBuf),

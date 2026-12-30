@@ -44,8 +44,8 @@ impl Driver {
     /// Statistics for the connection identified by `name`, either its unique name or a well-known
     /// name that it owns.
     ///
-    /// The bus itself and monitors cannot be queried. The reply omits the counts of queued
-    /// messages, bytes and file descriptors, because the bus does not track them.
+    /// The bus itself and monitors cannot be queried. The reply has no counts of queued messages,
+    /// bytes and file descriptors yet.
     fn connection_stats(&mut self, peers: &Peers, name: BusName<'_>) -> Result<ConnectionStats> {
         if name == BUS_NAME {
             return Err(Error::InvalidArgs(

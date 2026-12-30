@@ -8,8 +8,8 @@ use anyhow::Result;
 
 use super::{parser, Element, IncludeElement};
 use crate::config::{
-    Access, BusType, Config, ConnectOperation, MessageMatch, Name, NameOwnership, Operation,
-    Policy, ReceiveOperation, Rule, SendOperation,
+    Access, BusType, Config, ConnectOperation, Limits, MessageMatch, Name, NameOwnership,
+    Operation, Policy, ReceiveOperation, Rule, SendOperation,
 };
 
 /// What surrounds the root element is skipped, but for text before it other than whitespace, and
@@ -153,17 +153,120 @@ fn the_content_of_elements_that_take_none_is_ignored() {
     }
 }
 
-/// busd makes no use of the mechanism of `<auth>`, nor of the name and the number of `<limit>`, and
-/// leaves them unread. dbus-daemon checks them.
+/// busd makes no use of the mechanism of `<auth>`, and leaves it unread. dbus-daemon checks it.
 #[test]
-fn auth_and_limit_are_skipped() {
+fn auth_is_skipped() {
     for content in [
         "<auth>EXTERNAL</auth>",
         r#"<auth foo="bar"><x/>a & b</auth>"#,
-        r#"<limit name="max_incoming_bytes">1000</limit>"#,
-        r#"<limit>1</limit><limit name="x"/>"#,
     ] {
         assert_eq!(parse(&busconfig(content)), Config::default(), "{content:?}");
+    }
+}
+
+/// Each limit is the number that its `<limit>` holds. If there are several `<limit>`s for it, the
+/// last one counts. The same is so in dbus-broker. The others are as dbus-broker has them.
+#[test]
+fn limits_are_numbers() {
+    let default = Limits::default();
+    for (content, limits) in [
+        (
+            r#"<limit name="max_connections_per_user">1</limit>"#,
+            Limits {
+                max_connections_per_user: 1,
+                ..default
+            },
+        ),
+        (
+            r#"<limit name="max_match_rules_per_connection">2</limit>"#,
+            Limits {
+                max_match_rules_per_connection: 2,
+                ..default
+            },
+        ),
+        (
+            r#"<limit name="max_outgoing_bytes">3</limit><fork/>
+               <limit name="max_outgoing_unix_fds">0</limit>"#,
+            Limits {
+                max_outgoing_bytes: 3,
+                max_outgoing_unix_fds: 0,
+                ..default
+            },
+        ),
+        (
+            r#"<limit name="max_outgoing_unix_fds">1</limit>
+               <limit name="max_outgoing_unix_fds">18446744073709551615</limit>"#,
+            Limits {
+                max_outgoing_unix_fds: u64::MAX,
+                ..default
+            },
+        ),
+        // dbus-broker takes no whitespace after a number.
+        (
+            "<limit name='max_outgoing_bytes'>\n  1<!-- c -->&#48;\n</limit>",
+            Limits {
+                max_outgoing_bytes: 10,
+                ..default
+            },
+        ),
+    ] {
+        assert_eq!(parse(&busconfig(content)).limits, limits, "{content:?}");
+    }
+}
+
+/// The limits that the bus makes no use of are skipped, whatever they hold. dbus-broker makes no
+/// use of them either.
+#[test]
+fn limits_without_use_are_skipped() {
+    for content in [
+        r#"<limit name="max_incoming_bytes">1000</limit>"#,
+        r#"<limit name="auth_timeout"/><limit name="max_message_size">foo</limit>"#,
+    ] {
+        assert_eq!(parse(&busconfig(content)), Config::default(), "{content:?}");
+    }
+}
+
+/// A `<limit>` whose name is missing or unknown, or that doesn't hold a number, is ignored. The
+/// limit is then as if there were no such `<limit>`. dbus-broker takes a limit that isn't a number
+/// for 0, and dbus-daemon rejects the configuration.
+#[test]
+fn malformed_limits_are_ignored() {
+    let ten = r#"<limit name="max_outgoing_bytes">10</limit>"#;
+    let expected = Config {
+        limits: Limits {
+            max_outgoing_bytes: 10,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (limit, warning) in [
+        (
+            "<limit>1</limit>",
+            "malformed element `<limit>` ignored: missing attribute `name` at line 1, column 55",
+        ),
+        (
+            r#"<limit name="max_fds">1</limit>"#,
+            "invalid value `max_fds` of `name` on `<limit>` ignored: expected the name of a limit \
+             at line 1, column 62",
+        ),
+        (
+            r#"<limit name="max_outgoing_bytes">8MiB</limit>"#,
+            "invalid value `8MiB` of the limit `max_outgoing_bytes` ignored: expected a number \
+             from 0 to 18446744073709551615 at line 1, column 55",
+        ),
+        (
+            r#"<limit name="max_outgoing_bytes">-1</limit>"#,
+            "invalid value `-1` of the limit `max_outgoing_bytes` ignored: expected a number from \
+             0 to 18446744073709551615 at line 1, column 55",
+        ),
+        (
+            r#"<limit name="max_outgoing_bytes"/>"#,
+            "invalid value `` of the limit `max_outgoing_bytes` ignored: expected a number from 0 \
+             to 18446744073709551615 at line 1, column 55",
+        ),
+    ] {
+        let document = busconfig(&format!("{ten}{limit}"));
+        assert_ignores(&document, warning, expected.clone());
     }
 }
 

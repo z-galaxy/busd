@@ -13,7 +13,7 @@ use crate::{debug, match_rules::MatchRules, name_registry::NameOwnerChanged, pee
 impl Driver {
     /// Answer the call of `member` of the `org.freedesktop.DBus.Monitoring` interface, `call`,
     /// whose header is `header`.
-    pub(super) async fn answer_monitoring(
+    pub(super) fn answer_monitoring(
         &self,
         peers: &Peers,
         call: &Message,
@@ -25,7 +25,7 @@ impl Driver {
                 let body = call.body();
                 let (match_rules, _flags): (MatchRules, u32) = args(&body)?;
 
-                peers.become_monitor(header, match_rules).await
+                peers.become_monitor(header, match_rules)
             }
             _ => Err(unknown_method(member)),
         }
@@ -39,12 +39,12 @@ impl Peers {
     /// message if there are none. Since it is no longer a peer, it lets go of its names, and of its
     /// unique name last. The reply comes before the signals of those names, because some clients,
     /// such as `busctl monitor`, get confused otherwise.
-    async fn become_monitor(&self, header: &Header<'_>, match_rules: MatchRules) -> Result<Answer> {
+    fn become_monitor(&self, header: &Header<'_>, match_rules: MatchRules) -> Result<Answer> {
         let Some(owner) = header.sender().map(|sender| sender.to_owned()) else {
             return Err(Error::Failed("The call has no sender".to_string()));
         };
         self.ensure_privileged(&owner)?;
-        if !self.make_monitor(&owner, match_rules).await {
+        if !self.make_monitor(&owner, match_rules) {
             return Err(Error::NameHasNoOwner(format!("No such peer: {owner}")));
         }
         debug!("{} became a monitor", owner);

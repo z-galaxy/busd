@@ -2,7 +2,6 @@ use std::{
     cell::{Ref, RefCell, RefMut},
     fmt, iter,
     rc::{self, Rc},
-    time::Duration,
 };
 
 use anyhow::{anyhow, Result};
@@ -15,11 +14,12 @@ use zruntime::{spawn_local, unblock};
 use crate::debug;
 use crate::{
     config::Config,
+    connection::Connection,
     fdo,
     match_rules::MatchRules,
-    peer::{Peer, Recipient, Stream},
+    peer::{Peer, Stream},
     policy::{Ids, PeerPolicy, Policy},
-    user::{Charge, Users, MAX_OBJECTS},
+    user::{Resources, Users},
     warn,
 };
 
@@ -35,6 +35,7 @@ mod stats;
 mod turns;
 
 pub(crate) use chores::{Chore, Chores};
+use forward::Unforwarded;
 use outbox::Outbox;
 pub use routing::Routing;
 use serve::Served;
@@ -46,24 +47,24 @@ use turns::Turns;
 ///
 /// The bus forwards the messages of each peer from the task that serves the peer, a batch after the
 /// other: each batch is the messages that the peer sent by the time the bus gets to them, up to
-/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`]. Each recipient gets its messages of a batch in
-/// one go, so that its socket takes them with as few writes as it can, in the order that the peer
-/// sent them, monitors included. The bus picks the recipients of the messages of a batch in one
-/// borrow of its [`Routing`], and only sends the messages once it has let go of it, as a send may
-/// wait for its recipient to read. It sends the batch to all of its recipients at once, so that
-/// those that don't read hold it up for as long as the slowest of them, rather than for as long as
-/// all of them together, and goes on to the next batch once each recipient has taken its messages
-/// or been disconnected.
+/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`]. The bus queues the messages of a batch for their
+/// recipients, monitors included, in one borrow of its [`Routing`], and then writes to each
+/// recipient. So the socket of a recipient takes its messages of the batch with as few writes as it
+/// can, in the order that the peer sent them. The bus writes earlier if it can't keep more for a
+/// user otherwise ([`User::charge`]). It never waits for a recipient to read, so a slow reader
+/// never delays other recipients. The connection of each recipient keeps what its socket doesn't
+/// take ([`Connection`]).
 ///
 /// The bus isn't among its peers, but it forwards its own messages, its replies, errors and
 /// signals, in the same way, in batches of the same bounds. It forwards each of them from the task
 /// that makes it send the message. One such task answers the calls to the bus ([`fdo`]), and sends
 /// its answer to each call in order. Another cleans up after a peer that goes, and there are
-/// others. The calls to the bus go to the queue of the task that answers them, as the messages for
-/// a peer go to its socket.
+/// others. The calls to the bus go to the queue of the task that answers them.
 ///
 /// A handle: cheap to clone, and all clones refer to the same peers. It stays on the thread that
 /// runs the bus, whose `LocalRuntime` runs every task of the bus.
+///
+/// [`User::charge`]: crate::user::User::charge
 #[derive(Clone, Debug)]
 pub struct Peers {
     inner: Rc<Inner>,
@@ -87,12 +88,16 @@ impl Peers {
     /// If the calling thread runs no `LocalRuntime`, which runs the task that answers the calls to
     /// the bus.
     pub fn new(guid: OwnedGuid) -> Self {
-        let users = Users::new(MAX_OBJECTS);
+        let outbox = Rc::new(Outbox::default());
+        let users = Users::with_make_room(Resources::MAX_PER_USER, {
+            let outbox = outbox.clone();
+            move || outbox.flush()
+        });
         let uid = crate::process::getuid();
         let chores = Chores::default();
         let (calls, queue) = fdo::Calls::new(chores.clone());
         let itself = Itself {
-            recipient: Recipient::bus(calls),
+            calls,
             served: Served::bus(),
             policy: PeerPolicy::unrestricted(),
         };
@@ -100,6 +105,7 @@ impl Peers {
             inner: Rc::new(Inner {
                 routing: RefCell::new(Routing::default()),
                 itself,
+                outbox,
                 users,
                 uid,
                 chores,
@@ -126,12 +132,6 @@ impl Peers {
         }
     }
 
-    /// Note a chore of the bus, under way until the returned guard is dropped. See
-    /// [`Chores::start`].
-    pub(crate) fn chore(&self) -> Chore {
-        self.inner.chores.start()
-    }
-
     /// The users of the peers.
     pub fn users(&self) -> &Users {
         &self.inner.users
@@ -147,8 +147,9 @@ impl Peers {
         routing.policy = policy;
     }
 
-    /// Have [`Peers::reload`] set the policy of the configuration that `read` returns: `read` reads
-    /// the configuration of the bus again, and may block, as it runs on a thread of its own.
+    /// Have [`Peers::reload`] set the policy and the limits of the configuration that `read`
+    /// returns: `read` reads the configuration of the bus again, and may block, as it runs on a
+    /// thread of its own.
     pub fn set_reload<F>(&self, read: F)
     where
         F: FnMut() -> Result<Config> + Send + 'static,
@@ -157,13 +158,13 @@ impl Peers {
     }
 
     /// Read the configuration of the bus again, as [`Peers::set_reload`] told how to, and have the
-    /// bus go by its policy, as [`Peers::set_policy`] does: nothing if the bus was not told how to.
+    /// bus go by its policy and its limits. This does nothing if the bus was not told how to.
     ///
     /// Another thread reads the configuration, and then the ids of the users and groups of the
     /// system, which the policy may name. The bus goes on forwarding the messages of its peers
     /// meanwhile. The thread of the bus then builds the policy, which shares its rules with the
     /// peers there, and has the bus go by it. The bus forwards no messages while it does that. If
-    /// reading fails, the bus goes on by the policy that it has.
+    /// reading fails, the bus goes on by the policy and the limits that it has.
     ///
     /// The bus reloads when it answers `ReloadConfig`. It answers that call as any call to it, one
     /// at a time, so a reload waits for the one before it. The next reload reads the configuration
@@ -186,6 +187,7 @@ impl Peers {
         };
         let policy = Policy::new(&config, &ids, self.inner.uid);
         self.set_policy(Rc::new(policy));
+        self.users().set_max(config.limits.max_per_user());
 
         Some(Ok(()))
     }
@@ -195,16 +197,15 @@ impl Peers {
         self.routing().policy.may_connect(uid, gids)
     }
 
-    /// Add a client that connected on `socket`, as an object of the user of `uid`.
+    /// Add a client that connected on `socket`, and charge its connection to the user of `uid`.
     ///
-    /// The client has `credentials`, as its socket reports them. The bus gives the client
-    /// `send_timeout` to take each message. The client authenticates by `credentials`.
+    /// The client has `credentials`, as its socket reports them, and authenticates by them.
     ///
     /// `uid` is the user of `credentials`, except for the clients of other users that the tests
     /// connect. The credentials of those clients are those of the user that runs the test.
     ///
-    /// The client is an object of its user from the start, as with dbus-broker, so the bus refuses
-    /// a client beyond the quota of its user before the client authenticates.
+    /// The connection is charged from the start. So the bus refuses a client beyond the quota of
+    /// its user before the client authenticates. dbus-broker does the same.
     ///
     /// A client whose handshake is still under way once the bus is done pausing, as it hands over,
     /// gets disconnected then, before it has a name: the bus hands over the clients that it paused,
@@ -215,16 +216,17 @@ impl Peers {
         id: usize,
         socket: std::os::unix::net::UnixStream,
         credentials: ConnectionCredentials,
-        send_timeout: Duration,
         uid: u32,
     ) -> Result<()> {
-        let charge = Charge::new(&self.inner.users, uid, uid)
-            .ok_or_else(|| anyhow!("the bus keeps as many objects for the user {uid} as it may"))?;
+        let user = self.users().user(uid);
+        let charge = user
+            .charge(&user, Connection::RESOURCES)
+            .ok_or_else(|| anyhow!("the bus keeps as much for the user {uid} as it may"))?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow
         // that the answer to `Hello` takes.
-        let handshake = Peer::new(guid, id, socket, credentials, send_timeout, charge);
+        let handshake = Peer::new(guid, id, socket, credentials, charge);
         // Dropping the handshake closes the connection, and lets go of the charge.
         #[cfg(target_os = "linux")]
         let Some(handshake) = self.unless_sealed(handshake).await
@@ -281,7 +283,9 @@ impl Peers {
         Some(uid == 0 || uid == self.inner.uid)
     }
 
-    pub async fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
+    /// Turn the peer `peer_name` into a monitor with `match_rules`, and return whether the bus has
+    /// that peer.
+    pub fn make_monitor(&self, peer_name: &UniqueName<'_>, match_rules: MatchRules) -> bool {
         let waiting = {
             let mut routing = self.routing_mut();
             // A monitor makes no calls and answers none, as with a peer that goes. The calls that
@@ -301,7 +305,7 @@ impl Peers {
 
             waiting
         };
-        if let Err(e) = self.finish_clean_up(&[], &waiting).await {
+        if let Err(e) = self.finish_clean_up(&[], &waiting) {
             warn!("Failed to answer the calls that waited on `{peer_name}`: {e}");
         }
 
@@ -313,19 +317,18 @@ impl Peers {
     /// The bus sends them in batches, one after the other. Each batch holds up to [`MAX_BATCH`]
     /// messages, and ends with the message that brings it to [`MAX_BATCH_BYTES`] or more, if any.
     /// The policy has its say on each message, and the monitors get each of them.
-    pub(crate) async fn send_from_bus(&self, msgs: &[Message]) {
+    ///
+    /// The bus tries to write each batch before it queues the next. So a burst of messages, such as
+    /// the signals of the names of a peer that goes, mostly takes up no more than a batch for a
+    /// client that reads. What the client's socket doesn't take at once still counts for the
+    /// client's user.
+    pub(crate) fn send_from_bus(&self, msgs: &[Message]) {
         for batch in batches(msgs) {
-            // A batch that fails to be routed may leave its messages in the outbox, so each batch
-            // gets its own outbox.
-            let mut outbox = Outbox::default();
-            match self
-                .route(&self.inner.itself.served, batch, &mut outbox)
-                .await
-            {
-                // The bus makes no calls, which it would refuse itself.
-                Ok(rejected) => debug_assert!(rejected.is_empty(), "the bus refused its own calls"),
-                Err(e) => warn!("Failed to send {} messages from the bus: {e}", batch.len()),
-            }
+            let Unforwarded { to_bus, rejected } = self.route(&self.inner.itself.served, batch);
+            debug_assert!(
+                to_bus.is_empty() && rejected.is_empty(),
+                "a call of the bus"
+            );
         }
     }
 
@@ -379,6 +382,8 @@ struct Inner {
     routing: RefCell<Routing>,
     /// The bus itself, as forwarding has it.
     itself: Itself,
+    /// The recipients that the bus has yet to write to. The accounts of the users flush it too.
+    outbox: Rc<Outbox>,
     /// The users of the peers.
     users: Users,
     /// The uid of the user that the bus itself runs as.
@@ -406,7 +411,7 @@ struct Inner {
 #[derive(Debug)]
 struct Itself {
     /// Where the calls to the bus go: the queue of the task that answers them.
-    recipient: Recipient,
+    calls: fdo::Calls,
     /// The bus, as the sender of its replies, errors and signals.
     served: Served,
     /// What the policy has for the bus: it may send and receive everything.

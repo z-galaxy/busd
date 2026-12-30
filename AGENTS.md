@@ -45,7 +45,9 @@ Dropping a zruntime `Task` cancels it, so a fire-and-forget task must call `.det
 The tasks share the state of the bus through `Rc`s and change it through `RefCell`s.
 Borrow those cells only in synchronous code, in the tests too. If a borrow is held across
 an `.await`, such as one of `Peers::routing()`, a task that borrows the same cell
-meanwhile panics, unless both borrows only read it.
+meanwhile panics, unless both borrows only read it. `User::charge` can write to the clients of
+the bus to make room for the charge. So don't hold a borrow of a connection's queue across it
+either.
 
 [zbus]: https://github.com/z-galaxy/zbus
 [zruntime]: https://github.com/z-galaxy/zruntime
@@ -103,19 +105,23 @@ argument parsing via clap). Key modules:
   tests restart busd through zoter's fake service manager, and the benchmark through a fake
   systemd of its own (`benches/bus/handover.rs`).
 - **`connection/`** — the bus's end of each client's connection: its reads (`read.rs`), the sender
-  field that they add to its messages (`sender.rs`), its writes (`write.rs`, and `Connection` in
-  `mod.rs`), its handshake (`handshake.rs`), its credentials, and, on Linux, its records for a
-  hand-over (`handover/mod.rs`).
+  field that they add to its messages (`sender.rs`), its writes (`Connection` in `mod.rs`, with the
+  queue of what is left to write in `write.rs`), its handshake (`handshake.rs`), its credentials,
+  and, on Linux, its records for a hand-over (`handover/mod.rs`). The bus never waits for a client
+  to read: a task of the connection writes what the client's socket doesn't take at once.
 - **`peer/`** — the state of one connection. A connection starts as a peer and can become a
   monitor (an eavesdropper); `client.rs` holds the state that both share.
 - **`peers/`** — the set of connected peers, as a handle that the bus and the task that answers
   the calls to it share. `routing.rs` holds the peers, the monitors, the name registry and the
   calls that wait for replies (`pending_calls.rs`) in one `RefCell`.
   `serve.rs` is the task that reads a peer's messages, `turns.rs` has the peers that keep the bus
-  busy take turns, `forward.rs` picks the recipients of each message, and `outbox.rs` collects what
-  a batch sends to each recipient. `chores.rs` counts the bus's own work, such as the calls to the
+  busy take turns, `forward.rs` picks the recipients of each message, and `outbox.rs` writes what a
+  batch queued for each recipient. `chores.rs` counts the bus's own work, such as the calls to the
   bus that it has yet to answer, which a hand-over waits for, `stats.rs` gathers the statistics, and
   `handover/mod.rs` builds and restores the state that goes to the next instance.
+- **`user.rs`** — the accounts of the users: how many bytes, file descriptors, match rules and
+  objects the bus keeps for the clients of each user, up to a maximum of each, and on behalf of
+  which users.
 - **`name_registry/`** — ownership of well-known bus names.
 - **`match_rules.rs`** — match-rule parsing and signal delivery.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one
@@ -126,7 +132,8 @@ argument parsing via clap). Key modules:
   and `Peer` (`peer.rs`) interfaces. `hook.rs` holds the bus's answers at gates, for the
   hand-over tests.
 - **`config/`** — bus configuration file parsing: `xml/mod.rs` (the `.conf` format),
-  `xml/parser.rs` (its parser), `policy.rs` and `rule.rs` (the access-control policy, as parsed).
+  `xml/parser.rs` (its parser), `policy.rs` and `rule.rs` (the access-control policy, as parsed),
+  and `limits.rs` (the limits that the bus goes by).
 - **`policy/`** — the access-control policy that the bus enforces, built from the parsed one:
   who may connect, own which names, and send and receive which messages; `ids.rs` resolves
   the names of users and groups.

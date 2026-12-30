@@ -74,10 +74,22 @@ fn config_parse_with_limit_ok() {
         "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
         <busconfig>
             <limit name="max_incoming_bytes">1000000000</limit>
+            <limit name="max_outgoing_bytes">1000000000</limit>
         </busconfig>
         "#;
 
-    Config::parse(input).expect("should parse XML input");
+    let config = Config::parse(input).expect("should parse XML input");
+
+    assert_eq!(
+        config,
+        Config {
+            limits: Limits {
+                max_outgoing_bytes: 1_000_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    );
 }
 
 #[test]

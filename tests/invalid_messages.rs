@@ -1,11 +1,12 @@
 #![cfg(feature = "testing")]
 
 use anyhow::ensure;
-use busd::testing::{connect, init_tracing, with_bus};
+use busd::testing::{connect, init_tracing, path_of, with_bus, RawClient};
 use futures_util::TryStreamExt;
 use ntest::timeout;
 use tracing::instrument;
 use zbus::{fdo::DBusProxy, message, names::OwnedUniqueName, MatchRule, Message, MessageStream};
+use zruntime::unblock;
 
 const PATH: &str = "/org/zbus/InvalidMessages";
 const INTERFACE: &str = "org.zbus.InvalidMessages";
@@ -29,6 +30,17 @@ fn missing_field() {
     init_tracing();
 
     busd::testing::block_on(with_bus(missing_field_));
+}
+
+/// A client that sends something other than a message gets disconnected, and the message that it
+/// sent before is passed on.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn no_message() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(no_message_));
 }
 
 /// A client that sends a signal with the interface that the specification reserves for local use
@@ -106,6 +118,33 @@ async fn missing_field_(address: String) -> anyhow::Result<()> {
         .build(&())?;
     sender.send(&reply).await?;
     sender.closed().await;
+    DBusProxy::new(&recipient).await?.get_id().await?;
+
+    Ok(())
+}
+
+async fn no_message_(address: String) -> anyhow::Result<()> {
+    let recipient = connect(&address).await?;
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .interface(INTERFACE)
+        .build()?;
+    let mut signals = MessageStream::for_match_rule(rule, &recipient, None).await?;
+    let path = path_of(&address);
+    let valid = signal("Valid", &[1, 0, 0, 0])?;
+
+    unblock(move || {
+        let (sender, _) = RawClient::connect(&path)?;
+        // No message starts with a 0 byte.
+        sender.send_with_fds(&[valid.data().bytes(), &[0; 16]].concat(), &[])?;
+
+        sender.disconnected().map_err(anyhow::Error::from)
+    })
+    .await?;
+    let msg = signals.try_next().await?.unwrap();
+    let header = msg.header();
+    let got = header.member().unwrap();
+    ensure!(got == "Valid", "the recipient got `{got}`");
     DBusProxy::new(&recipient).await?.get_id().await?;
 
     Ok(())

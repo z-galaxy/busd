@@ -82,7 +82,7 @@ fn listens_in_the_runtime_directory_by_default() {
     for dir in [&runtime_dir, &decoded] {
         fs::create_dir(dir).unwrap();
     }
-    write_config(&config, "");
+    write_config(&config, "", "");
     let mut command = Busd::command_with(config.to_str().unwrap(), None, None);
     command.env("XDG_RUNTIME_DIR", &runtime_dir);
     let mut busd = Busd::start(command);
@@ -198,7 +198,7 @@ fn reloads_its_configuration() {
     let s = Alphanumeric.sample_string(&mut rng(), 10);
     let address = address_of(&temp_dir().join(&s));
     let config = temp_dir().join(format!("{s}.conf"));
-    write_config(&config, r#"<allow own="*"/>"#);
+    write_config(&config, "", r#"<allow own="*"/>"#);
     let mut busd = Busd::start(Busd::command_with(
         config.to_str().unwrap(),
         Some(&address),
@@ -212,7 +212,7 @@ fn reloads_its_configuration() {
             .await
             .unwrap();
 
-        write_config(&config, r#"<deny own="*"/>"#);
+        write_config(&config, "", r#"<deny own="*"/>"#);
         call_bus(&client, "ReloadConfig", &()).await.unwrap();
         let refused = request_name(&client, "org.busd.Daemon.After").await;
         assert!(
@@ -232,6 +232,47 @@ fn reloads_its_configuration() {
             matches!(refused, Err(fdo::Error::AccessDenied(_))),
             "busd let go of its policy: {refused:?}"
         );
+    });
+
+    fs::remove_file(&config).unwrap();
+    let status = busd.stop(libc::SIGTERM);
+    assert!(status.success(), "busd exited with {status}");
+}
+
+/// busd keeps no more for a user than the limits of its configuration let it. `ReloadConfig` has it
+/// go by those of the configuration as it is then.
+#[test]
+#[timeout(30000)]
+fn goes_by_the_limits_of_its_configuration() {
+    let s = Alphanumeric.sample_string(&mut rng(), 10);
+    let config = temp_dir().join(format!("{s}.conf"));
+    // As many file descriptors for each user as `num_connections` connections take.
+    let limit_connections = |num_connections| {
+        let max_fds = num_connections * busd::connection::Connection::RESOURCES.num_fds;
+        let limits = format!(
+            r#"<limit name="max_connections_per_user">1</limit>
+            <limit name="max_outgoing_unix_fds">{max_fds}</limit>"#
+        );
+        write_config(&config, &limits, "");
+    };
+    limit_connections(2);
+    let mut busd = Busd::start(Busd::command_with(
+        config.to_str().unwrap(),
+        Some(&address_of(&temp_dir().join(&s))),
+        None,
+    ));
+    let address = busd.address();
+
+    zruntime::block_on(async {
+        let connect = || connection::Builder::address(address.clone()).build();
+        let first = connect().await.unwrap();
+        let _second = connect().await.unwrap();
+        assert!(connect().await.is_err(), "busd took a third client");
+
+        limit_connections(3);
+        call_bus(&first, "ReloadConfig", &()).await.unwrap();
+        let _third = connect().await.unwrap();
+        assert!(connect().await.is_err(), "busd took a fourth client");
     });
 
     fs::remove_file(&config).unwrap();
@@ -302,13 +343,14 @@ fn serves_its_clients_out_of_file_descriptors() {
     assert!(status.success(), "busd exited with {status}");
 }
 
-/// Write a configuration to `path` whose policy lets everyone send and receive everything, and
-/// has the rule `own` for the names that they ask for.
-fn write_config(path: &Path, own: &str) {
+/// Write a configuration with `limits` to `path`. Its policy lets everyone send and receive
+/// everything, and has the rule `own` for the names that they ask for.
+fn write_config(path: &Path, limits: &str, own: &str) {
     let config = format!(
         r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
         "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
         <busconfig>
+            {limits}
             <policy context="default">
                 <allow send_destination="*"/>
                 <allow eavesdrop="true"/>

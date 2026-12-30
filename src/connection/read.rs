@@ -1,7 +1,14 @@
 //! The reader of a client's messages.
 
 use std::{
-    borrow::Cow, collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc,
+    borrow::Cow,
+    cell::RefCell,
+    collections::VecDeque,
+    fmt,
+    future::poll_fn,
+    io, mem,
+    os::fd::{AsFd, OwnedFd},
+    rc::Rc,
     task::Poll,
 };
 
@@ -17,8 +24,12 @@ use super::{
     handshake::{write_answer, Server},
     num_queued,
     sender::add_sender,
+    write::{refuses_fds, Outgoing},
 };
-use crate::trace;
+use crate::{
+    debug, trace,
+    user::{Charge, Resources, User},
+};
 
 /// The reader of a client's messages.
 ///
@@ -39,6 +50,22 @@ use crate::trace;
 /// which most messages fit in. If that fills up, the reader asks the socket how many bytes it still
 /// holds, and reads those. If they leave a message unfinished, the other tasks of the bus have
 /// their turn before the reader goes on.
+///
+/// # What the bus keeps of messages that aren't whole
+///
+/// Like dbus-broker, the reader charges the client's user for what it keeps until it has whole
+/// messages. That is each file descriptor that no message took, and each message longer than 4 KiB,
+/// by its whole length from its start on. If the bus keeps as much for the user as it may already,
+/// that is an error.
+///
+/// What is left to write to the client counts for the user too. The client may have read since the
+/// bus last wrote to it. So before the reader charges anything, it writes to the client what the
+/// client's socket takes at once. If that write fails, the bus disconnects the client. What was
+/// left to write then no longer counts. The reader goes on with what the socket still holds.
+///
+/// On Linux, the file descriptors that the bus wrote to the client also count, until the client has
+/// read them. The write stops charging those that the client has read. Those that other clients of
+/// the user have read may count a little longer.
 ///
 /// # Flags
 ///
@@ -85,11 +112,18 @@ use crate::trace;
 ///   that its header counts;
 /// - EOF in the middle of a message;
 /// - too many FDs that wait;
+/// - [`io::ErrorKind::QuotaExceeded`], if the client sent more than the bus may keep for its user;
 /// - a read that fails.
 ///
 /// The error comes once, and nothing after it.
 pub struct Reader {
-    socket: Rc<UnixStream<Local>>,
+    pub(super) socket: Rc<UnixStream<Local>>,
+    /// What is left to write to the client. The client's [`Connection`] shares it.
+    ///
+    /// [`Connection`]: super::Connection
+    pub(super) outgoing: Rc<RefCell<Outgoing>>,
+    /// The client's user. The reader charges what it keeps to this user.
+    user: User,
     /// The sender for the messages without a sender field, if the reader adds the field.
     sender: Option<OwnedUniqueName>,
     /// The unread bytes, which were read and not taken yet: `buffer[start..end]`.
@@ -102,6 +136,9 @@ pub struct Reader {
     /// if the message is longer than that. The buffer holds nothing else then, and the message
     /// takes its allocation.
     size: usize,
+    /// The charge for the message that the reader is in the middle of, if the message is longer
+    /// than [`BUFFER_SIZE`].
+    long_message: Option<Charge>,
     /// How many bytes the socket still holds of those that it held when the reader last asked.
     ///
     /// `None` if the reader has to ask again. That is once a read that it made without asking
@@ -109,9 +146,9 @@ pub struct Reader {
     queued: Option<usize>,
     /// The file descriptors that came and that no message took, in the order that they came in.
     fds: Vec<OwnedFd>,
-    /// How many of `fds` came with each read whose file descriptors are still among them, oldest
-    /// first.
-    fd_sets: VecDeque<usize>,
+    /// The charge for those of `fds` that came with each read, oldest first. It tells how many
+    /// they are, too. A read that none of `fds` came with has none.
+    fd_sets: VecDeque<Charge>,
     /// Whether the kernel dropped file descriptors that came in, after which those that come
     /// close.
     fds_dropped: bool,
@@ -120,15 +157,18 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// The reader of the client at the other end of `socket`.
-    pub fn new(socket: Rc<UnixStream<Local>>) -> Self {
+    /// The reader of the client of `user` at the other end of `socket`.
+    pub fn new(socket: Rc<UnixStream<Local>>, user: User) -> Self {
         Self {
             socket,
+            outgoing: Rc::new(RefCell::new(Outgoing::new())),
+            user,
             sender: None,
             buffer: Vec::new(),
             start: 0,
             end: 0,
             size: BUFFER_SIZE,
+            long_message: None,
             queued: Some(0),
             fds: Vec::new(),
             fd_sets: VecDeque::new(),
@@ -137,47 +177,60 @@ impl Reader {
         }
     }
 
-    /// The reader of the client at the other end of `socket`, taken over from the previous
-    /// instance.
+    /// The reader of the client of `user` at the other end of `socket`, taken over from the
+    /// previous instance.
     ///
-    /// It yields `unread` first, and then what it reads from the socket. `unread` holds the bytes
-    /// that the previous instance read but no message took, from the start of a message. `fds`
-    /// holds the file descriptors that came with those bytes and that no message took.
-    /// `fds_dropped` is whether the kernel dropped FDs that came in before, after which those that
-    /// come close, as they did in the previous instance.
+    /// It yields the messages of `unread` first, and then what it reads from the socket. The
+    /// previous instance left `outgoing` to write to the client.
     ///
-    /// The FDs wait as one set, which stands for the sets that waited in the previous instance.
-    /// There was at least one such set, so no more sets wait here than waited there.
+    /// The FDs of `unread` wait as one set, which stands for the sets that waited in the previous
+    /// instance. There was at least one such set, so no more sets wait here than waited there.
+    ///
+    /// The previous instance charged the FDs to `user`, and also the message that the bytes are the
+    /// start of if [`Unread::message_charged`] is set. The reader charges the same, whatever the
+    /// quota of `user`.
     #[cfg(target_os = "linux")]
-    pub fn taken_over(
+    pub(super) fn taken_over(
         socket: Rc<UnixStream<Local>>,
-        mut unread: Vec<u8>,
-        fds: Vec<OwnedFd>,
-        fds_dropped: bool,
+        outgoing: Outgoing,
+        user: User,
+        unread: Unread,
     ) -> Self {
-        let size = match PrimaryHeader::parse_with_len(&unread) {
+        let Unread {
+            mut bytes,
+            fds,
+            fds_dropped,
+            message_charged,
+        } = unread;
+        let (size, long_message) = match PrimaryHeader::parse_with_len(&bytes) {
             // The previous instance was in the middle of a long message. The reader goes on with
             // it, in the same allocation.
-            Ok((_, len)) if unread.len() > BUFFER_SIZE => {
-                unread.reserve_exact(len.saturating_sub(unread.len()));
+            Ok((_, len)) if message_charged => {
+                bytes.reserve_exact(len.saturating_sub(bytes.len()));
+                let charge = user.charge_taken_over(user.uid(), Resources::bytes(len));
 
-                len
+                (len, Some(charge))
             }
             // An error comes again as the reader takes the message.
-            _ => BUFFER_SIZE,
+            _ => (BUFFER_SIZE, None),
         };
         let fd_sets = match fds.len() {
             0 => VecDeque::new(),
-            count => VecDeque::from([count]),
+            num_fds => {
+                VecDeque::from([user.charge_taken_over(user.uid(), Resources::fds(num_fds))])
+            }
         };
 
         Self {
             socket,
+            outgoing: Rc::new(RefCell::new(outgoing)),
+            user,
             sender: None,
             start: 0,
-            end: unread.len(),
-            buffer: unread,
+            end: bytes.len(),
+            buffer: bytes,
             size,
+            long_message,
             queued: Some(0),
             fds,
             fd_sets,
@@ -249,25 +302,22 @@ impl Reader {
         self.start < self.end || num_queued(&self.socket).is_ok_and(|num_bytes| num_bytes > 0)
     }
 
-    /// The unread bytes, from the start of a message, and their file descriptors that no message
-    /// took, in the order that they came in, for the next instance to take over.
+    /// What the reader read and no message took, for the next instance to take over.
     ///
     /// If the reader is in the middle of a message longer than it reads at a time, the unread bytes
     /// are the bytes of that message that came in, along with the sender field if the reader added
     /// it. Otherwise, they are what the reader read after the last message that it yielded.
     #[cfg(target_os = "linux")]
-    pub fn into_unread(mut self) -> (Vec<u8>, Vec<OwnedFd>) {
+    pub(super) fn into_unread(mut self) -> Unread {
         self.compact();
         self.buffer.truncate(self.end);
 
-        (self.buffer, self.fds)
-    }
-
-    /// Whether the kernel dropped file descriptors that came in, after which those that come close,
-    /// for the next instance to go on with.
-    #[cfg(target_os = "linux")]
-    pub(super) fn fds_dropped(&self) -> bool {
-        self.fds_dropped
+        Unread {
+            bytes: self.buffer,
+            fds: self.fds,
+            fds_dropped: self.fds_dropped,
+            message_charged: self.long_message.is_some(),
+        }
     }
 
     /// Whether the client closed its end of the socket or shut its writes down, the bus shut the
@@ -276,7 +326,7 @@ impl Reader {
     /// It doesn't wait, and it is false where the socket can't be asked.
     #[cfg(target_os = "linux")]
     pub fn is_closed(&self) -> bool {
-        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::fd::AsRawFd;
 
         let mut fd = libc::pollfd {
             fd: self.socket.as_fd().as_raw_fd(),
@@ -399,7 +449,7 @@ impl Reader {
 
     /// Take the next message out of the buffer, if the buffer holds it whole.
     ///
-    /// If the buffer is too small for the message, it makes room for it.
+    /// If the buffer is too small for the message, this makes room for it, and charges its length.
     fn take_message(&mut self) -> zbus::Result<Option<Message>> {
         let buffered = &self.buffer[self.start..self.end];
         if buffered.len() < MIN_MESSAGE_SIZE {
@@ -415,7 +465,9 @@ impl Reader {
                     start
                 });
                 // The message is as much longer than it was as its start is.
-                self.size = len + start.len() - buffered.len();
+                let len = len + start.len() - buffered.len();
+                self.long_message = Some(self.charge(Resources::bytes(len))?);
+                self.size = len;
                 self.start = 0;
                 self.end = start.len();
                 self.buffer = start;
@@ -425,6 +477,7 @@ impl Reader {
         }
 
         self.size = BUFFER_SIZE;
+        self.long_message = None;
         let message = if len > BUFFER_SIZE && len == self.buffer.len() {
             // The message has the buffer to itself, and takes its allocation.
             Cow::Owned(mem::take(&mut self.buffer))
@@ -461,9 +514,9 @@ impl Reader {
     /// Read what the socket holds into the room after the bytes in the buffer, and return how many
     /// bytes came, 0 at EOF.
     ///
-    /// The file descriptors that came join those that wait, as their own set. If [`MAX_FD_SETS`]
-    /// sets wait already, that is an error. Once the kernel dropped some that came in, those that
-    /// come close instead: see [`Reader`].
+    /// The file descriptors that came join those that wait, as their own set. They are charged to
+    /// the client's user. If [`MAX_FD_SETS`] sets wait already, that is an error. Once the kernel
+    /// dropped some that came in, those that come close instead: see [`Reader`].
     ///
     /// A read is made only once the buffer holds no whole message or line. So the buffer isn't full
     /// then.
@@ -513,11 +566,50 @@ impl Reader {
                     "too many file descriptors that no message counts",
                 ));
             }
-            self.fd_sets.push_back(fds.len());
+            let charge = self.charge(Resources::fds(fds.len()))?;
+            self.fd_sets.push_back(charge);
             self.fds.append(&mut fds);
         }
 
         Ok(read)
+    }
+
+    /// Charge `amounts` to the client's user, for what the bus keeps of what the client sent.
+    ///
+    /// This first writes what is left for the client, as far as the client's socket takes it at
+    /// once. It fails with [`io::ErrorKind::QuotaExceeded`] if the bus would still keep more for
+    /// the user than it may.
+    fn charge(&self, amounts: Resources) -> io::Result<Charge> {
+        self.write_outgoing();
+
+        self.user.charge(&self.user, amounts).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                format!(
+                    "the bus keeps as much for the user {} as it may",
+                    self.user.uid()
+                ),
+            )
+        })
+    }
+
+    /// Write what is left to write to the client, as far as the client's socket takes it at once.
+    ///
+    /// If the write fails, the bus disconnects the client. If Linux refuses to pass the file
+    /// descriptors of a message, that message stays in the queue. The bus drops it later.
+    fn write_outgoing(&self) {
+        let mut outgoing = self.outgoing.borrow_mut();
+        match outgoing.write(self.socket.as_fd()) {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || refuses_fds(&e) => (),
+            Err(e) => {
+                debug!(
+                    "Disconnecting a client of the user {}, as a write to it failed: {e}",
+                    self.user.uid()
+                );
+                outgoing.disconnect(&self.socket);
+            }
+        }
     }
 
     /// Move the bytes in the buffer to its start.
@@ -547,11 +639,12 @@ impl Reader {
         };
         let mut taken = waiting - self.fds.len();
         while let Some(set) = self.fd_sets.front_mut() {
-            if *set > taken {
-                *set -= taken;
+            let num_fds = set.amounts().num_fds;
+            if num_fds > taken {
+                set.release(Resources::fds(taken));
                 break;
             }
-            taken -= *set;
+            taken -= num_fds;
             self.fd_sets.pop_front();
         }
 
@@ -563,9 +656,11 @@ impl fmt::Debug for Reader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
             .field("socket", &self.socket)
+            .field("user", &self.user.uid())
             .field("sender", &self.sender)
             .field("buffered", &(self.end - self.start))
             .field("size", &self.size)
+            .field("long_message", &self.long_message)
             .field("queued", &self.queued)
             .field("fds", &self.fds.len())
             .field("fd_sets", &self.fd_sets)
@@ -573,6 +668,22 @@ impl fmt::Debug for Reader {
             .field("ended", &self.ended)
             .finish()
     }
+}
+
+/// What a [`Reader`] read and no message took.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct Unread {
+    /// The bytes, from the start of a message.
+    pub(super) bytes: Vec<u8>,
+    /// The file descriptors that came with the bytes, in the order that they came in.
+    pub(super) fds: Vec<OwnedFd>,
+    /// Whether the kernel dropped file descriptors that came in, after which those that come
+    /// close: see [`Reader`].
+    pub(super) fds_dropped: bool,
+    /// Whether the reader charged the client's user for the message that the bytes are the start
+    /// of.
+    pub(super) message_charged: bool,
 }
 
 /// The error of a message that lacks file descriptors, once the kernel dropped some that came in.

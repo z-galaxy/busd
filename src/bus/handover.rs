@@ -25,6 +25,7 @@ use crate::{
         Peers,
     },
     policy::Policy,
+    user::Resources,
 };
 
 impl Bus {
@@ -50,9 +51,9 @@ impl Bus {
     /// clients that connect, in the socket that the bus listens on. A client that goes meanwhile,
     /// by the time that the bus is done with what it took, has what it sent before it went taken,
     /// and the bus cleans up after it, as after any client that goes. The bus does the same after a
-    /// client that it disconnected because a send to the client failed, since it hands over no such
-    /// client. One that goes after that, as it closes its end, is handed over with what it sent,
-    /// for the next instance to pass that on, and clean up after it. The clients still in the
+    /// client that it disconnected because a write to the client failed, since it hands over no
+    /// such client. One that goes after that, as it closes its end, is handed over with what it
+    /// sent, for the next instance to pass that on, and clean up after it. The clients still in the
     /// middle of their handshakes have [`STOP_TIMEOUT`] to finish them, and get disconnected if
     /// they don't.
     ///
@@ -101,14 +102,12 @@ impl Bus {
     /// replies, from where their bus left them. Those whose connections `handover` lacks went
     /// meanwhile, so the bus cleans up after them as after any client that goes.
     ///
-    /// The bus gives each client `send_timeout` to take a message, as [`Bus::set_send_timeout`]
-    /// sets it, the clients of `handover` included, from the start: the bus writes each of those
-    /// what the previous instance left unwritten as soon as it serves them, within that time. It
-    /// goes by `policy` from the start too, as [`Bus::set_policy`] sets it, so that the policy has
-    /// its say on the first message of each client of `handover`. Its other settings, such as
-    /// [`Bus::set_max_objects_per_user`], are those of a new bus, and apply to the clients that it
-    /// took over too, once set on the returned bus. The objects that it took over count, even
-    /// beyond a maximum that is lower than the previous one.
+    /// The bus goes by `policy` from the start, as [`Bus::set_policy`] sets it, so that the policy
+    /// has its say on the first message of each client of `handover`. It also keeps up to
+    /// `max_per_user` for each user from the start, as [`Bus::set_max_per_user`] sets it. What it
+    /// takes over for each user counts, even beyond a maximum that is lower than the previous one.
+    /// The returned bus has yet to be told how to read its configuration again
+    /// ([`Bus::set_reload`]).
     ///
     /// The calls to the bus that the previous instance didn't take are still in the connections of
     /// their clients, with everything else that the previous instance didn't take of them. The bus
@@ -116,8 +115,8 @@ impl Bus {
     pub async fn take_over(
         handover: Handover,
         listener: Option<OwnedFd>,
-        send_timeout: Duration,
         policy: Rc<Policy>,
+        max_per_user: Resources,
     ) -> Result<Self> {
         let state = handover.state;
         let (listener, bound) = match (listener, handover.listener) {
@@ -132,6 +131,7 @@ impl Bus {
         let peers = Peers::new(guid.clone());
         // Before the bus has the clients of the hand-over, which it serves as soon as it has them.
         peers.set_policy(policy);
+        peers.users().set_max(max_per_user);
         let clients: HashMap<_, _> = handover
             .clients
             .into_iter()
@@ -143,10 +143,9 @@ impl Bus {
             names: state.names,
             pending_calls: state.pending_calls,
         };
-        peers.restore(snapshot, clients, send_timeout).await?;
+        peers.restore(snapshot, clients).await?;
         let mut bus = Self::with_peers(listener, address, guid, peers);
         bus.next_id = last_id;
-        bus.set_send_timeout(send_timeout);
 
         Ok(bus)
     }

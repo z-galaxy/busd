@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use busd::testing::{address_of, socket_path, within, WAIT};
+use busd::testing::{address_of, call_bus, socket_path, within, WAIT};
 use futures_util::StreamExt;
 use ntest::timeout;
 use rand::{
@@ -104,17 +104,10 @@ fn restart_with_calls_to_the_bus_on_their_way() {
     systemd.until_ready();
     let client = Client::connect(&address, None);
     let mut messages = MessageStream::from(&client.connection);
-    let call = |member: &str, name: String| {
-        Message::method_call("/org/freedesktop/DBus", member)
-            .destination("org.freedesktop.DBus")
-            .interface("org.freedesktop.DBus")
-            .build(&name)
-            .unwrap()
-    };
     // And one more, once the next instance runs, whose reply comes right after the others if none
     // comes twice.
     let calls: Vec<_> = (0..=CALLS_ON_THEIR_WAY)
-        .map(|i| call("NameHasOwner", format!("{NAME}{i}")))
+        .map(|i| call_bus("NameHasOwner", &format!("{NAME}{i}")).unwrap())
         .collect();
     let (last, on_their_way) = calls.split_last().unwrap();
     // The client takes the replies as they come, so that the bus never waits for it.
@@ -715,11 +708,7 @@ impl FdClient {
         expect_line(&mut stream, "AGREE_UNIX_FD")?;
         stream.write_all(b"BEGIN\r\n")?;
 
-        let hello = Message::method_call("/org/freedesktop/DBus", "Hello")
-            .destination("org.freedesktop.DBus")
-            .interface("org.freedesktop.DBus")
-            .build(&())
-            .unwrap();
+        let hello = call_bus("Hello", &()).unwrap();
         let mut bytes = hello.data().bytes();
         // A message takes no more than `SCM_MAX_FD` file descriptors, so more go in more of them,
         // each with a byte of the call, but for the last, which goes with the rest.

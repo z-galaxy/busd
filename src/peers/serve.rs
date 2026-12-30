@@ -12,12 +12,12 @@ use zbus::{
 };
 use zruntime::EventListener;
 
-use super::{outbox::Outbox, pending_calls::PendingCall, Peers};
+use super::{pending_calls::PendingCall, Peers};
 use crate::{
     connection::Reader,
     debug, fdo,
     name_registry::NameOwnerChanged,
-    peer::{unique_name, Invalid, Peer, Stream, BUS_ID},
+    peer::{unique_name, Invalid, Monitor, Peer, Stream, BUS_ID},
     trace, warn,
 };
 
@@ -31,7 +31,6 @@ impl Peers {
         served: Served,
     ) -> Result<()> {
         let mut batch = Vec::new();
-        let mut outbox = Outbox::default();
         let mut turn = self.inner.turns.start();
         // Whether the peer became a monitor, or the bus pauses to hand over, rather than the peer
         // went.
@@ -94,13 +93,11 @@ impl Peers {
                 }
             }
 
-            self.forward(&served, &batch, &mut outbox).await?;
+            self.forward(&served, &batch).await?;
             batch.clear();
             if let Some(violation) = violation {
-                warn!(
-                    "Disconnecting `{}`, as it sent {violation}",
-                    served.unique_name
-                );
+                warn!("Disconnecting `{}`, as {violation}", served.unique_name);
+                self.disconnect(&served.unique_name);
 
                 break false;
             }
@@ -116,11 +113,10 @@ impl Peers {
         }
         trace!("Peer `{}` disconnected", served.unique_name);
 
-        // The bus sends what follows on its own, which a hand-over has to wait for.
-        let _chore = self.chore();
         // Stream is done means the peer disconnected, unless the peer sent a message that gets it
         // disconnected. Remove it from the list of peers, or from that of the monitors if it became
-        // one meanwhile: that, and the end of its stream, close its connection.
+        // one meanwhile. That, and the end of its stream, close its connection, once the peer took
+        // what is left to write to it.
         let left = {
             let mut routing = self.routing_mut();
             match routing.remove_peer(served.unique_name.as_str()) {
@@ -145,7 +141,7 @@ impl Peers {
         self.inner.paused_changed.notify(usize::MAX);
 
         match left {
-            Some((names_changes, waiting)) => self.finish_clean_up(&names_changes, &waiting).await,
+            Some((names_changes, waiting)) => self.finish_clean_up(&names_changes, &waiting),
             None => Ok(()),
         }
     }
@@ -217,13 +213,15 @@ impl Peers {
 
             return;
         };
-        if let Some(Ok(_)) = msg {
-            warn!(
-                "Monitor {} sent a message, which is against the rules.",
-                unique_name
-            );
+        if let Some(msg) = msg {
+            match msg {
+                Ok(_) => warn!("Monitor {unique_name} sent a message, which is against the rules."),
+                Err(e) => warn!("Failed to read from the monitor {unique_name}: {e}"),
+            }
+            self.disconnect(&unique_name);
         }
-        // Removing the monitor, and letting go of its reader, close its connection.
+        // Removing the monitor, and letting go of its reader, close its connection, once the
+        // monitor took what is left to write to it.
         self.routing_mut().monitors.remove(&unique_name);
         // A pause waits for the monitor no more.
         #[cfg(target_os = "linux")]
@@ -234,7 +232,7 @@ impl Peers {
     /// Finish cleaning up after peers that went, or a peer that became a monitor: signal
     /// `names_changes`, the changes of the owners of their names, and then answer `waiting`, the
     /// calls that waited for their replies, with errors.
-    pub(super) async fn finish_clean_up(
+    pub(super) fn finish_clean_up(
         &self,
         names_changes: &[NameOwnerChanged],
         waiting: &[PendingCall],
@@ -245,9 +243,20 @@ impl Peers {
         for call in waiting {
             msgs.push(call.no_reply()?);
         }
-        self.send_from_bus(&msgs).await;
+        self.send_from_bus(&msgs);
 
         Ok(())
+    }
+
+    /// Close the connection of the client `unique_name`, a peer or a monitor, right away: what is
+    /// left to write to it goes nowhere.
+    fn disconnect(&self, unique_name: &OwnedUniqueName) {
+        let routing = self.routing();
+        let peer = routing.peers.get(unique_name).map(Peer::client);
+        let client = peer.or_else(|| routing.monitors.get(unique_name).map(Monitor::client));
+        if let Some(client) = client {
+            client.connection().close();
+        }
     }
 }
 
@@ -283,11 +292,9 @@ pub const MAX_BATCH: usize = 16;
 /// How many bytes of a peer's messages a batch takes before it ends.
 ///
 /// A batch ends with the message that brings it to this or more, so its messages before the last
-/// come to less than this. The time limit of a send to a client,
-/// [`SEND_TIMEOUT`](crate::peer::SEND_TIMEOUT), covers all the messages of a batch that go to the
-/// client, rather than one message, so a client has to take less than this much more within the
-/// time limit than if the bus sent it each message on its own. Messages of up to 1 KiB still go up
-/// to [`MAX_BATCH`] in a batch.
+/// come to less than this. The turn of a peer only ends between two batches. So this keeps a peer
+/// that sends large messages from holding the others up for long. Messages of up to 1 KiB still go
+/// up to [`MAX_BATCH`] in a batch.
 pub const MAX_BATCH_BYTES: usize = 16 * 1024;
 
 impl PendingCall {

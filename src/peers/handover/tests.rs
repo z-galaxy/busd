@@ -30,9 +30,8 @@ use crate::{
         QUEUED,
     },
     match_rules::MatchRules,
-    peer::SEND_TIMEOUT,
     peers::MAX_BATCH_BYTES,
-    user::Charge,
+    testing::call_bus,
 };
 
 /// A client that sends a last signal and shuts its writes down, once the bus settled, but before it
@@ -93,13 +92,13 @@ fn last_signal_of_a_client_that_closes_its_end_is_handed_over() {
     });
 }
 
-/// A client that sends a last signal and goes while the bus settles, and that a send of the
+/// A client that sends a last signal and goes while the bus settles, and that a write of the
 /// bus fails to then, as it went, has its signal passed on all the same, though the bus is
 /// disconnecting it, and is cleaned up after: the bus hands over no client that it disconnects,
 /// so it serves the client to the end of its input, as any client that went.
 #[test]
 #[timeout(30000)]
-fn last_signal_of_a_client_that_a_send_fails_to_is_passed_on() {
+fn last_signal_of_a_client_that_a_write_fails_to_is_passed_on() {
     crate::testing::block_on(async {
         let bus = Bus::for_address(Some(&address())).await.unwrap();
         let peers = bus.peers().clone();
@@ -206,7 +205,7 @@ fn bus_hands_over_once_the_calls_under_way_are_answered() {
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
-        let ping = call_bus("GetId").build(&()).unwrap();
+        let ping = call_bus("GetId", &()).unwrap();
         caller.send(&ping).await.unwrap();
         let replies = replies_until(&mut messages, &pass, &ping).await;
         assert_eq!(replies, [&pass, &ping].map(serial));
@@ -249,7 +248,7 @@ fn signal_that_follows_a_reply_is_part_of_the_call() {
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
-        let ping = call_bus("GetId").build(&()).unwrap();
+        let ping = call_bus("GetId", &()).unwrap();
         caller.send(&ping).await.unwrap();
         let mut got = Vec::new();
         loop {
@@ -316,9 +315,7 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
         .unwrap();
     caller.send(&pass).await.unwrap();
     peers.hook().gate.reached().await;
-    let calls: Vec<_> = (0..MANY)
-        .map(|_| call_bus("GetId").build(&()).unwrap())
-        .collect();
+    let calls: Vec<_> = (0..MANY).map(|_| call_bus("GetId", &()).unwrap()).collect();
     caller.send_all(&calls).await.unwrap();
     // The queue is full, and a call waits for room in it, besides the call under way. Each of
     // these calls is a chore of the bus.
@@ -343,7 +340,7 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
     let _next = handed_over.take_over(carry).await;
     // And nothing twice: the reply to a call made now, and a signal emitted now, come right after
     // the others.
-    let ping = call_bus("GetId").build(&()).unwrap();
+    let ping = call_bus("GetId", &()).unwrap();
     caller.send(&ping).await.unwrap();
     caller
         .emit_signal(None::<()>, GATED_PATH, GATED_INTERFACE, "Passed", &MANY)
@@ -389,8 +386,8 @@ fn reload_under_way_holds_a_hand_over_up() {
         let peers = bus.peers().clone();
         let (caller, _socket) = connect(&bus, 1).await;
         let mut messages = MessageStream::from(&caller);
-        let reload = call_bus("ReloadConfig").build(&()).unwrap();
-        let get_id = call_bus("GetId").build(&()).unwrap();
+        let reload = call_bus("ReloadConfig", &()).unwrap();
+        let get_id = call_bus("GetId", &()).unwrap();
 
         caller.send(&reload).await.unwrap();
         caller.send(&get_id).await.unwrap();
@@ -532,13 +529,13 @@ fn peer_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
         caller.send(&pass).await.unwrap();
         peers.hook().gate.reached().await;
         let calls: Vec<_> = (0..QUEUED.get())
-            .map(|_| call_bus("GetId").build(&()).unwrap())
+            .map(|_| call_bus("GetId", &()).unwrap())
             .collect();
         caller.send_all(&calls).await.unwrap();
         until(|| peers.inner.chores.running() == QUEUED.get() + 1).await;
         // The peer calls the bus, and sends an invalid header after the call. The task that serves
         // it takes both in one batch, and waits for room in the queue.
-        let get_id = call_bus("GetId").build(&()).unwrap();
+        let get_id = call_bus("GetId", &()).unwrap();
         let mut bytes = get_id.data().to_vec();
         bytes.extend([b'x'; 16]);
         socket.write_all(&bytes).unwrap();
@@ -609,10 +606,9 @@ fn monitor_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
         let peers = bus.peers().clone();
         let (client, socket) = connect(&bus, 1).await;
         let name = client.unique_name().unwrap().clone();
-        assert!(peers.make_monitor(&name, MatchRules::default()).await);
-        // The bus is done with what it sent as the client connected, and became a monitor, and,
-        // once the runtime ran what was ready, the task that serves the monitor waits for it to
-        // send something.
+        assert!(peers.make_monitor(&name, MatchRules::default()));
+        // The bus is done with what it sent as the client connected, and, once the runtime ran what
+        // was ready, the task that serves the monitor waits for it to send something.
         peers.inner.chores.done().await;
         let mut yielded = false;
         until(|| mem::replace(&mut yielded, true)).await;
@@ -659,13 +655,14 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
     crate::testing::block_on(async {
         let bus = Bus::for_address(Some(&address())).await.unwrap();
         let peers = bus.peers().clone();
-        // The client is the one object of its user.
-        peers.users().set_max_objects(1);
+        // The bus keeps one connection for the user of the client at most.
+        let connection = crate::connection::Connection::RESOURCES;
+        peers.users().set_max(connection);
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let uid = crate::process::getuid();
         let credentials = ConnectionCredentials::from_socket(&theirs).unwrap();
-        let adding = peers.add(bus.guid(), 1, theirs, credentials, SEND_TIMEOUT, uid);
+        let adding = peers.add(bus.guid(), 1, theirs, credentials, uid);
         let cutting_off = async {
             // The client authenticates, but never begins.
             let mut ours = unblock(move || {
@@ -687,7 +684,8 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
                 ours
             })
             .await;
-            assert!(Charge::new(peers.users(), uid, uid).is_none());
+            let user = peers.users().user(uid);
+            assert!(user.charge(&user, connection).is_none());
             peers.pause(Duration::from_millis(100)).await.unwrap();
             // A bus that still had the client would answer this, and keep the connection.
             let (answer, ended) = unblock(move || {
@@ -713,14 +711,15 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
 
         let (added, ()) = join(adding, cutting_off).await;
         added.unwrap();
+        let user = peers.users().user(uid);
         assert!(
-            Charge::new(peers.users(), uid, uid).is_some(),
+            user.charge(&user, connection).is_some(),
             "the client is still charged to its user"
         );
     });
 }
 
-/// A client that the bus disconnects once it has paused, because a send to the client fails, isn't
+/// A client that the bus disconnects once it has paused, because a write to the client fails, isn't
 /// handed over. The bus leaves it out, for the next instance to clean up after it as after a client
 /// that went.
 #[test]
@@ -733,22 +732,14 @@ fn client_that_the_bus_disconnects_once_it_paused_is_left_out() {
         let name = receiver.unique_name().unwrap().to_string();
         peers.pause(STOP_TIMEOUT).await.unwrap();
         peers.settle().await;
-        {
-            // The test lets go of the recipient once the send is done, as a send of the bus does.
-            let recipient = peers
-                .routing()
-                .peers
-                .get(name.as_str())
-                .map(|peer| peer.client().recipient())
-                .unwrap();
-
-            // The receiver shut its end down, so the send to it fails.
-            socket.shutdown(Shutdown::Both).unwrap();
-            let signal = Message::signal("/org/zbus/Test", "org.zbus.Test", "Gone")
-                .build(&())
-                .unwrap();
-            recipient.send(&[signal]).await;
-        }
+        // The receiver shut its end down, so the write to it fails.
+        socket.shutdown(Shutdown::Both).unwrap();
+        let signal = Message::signal(fdo::PATH, fdo::BUS_NAME, "Gone")
+            .sender(fdo::BUS_NAME)
+            .destination(name)
+            .build(&())
+            .unwrap();
+        peers.send_from_bus(&[signal]);
         let (snapshot, clients) = peers.hand_over();
         assert!(
             clients.iter().all(|client| client.id != 1),
@@ -764,8 +755,7 @@ fn client_that_the_bus_disconnects_once_it_paused_is_left_out() {
 /// closes the connection instead, which disconnects the client. Whoever holds the connection then
 /// sends nothing more to the client. The bus leaves the client out, and the next instance cleans up
 /// after it as after a client that went. Nothing in the bus but the client holds its connection
-/// once the bus is paused and settled, since the bus sends nothing then and has let go of what it
-/// sent.
+/// once the bus is paused, since no task writes to the client then.
 #[test]
 #[timeout(30000)]
 fn client_whose_connection_is_still_held_is_disconnected() {
@@ -776,12 +766,11 @@ fn client_whose_connection_is_still_held_is_disconnected() {
         let name = receiver.unique_name().unwrap().to_string();
         peers.pause(STOP_TIMEOUT).await.unwrap();
         peers.settle().await;
-        // The clone holds the client's connection, as a send to the client does while it lasts.
-        let _recipient = peers
+        let _connection = peers
             .routing()
             .peers
             .get(name.as_str())
-            .map(|peer| peer.client().recipient())
+            .map(|peer| peer.client().connection().clone())
             .unwrap();
 
         let (snapshot, clients) = peers.hand_over();
@@ -852,10 +841,7 @@ impl HandedOver {
             })
             .collect();
         let peers = Peers::new(guid);
-        peers
-            .restore(snapshot, clients, SEND_TIMEOUT)
-            .await
-            .unwrap();
+        peers.restore(snapshot, clients).await.unwrap();
 
         peers
     }
@@ -930,13 +916,6 @@ async fn replies_until(
     }
 }
 
-/// A call to the bus of `member` of its interface, to build with its body.
-fn call_bus(member: &str) -> message::Builder<'_> {
-    Message::method_call(fdo::PATH, member)
-        .interface(fdo::BUS_NAME)
-        .destination(fdo::BUS_NAME)
-}
-
 /// The serial of `msg`.
 fn serial(msg: &Message) -> NonZeroU32 {
     msg.primary_header().serial_num()
@@ -965,9 +944,7 @@ async fn connect(bus: &Bus, id: usize) -> (Connection, UnixStream) {
     let socket = ours.try_clone().unwrap();
     let uid = crate::process::getuid();
     let credentials = ConnectionCredentials::from_socket(&theirs).unwrap();
-    let adding = bus
-        .peers()
-        .add(bus.guid(), id, theirs, credentials, SEND_TIMEOUT, uid);
+    let adding = bus.peers().add(bus.guid(), id, theirs, credentials, uid);
     let connecting = connection::Builder::unix_stream(ours).build();
     let (added, conn) = join(adding, connecting).await;
     added.unwrap();

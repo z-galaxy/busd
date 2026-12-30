@@ -343,6 +343,7 @@ mod tests {
             fd::AsRawFd,
             unix::net::{SocketAddr, UnixListener, UnixStream},
         },
+        thread,
     };
 
     use ntest::timeout;
@@ -353,12 +354,18 @@ mod tests {
     /// A socket file that no one listens on gets replaced, but not one that a bus listens on, nor a
     /// file of another kind.
     #[test]
+    #[timeout(10000)]
     fn bind_replaces_a_stale_socket_file() {
         let path = socket_path();
         let addr = SocketAddr::from_pathname(&path).unwrap();
         // A listener that goes leaves its file behind.
         UnixListener::bind_addr(&addr).unwrap();
         assert!(path.exists());
+        // If another test starts a process meanwhile, that one holds a copy of the listener until
+        // it runs its own program. The listener only closes then.
+        while matches!(Probe::of(&addr), Probe::InUse) {
+            thread::yield_now();
+        }
 
         {
             let _listener = bind(&addr).unwrap();

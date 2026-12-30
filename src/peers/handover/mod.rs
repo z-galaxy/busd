@@ -40,13 +40,11 @@ impl Peers {
     /// for the bus to have answered them. The calls that the tasks didn't take stay with the
     /// connections of their clients, and go to the next instance with those connections.
     ///
-    /// From now on, no send to a client waits for the client to take what the bus sends it. What a
-    /// client doesn't take goes along with the hand-over of its connection, and the next instance
-    /// writes it to the client first. The bus also stops writing to a client what the previous
-    /// instance left unwritten, if that write is still under way ([`Client::flush`]), just as it
-    /// stops the sends. So a client that doesn't read holds up no hand-over. Once the bus is
-    /// paused, it takes no more clients: if a client's handshake is still under way by then, the
-    /// bus disconnects it at once, as [`Peers::add`] says.
+    /// From now on, the bus writes to a client only what its socket takes at once
+    /// ([`Client::pause`]). What is left to write goes along with the hand-over of its connection,
+    /// and the next instance writes it to the client first. So a client that doesn't read holds up
+    /// no hand-over. Once the bus is paused, it takes no more clients: if a client's handshake is
+    /// still under way by then, the bus disconnects it at once, as [`Peers::add`] says.
     pub(crate) async fn pause(&self, timeout: Duration) -> Result<()> {
         let runtime = runtime::local()?;
         let deadline = Instant::now() + timeout;
@@ -115,11 +113,9 @@ impl Peers {
     /// Wait for the bus to settle: to have no chores under way, such as its clean-up after a
     /// client that went, or calls to the bus that it has yet to answer.
     ///
-    /// A hand-over waits for this once the bus is paused, so the bus only has its own work to
-    /// finish, as nothing new comes in for it to do, but for what the clients that went meanwhile
-    /// sent before that, which it takes, as [`Peers::serve_gone`] says: those that closed their
-    /// ends, and those that the bus disconnected, as they didn't take what it sent them in time, or
-    /// as a send to them failed, as one to a client that went does.
+    /// A hand-over waits for this once the bus is paused. So the bus mostly has its own work to
+    /// finish. Once paused, the bus still drains messages from clients that closed their sockets,
+    /// shut down their writes or were disconnected by the bus. See [`Peers::serve_gone`].
     ///
     /// Each call to the bus is a chore from the moment its caller's task queues it until the bus
     /// has sent the reply and the signals that follow the reply. So the bus answers every call that
@@ -197,7 +193,7 @@ impl Peers {
             .map(PendingCallState::from)
             .collect();
         // The bus takes no more calls.
-        self.inner.itself.recipient.hand_over();
+        self.inner.itself.calls.close();
         let clients = handed_over
             .into_iter()
             .filter_map(|client| {
@@ -226,15 +222,15 @@ impl Peers {
     /// after any peer that goes, and after those whose connections it fails to serve as well. It
     /// fails, if at all, before it serves any client.
     ///
-    /// What the instance that handed a client over sent it, and the client didn't take, goes to the
-    /// client first, as the client takes it: a client that doesn't take it within `send_timeout`
-    /// gets disconnected, as when a send to it times out. What is left of it once the bus pauses,
-    /// to hand over in turn, goes on with that hand-over.
+    /// What the instance that handed a client over left to write to it goes to the client first:
+    /// see [`Connection::flush`]. What is left of it once the bus pauses, to hand over in turn,
+    /// goes on with that hand-over.
+    ///
+    /// [`Connection::flush`]: crate::connection::Connection::flush
     pub(crate) async fn restore(
         &self,
         snapshot: Snapshot,
         mut clients: HashMap<usize, ClientHandover>,
-        send_timeout: Duration,
     ) -> Result<()> {
         let Snapshot {
             peers,
@@ -265,7 +261,7 @@ impl Peers {
                 greeted: state.greeted,
                 match_rules: state.match_rules,
             };
-            match Peer::handed_over(client, send_timeout, &self.inner.users).await {
+            match Peer::handed_over(client, &self.inner.users).await {
                 Ok(peer) => restored.push(peer),
                 Err(e) => {
                     warn!("Disconnecting `{unique_name}`, as serving it failed: {e}");
@@ -285,7 +281,7 @@ impl Peers {
                 greeted: true,
                 match_rules: Default::default(),
             };
-            match Peer::handed_over(client, send_timeout, &self.inner.users).await {
+            match Peer::handed_over(client, &self.inner.users).await {
                 Ok((peer, stream)) => {
                     let monitor = peer.become_monitor(state.match_rules);
                     restored_monitors.push((monitor, stream.into_inner()));
@@ -320,32 +316,28 @@ impl Peers {
                 .iter()
                 .map(|(peer, _)| (peer.client().id(), peer))
                 .collect();
-            let users = &self.inner.users;
             for call in pending_calls {
                 match (peers.get(&call.caller), peers.get(&call.callee)) {
                     (Some(caller), Some(callee)) => {
-                        routing
-                            .pending_calls
-                            .take_over(users, caller, callee, call.serial)
+                        let calls = &mut routing.pending_calls;
+                        calls.take_over(caller, callee, call.serial)
                     }
                     (Some(_), None) => waiting.push(call),
                     // Nobody is left to take the reply, or the error.
                     (None, _) => (),
                 }
             }
-            for (mut peer, stream) in restored {
-                // The connection writes what is left ahead of anything else that the bus sends the
-                // client meanwhile.
-                peer.client_mut().flush();
+            for (peer, stream) in restored {
+                peer.client().connection().flush();
                 self.insert(&mut routing, peer, stream);
             }
-            for (mut monitor, reader) in restored_monitors {
-                monitor.client_mut().flush();
+            for (monitor, reader) in restored_monitors {
+                monitor.client().connection().flush();
                 self.insert_monitor(&mut routing, monitor, reader);
             }
         }
         // The bus serves its clients from here on, so it goes on whatever comes.
-        if let Err(e) = self.finish_clean_up(&names_changes, &waiting).await {
+        if let Err(e) = self.finish_clean_up(&names_changes, &waiting) {
             warn!("Failed to clean up after the clients that went as the bus handed over: {e}");
         }
         if !clients.is_empty() {
@@ -373,14 +365,14 @@ impl Peers {
     /// Each client is served in its own chore, until its EOF. The bus reads and takes what the
     /// client sent before it went, and cleans up after it, as after any client that goes. A client
     /// went if it closed its end or shut its writes down, or if the bus disconnected it meanwhile,
-    /// as the bus does once a send to a client fails or times out. The client's socket reports that
-    /// the client closed its end or shut its writes down, whatever the socket still holds to read.
+    /// as the bus does once a write to a client fails. The client's socket reports that the client
+    /// closed its end or shut its writes down, whatever the socket still holds to read.
     ///
     /// The bus hands over no connection that it disconnects, and what it didn't read of such a
-    /// client would be lost otherwise. The bus disconnects a client that went too, if it sends the
-    /// client anything before this finds it gone, as the send fails. So the bus serves the clients
-    /// that went here, while their recipients are still its clients, and leaves only those that go
-    /// after that to the hand-over. The next instance serves those clients until their EOF.
+    /// client would be lost otherwise. The bus disconnects a client that went too, if it writes to
+    /// the client before this finds it gone, as the write fails. So the bus serves the clients that
+    /// went here, while their recipients are still its clients, and leaves only those that go after
+    /// that to the hand-over. The next instance serves those clients until their EOF.
     fn serve_gone(&self) {
         let mut guard = self.routing_mut();
         let routing = &mut *guard;
@@ -417,7 +409,7 @@ impl Peers {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let chore = self.chore();
+        let chore = self.inner.chores.start();
         spawn_local(async move {
             let _chore = chore;
 

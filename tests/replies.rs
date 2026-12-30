@@ -9,6 +9,7 @@ use anyhow::{ensure, Context};
 use busd::{
     bus::Bus,
     testing::{connect, init_tracing, unix_address, with},
+    user::Resources,
 };
 use futures_util::{future::join, TryStreamExt};
 use ntest::timeout;
@@ -593,7 +594,10 @@ where
     T: Future<Output = anyhow::Result<()>>,
 {
     let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
-    bus.set_max_objects_per_user(OBJECTS_PER_USER);
+    bus.set_max_per_user(Resources {
+        num_objects: OBJECTS_PER_USER,
+        ..Resources::MAX_PER_USER
+    });
 
     with(bus, |bus| test(bus.address().to_owned())).await;
 }

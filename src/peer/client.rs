@@ -1,18 +1,14 @@
 use std::rc::Rc;
 
 use zbus::names::OwnedUniqueName;
-#[cfg(target_os = "linux")]
-use zruntime::{spawn_local, Local, Task};
 use zruntime::{Event, EventListener};
 
-use crate::{connection::Connection, match_rules::MatchRules, user::Charge};
+use crate::{connection::Connection, match_rules::MatchRules, user::User};
 #[cfg(target_os = "linux")]
 use crate::{
     connection::{Handover, Reader},
     warn,
 };
-
-use super::Recipient;
 
 /// A client of the bus: a peer, or the monitor that a peer becomes. It holds the client's
 /// connection and what the bus needs to serve the client and to hand it over.
@@ -22,9 +18,6 @@ pub struct Client {
     id: usize,
     unique_name: OwnedUniqueName,
     match_rules: MatchRules,
-    /// The client as an object that the bus keeps for its user, as in dbus-broker. This holds for
-    /// a peer and for the monitor that the peer becomes.
-    charge: Charge,
     /// Notified when the client leaves, when it becomes a monitor, and when the bus pauses to hand
     /// over, so that the task that serves the client checks why.
     canceled: Canceled,
@@ -32,22 +25,13 @@ pub struct Client {
     /// when the bus paused to hand over.
     #[cfg(target_os = "linux")]
     paused: Option<Reader>,
-    /// The task that writes to the client what the previous instance of the bus left unwritten,
-    /// while that task runs. See [`Client::flush`].
-    #[cfg(target_os = "linux")]
-    flushing: Option<Task<(), Local>>,
 }
 
 impl Client {
-    /// The bus's end of the client's connection, for writing to the client.
-    pub fn connection(&self) -> &Connection {
+    /// The bus's end of the client's connection, for writing to the client. It stays the same when
+    /// a peer becomes a monitor.
+    pub fn connection(&self) -> &Rc<Connection> {
         &self.connection
-    }
-
-    /// The recipient through which the bus sends messages to the client. It shares the connection
-    /// of the client, which stays the same when a peer becomes a monitor.
-    pub fn recipient(&self) -> Recipient {
-        Recipient::client(self.connection.clone())
     }
 
     /// The client's number. No other client that the bus ever has shares it, and it stays the
@@ -61,9 +45,9 @@ impl Client {
         &self.unique_name
     }
 
-    /// The uid of the user of the client, which the client is charged to.
-    pub fn uid(&self) -> u32 {
-        self.charge.user()
+    /// The user of the client. Its connection is charged to this user.
+    pub fn user(&self) -> &User {
+        self.connection.user()
     }
 
     pub fn match_rules(&self) -> &MatchRules {
@@ -77,35 +61,13 @@ impl Client {
     /// Pause the client while the bus hands over.
     ///
     /// Pausing makes the task that serves the client finish the messages that it already took, and
-    /// then give the reader of the client's messages back. From then on, neither a send to the
-    /// client nor the hand-over of its connection waits for the client to take what the bus sends
-    /// it, because whatever it doesn't take goes along with the hand-over. Pausing also stops the
-    /// write of what the previous instance of the bus left unwritten, if that write is still under
-    /// way ([`Client::flush`]).
+    /// then give the reader of the client's messages back. From then on, the bus writes to the
+    /// client only what its socket takes at once, and the rest goes along with the hand-over of its
+    /// connection ([`Connection::pause`]).
     #[cfg(target_os = "linux")]
-    pub(crate) fn pause(&mut self) {
-        // Every write that waits for the client stops waiting, including the write of what the
-        // previous instance left unwritten. Each write leaves what it didn't write to the
-        // hand-over.
+    pub(crate) fn pause(&self) {
         self.connection.pause();
-        self.flushing = None;
         self.notify_canceled();
-    }
-
-    /// Start a task that writes what the previous instance of the bus left unwritten, if anything,
-    /// ahead of what the bus sends the client from now on.
-    ///
-    /// If the write fails or times out, the bus disconnects the client. The task goes on when a
-    /// peer becomes a monitor. It stops when the bus pauses the client ([`Client::pause`]) or drops
-    /// it. A pause leaves what the task didn't write for the next send to the client, or for the
-    /// hand-over of the connection.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn flush(&mut self) {
-        if self.connection.unwritten_len() == 0 {
-            return;
-        }
-        let connection = self.connection.clone();
-        self.flushing = Some(spawn_local(async move { connection.flush().await }));
     }
 
     /// The reader of the client's messages, if the task that served the client gave it back when
@@ -123,9 +85,9 @@ impl Client {
     /// no hand-over if the task didn't give the reader back, if the bus is disconnecting the
     /// client, or if the connection fails to be handed over, which disconnects the client.
     ///
-    /// Nothing but the client holds its connection once the bus is paused and settled, since
-    /// nothing sends to the client then. A connection that something else still holds can't go to
-    /// the next instance: the bus closes it, which disconnects the client.
+    /// Nothing but the client holds its connection once the bus is paused, since no task writes to
+    /// the client then. A connection that something else still holds can't go to the next instance:
+    /// the bus closes it, which disconnects the client.
     #[cfg(target_os = "linux")]
     pub(crate) fn hand_over(self) -> Option<Handover> {
         let reader = self.paused?;
@@ -148,24 +110,16 @@ impl Client {
 
     /// Create the client numbered `id` on `connection`. The client goes by the unique name of the
     /// connection, and the bus sends messages to the client through the connection. The client has
-    /// `match_rules`, and `charge` counts the client as an object of its user.
-    pub(super) fn new(
-        connection: Rc<Connection>,
-        id: usize,
-        match_rules: MatchRules,
-        charge: Charge,
-    ) -> Self {
+    /// `match_rules`.
+    pub(super) fn new(connection: Rc<Connection>, id: usize, match_rules: MatchRules) -> Self {
         Self {
             unique_name: connection.unique_name().clone(),
             connection,
             id,
             match_rules,
-            charge,
             canceled: Canceled::default(),
             #[cfg(target_os = "linux")]
             paused: None,
-            #[cfg(target_os = "linux")]
-            flushing: None,
         }
     }
 

@@ -100,6 +100,7 @@ async fn run(
 
     // Before the bus serves anyone, as building the policy reads files.
     let policy = Rc::new(Policy::of(&config));
+    let max_per_user = config.limits.max_per_user();
 
     // SIGTERM is what service managers, such as systemd, and `kill` send to stop a service. Taking
     // the signals over before the bus listens, and so before anyone can tell that it's ready, has
@@ -113,14 +114,24 @@ async fn run(
     let mut store = systemd_store(&passed)?;
     // Under systemd, the bus takes over from its previous instance, or listens on the socket of the
     // socket activation, if systemd passes either. The clients that it takes over go by the policy
-    // from the start.
+    // and the maximum from the start.
     #[cfg(target_os = "linux")]
-    let mut bus = bus::Bus::for_systemd(passed, store.as_mut(), address.as_deref(), policy).await?;
+    let mut bus = bus::Bus::for_systemd(
+        passed,
+        store.as_mut(),
+        address.as_deref(),
+        policy,
+        max_per_user,
+    )
+    .await?;
     #[cfg(not(target_os = "linux"))]
     let mut bus = bus::Bus::for_address(address.as_deref()).await?;
     // The bus has no clients yet.
     #[cfg(not(target_os = "linux"))]
-    bus.set_policy(policy);
+    {
+        bus.set_policy(policy);
+        bus.set_max_per_user(max_per_user);
+    }
 
     if let Some(fd) = args.ready_fd {
         // SAFETY: We don't have any way to know if the fd is valid or not. The parent process is
@@ -133,7 +144,7 @@ async fn run(
         println!("{}", bus.address());
     }
 
-    // `ReloadConfig` has the bus read its configuration again, for the policy of it.
+    // `ReloadConfig` has the bus read its configuration again, for its policy and its limits.
     bus.set_reload(move || args.read_config(Path::new(SESSION_CONFIG)));
 
     {

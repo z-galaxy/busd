@@ -28,11 +28,13 @@ use std::{
 
 use anyhow::ensure;
 use futures_util::future::{join, select, Either};
+use serde::Serialize;
 use zbus::{
     address::{transport::UnixSocket, Transport},
     connection,
     fdo::ConnectionCredentials,
     names::OwnedUniqueName,
+    wire::DynamicType,
     Address, Connection, Message, OwnedGuid,
 };
 use zruntime::{Event, Local, LocalRuntime, SharedRuntime, Task};
@@ -41,9 +43,11 @@ pub use crate::bus::address_of;
 use crate::{
     bus::Bus,
     connection::num_queued,
-    peer::{MAX_MESSAGE_FDS, SEND_TIMEOUT},
+    fdo::{BUS_NAME, PATH},
+    peer::MAX_MESSAGE_FDS,
     peers::{Peers, WeakPeers},
     process::getuid,
+    user::Resources,
 };
 
 /// Run `future` to completion on a `LocalRuntime` of the calling thread.
@@ -98,7 +102,19 @@ where
     run(bus, address, |bus| test(bus.address)).await;
 }
 
-/// Run `test` against `bus`. The caller sets the bus up: its time limit, its quota and its policy.
+/// Run `test` against a bus of its own that keeps up to `max` for each user.
+pub async fn with_max_per_user<F, T>(max: Resources, test: F)
+where
+    F: FnOnce(TestBus) -> T,
+    T: Future<Output = anyhow::Result<()>>,
+{
+    let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
+    bus.set_max_per_user(max);
+
+    with(bus, test).await;
+}
+
+/// Run `test` against `bus`. The caller sets the bus up: its limits and its policy.
 ///
 /// The bus is stopped and its socket file removed before the outcome of `test` is looked at, so a
 /// test that returns an error leaves nothing behind. A test that panics skips this clean-up and
@@ -149,9 +165,7 @@ impl TestBus {
     pub async fn connect_as(&self, id: usize, uid: u32) -> anyhow::Result<Connection> {
         let (ours, theirs) = UnixStream::pair()?;
         let credentials = ConnectionCredentials::from_socket(&theirs)?;
-        let adding = self
-            .peers
-            .add(&self.guid, id, theirs, credentials, SEND_TIMEOUT, uid);
+        let adding = self.peers.add(&self.guid, id, theirs, credentials, uid);
         let connecting = connection::Builder::unix_stream(ours).build();
         let (added, conn) = join(adding, connecting).await;
         added?;
@@ -211,6 +225,15 @@ impl Running {
 /// Connect a client to the bus at `address`.
 pub async fn connect(address: &str) -> zbus::Result<Connection> {
     connection::Builder::address(address).build().await
+}
+
+/// Check that the bus answers `client`.
+pub async fn check_served(client: &Connection) -> zbus::Result<()> {
+    client
+        .call_method(Some(BUS_NAME), PATH, Some(BUS_NAME), "GetId", &())
+        .await?;
+
+    Ok(())
 }
 
 /// Await `future` for at most [`WAIT`].
@@ -286,11 +309,7 @@ impl RawClient {
         stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
         read_line(&stream, "AGREE_UNIX_FD")?;
         stream.write_all(b"BEGIN\r\n")?;
-        let hello = Message::method_call("/org/freedesktop/DBus", "Hello")
-            .destination("org.freedesktop.DBus")
-            .interface("org.freedesktop.DBus")
-            .build(&())?;
-        stream.write_all(hello.data())?;
+        stream.write_all(call_bus("Hello", &())?.data())?;
         // Wait for the reply, as clients do, since zbus takes the file descriptors that it reads
         // along with the handshake for those of the first message after it.
         let client = Self(stream);
@@ -402,6 +421,17 @@ impl AsFd for RawClient {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
+}
+
+/// A call to the bus, of `method` with `body`.
+pub fn call_bus<B>(method: &str, body: &B) -> zbus::Result<Message>
+where
+    B: Serialize + DynamicType,
+{
+    Message::method_call(PATH, method)
+        .destination(BUS_NAME)
+        .interface(BUS_NAME)
+        .build(body)
 }
 
 /// How many bytes are in `socket`, yet to be read.

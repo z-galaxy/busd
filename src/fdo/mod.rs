@@ -5,10 +5,9 @@
 //! reference implementation of D-Bus and dbus-broker do. So the calls that a client makes one after
 //! the other get their replies, and make the bus send their signals, in that order. The task of
 //! each client queues the client's calls to the bus as it forwards the client's messages. While
-//! [`QUEUED`] calls wait in the queue, a client that calls the bus waits for room there, as it
-//! waits for any recipient to take what it sends. The bus's replies, errors and signals go through
-//! forwarding, as a client's messages do, so that the policy has its say on them and the monitors
-//! see them.
+//! [`QUEUED`] calls wait in the queue, a client that calls the bus waits for room there. The bus's
+//! replies, errors and signals go through forwarding, as a client's messages do, so that the policy
+//! has its say on them and the monitors see them.
 //!
 //! So a method must never wait for anything that waits for the bus to take the calls after the one
 //! that it answers, such as a client's task that waits for room in the queue, or the bus waits
@@ -169,7 +168,7 @@ impl Driver {
             return;
         };
 
-        peers.send_from_bus(&msgs).await;
+        peers.send_from_bus(&msgs);
     }
 
     /// The messages that the bus sends in answer to `call`, in order.
@@ -240,7 +239,7 @@ impl Driver {
 
         match (interface.as_str(), object) {
             (BUS_NAME, Object::Bus) => self.answer_dbus(peers, call, header, member).await,
-            (MONITORING, Object::Bus) => self.answer_monitoring(peers, call, header, member).await,
+            (MONITORING, Object::Bus) => self.answer_monitoring(peers, call, header, member),
             (STATS, Object::Bus) => self.answer_stats(peers, call, header, member),
             (INTROSPECTABLE, _) => self.answer_introspectable(header, member, object),
             (PROPERTIES, _) => self.answer_properties(call, header, member, object),

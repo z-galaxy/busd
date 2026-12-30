@@ -108,6 +108,11 @@ busctl --user introspect org.freedesktop.DBus /org/freedesktop/DBus
 busctl --user list
 ```
 
+Like [dbus-broker], busd limits what it keeps for the clients of each user. That includes the
+messages for the clients that don't read them. These `<limit>` elements of the configuration set the
+limits: `max_outgoing_bytes` and `max_outgoing_unix_fds`. busd multiplies each of them by
+`max_connections_per_user`. It ignores the other limits.
+
 busd logs its errors, warnings and notable events, such as where it listens, to stderr. `RUST_LOG`
 asks for more, or less, with comma-separated `target=level` directives, and a bare level for the
 other targets: `RUST_LOG=busd=debug` adds the debugging logs of busd, and `RUST_LOG=warn` leaves the
