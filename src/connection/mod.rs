@@ -15,6 +15,7 @@ pub use handover::Handover;
 mod handshake;
 mod read;
 pub use read::Reader;
+mod sender;
 mod socket;
 pub(crate) use socket::num_queued;
 mod write;

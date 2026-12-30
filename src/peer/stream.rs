@@ -9,7 +9,6 @@ use anyhow::anyhow;
 use zbus::{
     message,
     names::{InterfaceName, OwnedUniqueName, UniqueName},
-    wire::Endian,
     Message, ObjectPath,
 };
 
@@ -38,7 +37,7 @@ impl Stream {
     /// The messages of `peer`, which `reader` reads.
     pub fn for_peer(peer: &Peer, reader: Reader) -> Self {
         Self {
-            reader,
+            reader: reader.with_sender(peer.client().unique_name().clone()),
             unique_name: peer.client().unique_name().clone(),
         }
     }
@@ -146,24 +145,18 @@ fn checked(msg: Message, unique_name: &OwnedUniqueName) -> Result<Message, Inval
         return Err(Invalid::Dropped(anyhow!("missing destination field")));
     }
 
-    // Ensure sender field is present. If it is not we add it using the unique name of the peer, as
-    // most clients leave it out. Header fields that the bus doesn't know go at the same time, so
-    // that the bus copies the message only once.
+    // Ensure sender field is present. Most clients leave it out, and the reader adds it to their
+    // messages, but not to one with header fields that the bus doesn't know. Such fields go here,
+    // and the sender is added at the same time, so that the bus copies the message only once.
     match header.sender() {
         Some(sender) if *sender != *unique_name => Err(Invalid::Dropped(anyhow!(
             "failed to parse message: Invalid sender field"
         ))),
-        _ if msg.has_unknown_header_fields() => {
+        Some(_) if !msg.has_unknown_header_fields() => Ok(msg),
+        _ => {
             let new_msg =
                 remove_unknown_fields(&msg, unique_name).map_err(|e| Invalid::Dropped(e.into()))?;
-            trace!("Removed unknown header fields from message: {:?}", new_msg);
-
-            Ok(new_msg)
-        }
-        Some(_) => Ok(msg),
-        None => {
-            let new_msg = add_sender(&msg, unique_name).map_err(|e| Invalid::Dropped(e.into()))?;
-            trace!("Added sender field to message: {:?}", new_msg);
+            trace!("Wrote a new header for message: {:?}", new_msg);
 
             Ok(new_msg)
         }
@@ -184,40 +177,6 @@ fn remove_unknown_fields(msg: &Message, sender: &UniqueName<'_>) -> zbus::Result
     unsafe { builder.build_raw_body(body.data(), body.signature().clone(), fds) }
 }
 
-/// `msg`, which has no sender field, with `sender` for one, appended to its header fields, as
-/// zbus's `Message::with_sender` appends it.
-fn add_sender(msg: &Message, sender: &UniqueName<'_>) -> zbus::Result<Message> {
-    debug_assert!(msg.header().sender().is_none());
-    let data = msg.data();
-    let bytes: &[u8] = data;
-    let endian = Endian::from(msg.primary_header().endian_sig());
-    // The primary header (12 bytes), then the length of the array of the fields (4 bytes).
-    let fields_end = 16 + endian.read_u32(&bytes[12..16]) as usize;
-    // Each field starts on an 8-byte boundary, and so does the body.
-    let field_start = fields_end.next_multiple_of(8);
-    let body = &bytes[field_start..];
-    // The field: its code and the signature of its value, `s` (4 bytes), the length of the name
-    // (4 bytes), then the name and its 0.
-    let new_fields_end = field_start + 8 + sender.len() + 1;
-    let body_offset = new_fields_end.next_multiple_of(8);
-    let mut new = Vec::with_capacity(body_offset + body.len());
-    let mut word = [0; 4];
-    new.extend_from_slice(&bytes[..12]);
-    endian.write_u32(&mut word, (new_fields_end - 16) as u32);
-    new.extend_from_slice(&word);
-    new.extend_from_slice(&bytes[16..fields_end]);
-    new.resize(field_start, 0);
-    new.extend_from_slice(&[SENDER, 1, b's', 0]);
-    endian.write_u32(&mut word, sender.len() as u32);
-    new.extend_from_slice(&word);
-    new.extend_from_slice(sender.as_bytes());
-    new.push(0);
-    new.resize(body_offset, 0);
-    new.extend_from_slice(body);
-
-    Message::from_parts(new, &mut duplicate_fds(msg)?)
-}
-
 /// Duplicates of the file descriptors of `msg`, for a copy of it, which carries as many. `msg` goes
 /// with its own, as with zbus's `Message::with_sender`.
 fn duplicate_fds(msg: &Message) -> io::Result<Vec<OwnedFd>> {
@@ -236,19 +195,20 @@ const LOCAL_INTERFACE: InterfaceName<'static> =
 const LOCAL_PATH: ObjectPath<'static> =
     ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus/Local");
 
-/// The code of the sender field of a header.
-const SENDER: u8 = 7;
-
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, num::NonZeroU32};
+    use std::{fs::File, num::NonZeroU32, rc::Rc};
 
-    use zbus::wire::Fd;
+    use ntest::timeout;
+    use zbus::wire::{Endian, Fd};
+    use zocket::Socket;
+    use zruntime::net::unix::UnixStream;
 
     use super::*;
+    use crate::{runtime, testing::within};
 
-    /// A message with header fields that the bus doesn't know comes out as it does without them,
-    /// with and without the sender field of its peer.
+    /// A message with header fields that the bus doesn't know comes out as it is but for them, and
+    /// with the sender field of its peer, whether or not it came with that.
     #[test]
     fn unknown_header_fields_are_removed() {
         let peer = OwnedUniqueName::try_from(":busd.42").unwrap();
@@ -260,16 +220,15 @@ mod tests {
                 .build(&((1u32, "abc"),))
                 .unwrap();
             for msg in messages(endian, &files).into_iter().chain([structure]) {
-                let with_sender = add_sender(&msg, &peer).unwrap();
+                let with_sender = checked(msg.clone(), &peer).unwrap();
                 for msg in [msg, with_sender] {
                     let passed = checked(with_unknown_fields(&msg, 1), &peer).unwrap();
-                    let expected = checked(msg, &peer).unwrap();
 
                     assert!(!passed.has_unknown_header_fields(), "{passed:?}");
                     assert_eq!(passed.header().sender(), Some(&peer.as_ref()));
-                    assert_eq!(but_sender(&passed.header()), but_sender(&expected.header()));
-                    assert_eq!(passed.body().data().bytes(), expected.body().data().bytes());
-                    assert_eq!(passed.data().fds().len(), expected.data().fds().len());
+                    assert_eq!(but_sender(&passed.header()), but_sender(&msg.header()));
+                    assert_eq!(passed.body().data().bytes(), msg.body().data().bytes());
+                    assert_eq!(passed.data().fds().len(), msg.data().fds().len());
                 }
             }
         }
@@ -320,29 +279,37 @@ mod tests {
         assert!(passed.body().deserialize::<bool>().unwrap());
     }
 
-    /// `add_sender` adds the sender field byte for byte as zbus's `Message::with_sender` adds it,
-    /// to messages of either byte order, file descriptors and all.
+    /// A message without a sender field comes out with that of its peer, whatever its byte order,
+    /// and with its file descriptors.
     ///
-    /// `add_sender` builds its message with `Message::from_parts`, which takes the new bytes and
-    /// the duplicates of the file descriptors as one whole message. The body of the message still
-    /// holds what its signature says.
-    ///
-    /// The bytes that the test expects are those that zbus 6.5's `Message::with_sender` made, which
-    /// `WITH_SENDER` holds. The other header fields stay as they were, before the sender field.
+    /// The field comes after the other header fields, byte for byte as zbus 6.5's
+    /// `Message::with_sender` added it. `WITH_SENDER` holds the bytes that it made.
     #[test]
-    fn add_sender_matches_with_sender() {
-        let sender = UniqueName::try_from(":busd.42").unwrap();
-        let files = [(); 2].map(|()| File::open("/dev/null").unwrap());
-        for (endian, pinned) in [Endian::Little, Endian::Big].into_iter().zip(WITH_SENDER) {
-            for (msg, pinned) in messages(endian, &files).iter().zip(pinned) {
-                let ours = add_sender(msg, &sender).unwrap();
-                assert_eq!(ours.data().bytes(), bytes_of(pinned), "{msg:?}");
-                assert_eq!(ours.header().sender(), Some(&sender));
-                assert_eq!(but_sender(&ours.header()), but_sender(&msg.header()));
-                assert_eq!(ours.data().fds().len(), msg.data().fds().len());
-                ours.body().validate().unwrap();
+    #[timeout(30000)]
+    fn sender_is_added() {
+        crate::testing::block_on(async {
+            let peer = OwnedUniqueName::try_from(":busd.42").unwrap();
+            let files = [(); 2].map(|()| File::open("/dev/null").unwrap());
+            let (bus, client) = UnixStream::pair(&runtime::local().unwrap()).unwrap();
+            let mut stream = Stream {
+                reader: Reader::new(Rc::new(bus)).with_sender(peer.clone()),
+                unique_name: peer.clone(),
+            };
+            for (endian, pinned) in [Endian::Little, Endian::Big].into_iter().zip(WITH_SENDER) {
+                for (msg, pinned) in messages(endian, &files).iter().zip(pinned) {
+                    let bytes = msg.data().bytes();
+                    let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
+                    let sent = zocket::Message::new(bytes).with_fds(&fds);
+                    assert_eq!(Socket::new(&client).send(&sent).unwrap(), bytes.len());
+
+                    let ours = within(stream.next()).await.unwrap().unwrap();
+                    assert_eq!(ours.data().bytes(), bytes_of(pinned), "{msg:?}");
+                    assert_eq!(ours.header().sender(), Some(&peer.as_ref()));
+                    assert_eq!(but_sender(&ours.header()), but_sender(&msg.header()));
+                    assert_eq!(ours.data().fds().len(), msg.data().fds().len());
+                }
             }
-        }
+        });
     }
 
     /// `msg` with two more header fields, whose codes the bus doesn't know: one before the others,

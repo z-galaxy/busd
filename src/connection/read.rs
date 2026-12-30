@@ -1,11 +1,13 @@
 //! The reader of a client's messages.
 
 use std::{
-    collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc, task::Poll,
+    borrow::Cow, collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc,
+    task::Poll,
 };
 
 use zbus::{
     message::{Flags, PrimaryHeader},
+    names::OwnedUniqueName,
     Message, OwnedGuid,
 };
 use zocket::Socket;
@@ -14,6 +16,7 @@ use zruntime::{net::unix::UnixStream, yield_now, Local};
 use super::{
     handshake::{write_answer, Server},
     num_queued,
+    sender::add_sender,
 };
 use crate::trace;
 
@@ -43,6 +46,14 @@ use crate::trace;
 /// The specification asks for such flags to be ignored, but a recipient may stop reading from its
 /// connection when it receives a message with one, as zbus did before 6.0. Clients do send them:
 /// dbus-java sets one of its own, 0x40, on each of its asynchronous calls.
+///
+/// # The sender
+///
+/// Most clients leave the sender field out of their messages, and the bus has to add it. The reader
+/// of a peer's messages does so ([`Reader::with_sender`]). It adds the field before it parses the
+/// message, as it copies the message, or the start of a long one, out of its buffer. So the bus
+/// parses most messages only once. The reader copies a message once more for the field only if the
+/// message is long and its header takes more than one read.
 ///
 /// # File descriptors
 ///
@@ -79,6 +90,8 @@ use crate::trace;
 /// The error comes once, and nothing after it.
 pub struct Reader {
     socket: Rc<UnixStream<Local>>,
+    /// The sender for the messages without a sender field, if the reader adds the field.
+    sender: Option<OwnedUniqueName>,
     /// The unread bytes, which were read and not taken yet: `buffer[start..end]`.
     buffer: Vec<u8>,
     start: usize,
@@ -111,6 +124,7 @@ impl Reader {
     pub fn new(socket: Rc<UnixStream<Local>>) -> Self {
         Self {
             socket,
+            sender: None,
             buffer: Vec::new(),
             start: 0,
             end: 0,
@@ -137,10 +151,21 @@ impl Reader {
     #[cfg(target_os = "linux")]
     pub fn taken_over(
         socket: Rc<UnixStream<Local>>,
-        unread: Vec<u8>,
+        mut unread: Vec<u8>,
         fds: Vec<OwnedFd>,
         fds_dropped: bool,
     ) -> Self {
+        let size = match PrimaryHeader::parse_with_len(&unread) {
+            // The previous instance was in the middle of a long message. The reader goes on with
+            // it, in the same allocation.
+            Ok((_, len)) if unread.len() > BUFFER_SIZE => {
+                unread.reserve_exact(len.saturating_sub(unread.len()));
+
+                len
+            }
+            // An error comes again as the reader takes the message.
+            _ => BUFFER_SIZE,
+        };
         let fd_sets = match fds.len() {
             0 => VecDeque::new(),
             count => VecDeque::from([count]),
@@ -148,15 +173,27 @@ impl Reader {
 
         Self {
             socket,
+            sender: None,
             start: 0,
             end: unread.len(),
             buffer: unread,
-            size: BUFFER_SIZE,
+            size,
             queued: Some(0),
             fds,
             fd_sets,
             fds_dropped,
             ended: false,
+        }
+    }
+
+    /// The same reader, which adds a sender field of `sender` to each message without one.
+    ///
+    /// It doesn't add the field to a message with header fields that the bus doesn't know, nor to
+    /// one that would be longer with the field than the specification allows.
+    pub fn with_sender(self, sender: OwnedUniqueName) -> Self {
+        Self {
+            sender: Some(sender),
+            ..self
         }
     }
 
@@ -208,8 +245,8 @@ impl Reader {
     /// took, in the order that they came in, for the next instance to take over.
     ///
     /// If the reader is in the middle of a message longer than it reads at a time, the unread bytes
-    /// are the bytes of that message that came in. Otherwise, they are what the reader read after
-    /// the last message that it yielded.
+    /// are the bytes of that message that came in, along with the sender field if the reader added
+    /// it. Otherwise, they are what the reader read after the last message that it yielded.
     #[cfg(target_os = "linux")]
     pub fn into_unread(mut self) -> (Vec<u8>, Vec<OwnedFd>) {
         self.compact();
@@ -363,23 +400,33 @@ impl Reader {
         let (_, len) = PrimaryHeader::parse_with_len(buffered)?;
         if buffered.len() < len {
             if len > self.size {
-                self.compact();
-                self.buffer.truncate(self.end);
-                self.buffer.reserve_exact(len - self.end);
-                self.size = len;
+                let start = self.add_sender(buffered).unwrap_or_else(|| {
+                    let mut start = Vec::with_capacity(len);
+                    start.extend_from_slice(buffered);
+
+                    start
+                });
+                // The message is as much longer than it was as its start is.
+                self.size = len + start.len() - buffered.len();
+                self.start = 0;
+                self.end = start.len();
+                self.buffer = start;
             }
 
             return Ok(None);
         }
 
         self.size = BUFFER_SIZE;
-        let bytes = if len > BUFFER_SIZE && len == self.buffer.len() {
+        let message = if len > BUFFER_SIZE && len == self.buffer.len() {
             // The message has the buffer to itself, and takes its allocation.
-            mem::take(&mut self.buffer)
+            Cow::Owned(mem::take(&mut self.buffer))
         } else {
-            // A copy of the message alone, which the message keeps as its own allocation.
-            buffered[..len].to_vec()
+            // The message gets a copy of its bytes, which it keeps as its own allocation.
+            Cow::Borrowed(&self.buffer[self.start..][..len])
         };
+        let bytes = self
+            .add_sender(&message)
+            .unwrap_or_else(|| message.into_owned());
         self.start += len;
         if self.start == self.end {
             self.start = 0;
@@ -387,6 +434,12 @@ impl Reader {
         }
 
         self.frame(bytes).map(Some)
+    }
+
+    /// `start`, the start of a message, with the sender field that the reader adds to it, if it
+    /// does: see [`add_sender`].
+    fn add_sender(&self, start: &[u8]) -> Option<Vec<u8>> {
+        add_sender(start, self.sender.as_ref()?)
     }
 
     /// Read what the socket holds into the buffer with [`Reader::fill`], as soon as the socket has
@@ -502,6 +555,7 @@ impl fmt::Debug for Reader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
             .field("socket", &self.socket)
+            .field("sender", &self.sender)
             .field("buffered", &(self.end - self.start))
             .field("size", &self.size)
             .field("queued", &self.queued)
@@ -534,7 +588,8 @@ const FLAGS: usize = 2;
 ///
 /// Most messages are much smaller than this, so one read takes in several messages that come in
 /// quick succession. A longer message costs a copy of no more than this out of the buffer, before
-/// the rest of it is read straight into its own allocation.
+/// the rest of it is read straight into its own allocation. The sender field can cost a copy of the
+/// whole message: see [`Reader`].
 const BUFFER_SIZE: usize = 4 * 1024;
 
 /// How many bytes a [`Reader`] reads at most without asking the socket how many it holds.

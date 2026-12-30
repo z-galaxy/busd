@@ -102,9 +102,10 @@ argument parsing via clap). Key modules:
   (`bus/systemd/restart.mmd`, in mermaid), and name the many kinds of FDs that it takes. The
   tests restart busd through zoter's fake service manager, and the benchmark through a fake
   systemd of its own (`benches/bus/handover.rs`).
-- **`connection/`** — the bus's end of each client's connection: its reads (`read.rs`), its
-  writes (`write.rs`, and `Connection` in `mod.rs`), its handshake (`handshake.rs`), its
-  credentials, and, on Linux, its records for a hand-over (`handover/mod.rs`).
+- **`connection/`** — the bus's end of each client's connection: its reads (`read.rs`), the sender
+  field that they add to its messages (`sender.rs`), its writes (`write.rs`, and `Connection` in
+  `mod.rs`), its handshake (`handshake.rs`), its credentials, and, on Linux, its records for a
+  hand-over (`handover/mod.rs`).
 - **`peer/`** — the state of one connection. A connection starts as a peer and can become a
   monitor (an eavesdropper); `client.rs` holds the state that both share.
 - **`peers/`** — the set of connected peers, as a handle that the bus and the task that answers

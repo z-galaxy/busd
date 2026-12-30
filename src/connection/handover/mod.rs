@@ -3,7 +3,8 @@
 //!
 //! The bus hands a connection over in a record in busd's own format. The record goes with the
 //! connection's socket and with the file descriptors of the bytes that it holds. The unread bytes
-//! of a connection are those that the bus read from its socket and didn't take as messages.
+//! of a connection are those that the bus read from its socket and didn't take as messages. If they
+//! are the start of a long message, they can include the sender field that the bus added to it.
 //!
 //! # The record
 //!
@@ -43,8 +44,9 @@ use zoter::{Restore, Save};
 /// The hand-over of a client's connection: its socket, its unread bytes, and what is left to write
 /// to it, with the file descriptors of both.
 ///
-/// The unread bytes are those that the bus read from the socket and didn't take as messages. The
-/// bytes left to write are those that the bus took to send to the client and didn't write.
+/// The unread bytes are those that the bus read from the socket and didn't take as messages. They
+/// can include a sender field that the bus added. The bytes left to write are those that the bus
+/// took to send to the client and didn't write.
 ///
 /// [`Connection::hand_over`](super::Connection::hand_over) makes it, and
 /// [`Connection::taken_over`](super::Connection::taken_over) gives the next instance the two halves
@@ -76,7 +78,7 @@ impl Handover {
         self.socket.as_fd()
     }
 
-    /// How many bytes were read off the socket and are handed over.
+    /// How many unread bytes are handed over, with the sender field if the bus added it to them.
     pub fn unread_len(&self) -> usize {
         self.unread.len()
     }

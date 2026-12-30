@@ -109,6 +109,73 @@ fn messages_longer_than_the_buffer() {
     });
 }
 
+/// The reader of a peer adds a sender field to each message without one, however long the message
+/// or its header is, and in however many pieces it comes.
+#[test]
+#[timeout(30000)]
+fn sender_is_added() {
+    let with_path = |path_len: usize, body_len: usize| {
+        Message::signal(
+            format!("/{}", "p".repeat(path_len)),
+            "org.busd.Test",
+            "Bytes",
+        )
+        .build(&(Bytes::new(&vec![3; body_len]),))
+        .unwrap()
+    };
+    let with_sender = Message::signal("/org/busd/Test", "org.busd.Test", "Bytes")
+        .sender(name())
+        .build(&(Bytes::new(&[4; 10_000]),))
+        .unwrap();
+    // The header of the third takes the reader more than one read, and that of the fourth doesn't
+    // fit in its buffer.
+    let msgs = [
+        signal(10, 1),
+        signal(10_000, 2),
+        with_path(2 * read::SHORT_READ, 10_000),
+        with_path(8 * read::SHORT_READ, 10_000),
+        with_sender,
+        signal(10, 5),
+    ];
+    let expected: Vec<_> = msgs
+        .iter()
+        .map(|msg| {
+            let bytes = msg.data().bytes();
+
+            sender::add_sender(bytes, &name()).unwrap_or_else(|| bytes.to_vec())
+        })
+        .collect();
+
+    crate::testing::block_on(async {
+        let bytes = concat(&msgs);
+        for piece_len in [bytes.len(), 3000, 100] {
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus).with_sender(name());
+            let writing = async {
+                for piece in bytes.chunks(piece_len) {
+                    write_all(&client, piece, &[]).await;
+                    // The reader reads this piece before the next one comes.
+                    yield_now().await;
+                }
+            };
+            let reading = async {
+                let mut read = Vec::new();
+                for _ in &msgs {
+                    read.push(next(&mut reader).await);
+                }
+
+                read
+            };
+
+            let ((), read) = join(writing, reading).await;
+            for (read, expected) in read.iter().zip(&expected) {
+                assert_eq!(read.header().sender(), Some(&name().as_ref()));
+                assert_eq!(read.data().bytes(), expected);
+            }
+        }
+    });
+}
+
 /// A turn of the reader takes no more than one short read and what the socket then holds, even from
 /// a client that writes as fast as the bus reads.
 #[cfg(target_os = "linux")]
@@ -1668,6 +1735,59 @@ mod linux {
             let read = next(&mut reader).await;
             assert_eq!(read.data().bytes(), after.data().bytes());
             assert_end_of(read.data().fds()[0].as_fd(), &ours);
+        });
+    }
+
+    /// A reader that took over the start of a long message, to which the previous instance added a
+    /// sender field, yields the message with that one field.
+    #[test]
+    #[timeout(30000)]
+    fn taken_over_long_message_with_a_sender() {
+        crate::testing::block_on(async {
+            let long = signal(10_000, 7);
+            let bytes = long.data().bytes();
+            let expected = sender::add_sender(bytes, &name()).unwrap();
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus.clone()).with_sender(name());
+            send_raw(&client, &bytes[..6000], &[]);
+            assert!(poll_once(&mut reader).await.is_pending());
+            let (unread, fds) = reader.into_unread();
+            assert_eq!(unread, expected[..unread.len()]);
+
+            let mut reader = Reader::taken_over(bus, unread, fds, false).with_sender(name());
+            send_raw(&client, &bytes[6000..], &[]);
+            assert_eq!(next(&mut reader).await.data().bytes(), expected);
+            assert!(poll_once(&mut reader).await.is_pending());
+        });
+    }
+
+    /// A reader that took over more than 4 KiB of a message goes on where the previous one was. It
+    /// keeps the bytes as they are, even if the previous one added no sender field because the
+    /// header came with more than one read. The message gets the field once it is whole.
+    #[test]
+    #[timeout(30000)]
+    fn taken_over_long_message_stays_as_it_is() {
+        crate::testing::block_on(async {
+            let long = signal(10_000, 7);
+            let bytes = long.data().bytes();
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus.clone()).with_sender(name());
+            // The first piece tells the length of the message, and lacks most of its header.
+            for piece in [&bytes[..20], &bytes[20..6000]] {
+                send_raw(&client, piece, &[]);
+                assert!(poll_once(&mut reader).await.is_pending());
+            }
+
+            for _ in 0..2 {
+                let (unread, fds) = reader.into_unread();
+                assert_eq!(unread, bytes[..6000]);
+                reader = Reader::taken_over(bus.clone(), unread, fds, false).with_sender(name());
+                assert!(poll_once(&mut reader).await.is_pending());
+            }
+
+            send_raw(&client, &bytes[6000..], &[]);
+            let expected = sender::add_sender(bytes, &name()).unwrap();
+            assert_eq!(next(&mut reader).await.data().bytes(), expected);
         });
     }
 
