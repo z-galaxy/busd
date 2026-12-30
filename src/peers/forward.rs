@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     rc::{Rc, Weak},
 };
@@ -33,6 +34,9 @@ use crate::{
 impl Peers {
     /// Forward `msgs` from the peer represented by `sender`, preserving their order. The task that
     /// serves the peer keeps `sender`.
+    ///
+    /// The bus takes each message out of `msgs` only once it has queued the one before. So `msgs`
+    /// can end the batch early if its messages take the bus long.
     ///
     /// The bus queues each message for each of its recipients, and then writes to them. It waits
     /// for none of them to read: see [`Connection`]. It only waits for room in the queue of the
@@ -81,7 +85,11 @@ impl Peers {
     ///
     /// [`Connection`]: crate::connection::Connection
     /// [`User::charge`]: crate::user::User::charge
-    pub(super) async fn forward(&self, sender: &Served, msgs: &[Message]) -> Result<()> {
+    pub(super) async fn forward<M>(&self, sender: &Served, msgs: M) -> Result<()>
+    where
+        M: IntoIterator,
+        M::Item: Borrow<Message>,
+    {
         let Unforwarded { to_bus, rejected } = self.route(sender, msgs);
         self.inner.itself.calls.queue(&to_bus).await;
         let errors = rejected
@@ -95,13 +103,17 @@ impl Peers {
 
     /// Send `msgs` from `sender` to their recipients, in the same way as [`Peers::forward`]. This
     /// returns the calls that the bus answers itself.
-    pub(super) fn route(&self, sender: &Served, msgs: &[Message]) -> Unforwarded {
+    pub(super) fn route<M>(&self, sender: &Served, msgs: M) -> Unforwarded
+    where
+        M: IntoIterator,
+        M::Item: Borrow<Message>,
+    {
         let unforwarded = {
             let mut routing = self.routing_mut();
             let Inner { itself, outbox, .. } = &*self.inner;
             let mut router = Router::new(&mut routing, sender, itself, outbox);
             for msg in msgs {
-                router.route(msg);
+                router.route(msg.borrow());
             }
 
             router.unforwarded

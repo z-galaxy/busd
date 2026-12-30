@@ -15,9 +15,10 @@ use zruntime::yield_now;
 /// the shorter the turn of each is. So a client that sends a message now and then waits for about
 /// that time.
 ///
-/// The bus looks at the time only between two batches of messages. So a turn takes at least a
-/// batch, and the last batch of a turn can end after the time. The wait gets longer if batches take
-/// long, or if a lot of clients keep the bus busy.
+/// The bus looks at the time of a turn only between two batches of messages. So a turn takes at
+/// least a batch, and the last batch of a turn can end after the time. A batch ends early if its
+/// messages take long. So the wait only gets longer if a single message takes long, or if a lot of
+/// clients keep the bus busy.
 ///
 /// The runtime can end a turn earlier. It has a task yield after a number of I/O operations.
 #[derive(Debug, Default)]

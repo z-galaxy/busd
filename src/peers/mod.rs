@@ -47,19 +47,20 @@ use turns::Turns;
 ///
 /// The bus forwards the messages of each peer from the task that serves the peer, a batch after the
 /// other: each batch is the messages that the peer sent by the time the bus gets to them, up to
-/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`]. The bus queues the messages of a batch for their
-/// recipients, monitors included, in one borrow of its [`Routing`], and then writes to each
-/// recipient. So the socket of a recipient takes its messages of the batch with as few writes as it
-/// can, in the order that the peer sent them. The bus writes earlier if it can't keep more for a
-/// user otherwise ([`User::charge`]). It never waits for a recipient to read, so a slow reader
-/// never delays other recipients. The connection of each recipient keeps what its socket doesn't
-/// take ([`Connection`]).
+/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`], and fewer if they take the bus long. The bus
+/// queues the messages of a batch for their recipients, monitors included, in one borrow of its
+/// [`Routing`], and then writes to each recipient. So the socket of a recipient takes its messages
+/// of the batch with as few writes as it can, in the order that the peer sent them. The bus writes
+/// earlier if it can't keep more for a user otherwise ([`User::charge`]). It never waits for a
+/// recipient to read, so a slow reader never delays other recipients. The connection of each
+/// recipient keeps what its socket doesn't take ([`Connection`]).
 ///
 /// The bus isn't among its peers, but it forwards its own messages, its replies, errors and
-/// signals, in the same way, in batches of the same bounds. It forwards each of them from the task
-/// that makes it send the message. One such task answers the calls to the bus ([`fdo`]), and sends
-/// its answer to each call in order. Another cleans up after a peer that goes, and there are
-/// others. The calls to the bus go to the queue of the task that answers them.
+/// signals, in the same way, in batches of up to [`MAX_BATCH`] messages and [`MAX_BATCH_BYTES`]. It
+/// forwards each of them from the task that makes it send the message. One such task answers the
+/// calls to the bus ([`fdo`]), and sends its answer to each call in order. Another cleans up after
+/// a peer that goes, and there are others. The calls to the bus go to the queue of the task that
+/// answers them.
 ///
 /// A handle: cheap to clone, and all clones refer to the same peers. It stays on the thread that
 /// runs the bus, whose `LocalRuntime` runs every task of the bus.
@@ -310,7 +311,8 @@ impl Peers {
     ///
     /// The bus sends them in batches, one after the other. Each batch holds up to [`MAX_BATCH`]
     /// messages, and ends with the message that brings it to [`MAX_BATCH_BYTES`] or more, if any.
-    /// The policy has its say on each message, and the monitors get each of them.
+    /// Unlike a batch of a peer's messages, it doesn't end early if it takes the bus long. The
+    /// policy has its say on each message, and the monitors get each of them.
     ///
     /// The bus tries to write each batch before it queues the next. So a burst of messages, such as
     /// the signals of the names of a peer that goes, mostly takes up no more than a batch for a
@@ -421,7 +423,7 @@ impl fmt::Debug for Reload {
     }
 }
 
-/// `msgs`, in order, in batches, as the bus forwards the messages of a peer.
+/// `msgs`, messages of the bus itself, in order, in the batches that the bus sends them in.
 ///
 /// Each batch holds up to [`MAX_BATCH`] messages, and ends with the message that brings it to
 /// [`MAX_BATCH_BYTES`] or more, if any.
@@ -453,11 +455,11 @@ fn batches(msgs: &[Message]) -> impl Iterator<Item = &[Message]> {
 mod tests {
     use super::*;
 
-    /// The bus sends its own messages in batches of the same bounds as those of a peer, one after
-    /// the other, in order. A batch holds [`MAX_BATCH`] messages at most, and ends with the message
-    /// that brings it to [`MAX_BATCH_BYTES`] or more, if any.
+    /// The bus sends its own messages in batches, one after the other, in order. A batch holds
+    /// [`MAX_BATCH`] messages at most, and ends with the message that brings it to
+    /// [`MAX_BATCH_BYTES`] or more, if any.
     #[test]
-    fn bus_sends_its_messages_in_batches_of_a_peer() {
+    fn bus_sends_its_messages_in_batches() {
         let signal = |n: u32, len: usize| {
             Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
                 .sender(fdo::BUS_NAME)
