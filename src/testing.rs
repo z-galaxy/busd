@@ -41,9 +41,11 @@ pub use crate::bus::address_of;
 use crate::{
     bus::Bus,
     connection::num_queued,
+    fdo::{BUS_NAME, PATH},
     peer::{MAX_MESSAGE_FDS, SEND_TIMEOUT},
     peers::{Peers, WeakPeers},
     process::getuid,
+    user::Resources,
 };
 
 /// Run `future` to completion on a `LocalRuntime` of the calling thread.
@@ -96,6 +98,18 @@ where
     let bus = Bus::for_address(Some(&address)).await.unwrap();
 
     run(bus, address, |bus| test(bus.address)).await;
+}
+
+/// Run `test` against a bus of its own that keeps up to `max` for each user.
+pub async fn with_max_per_user<F, T>(max: Resources, test: F)
+where
+    F: FnOnce(TestBus) -> T,
+    T: Future<Output = anyhow::Result<()>>,
+{
+    let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
+    bus.set_max_per_user(max);
+
+    with(bus, test).await;
 }
 
 /// Run `test` against `bus`. The caller sets the bus up: its time limit, its quota and its policy.
@@ -211,6 +225,15 @@ impl Running {
 /// Connect a client to the bus at `address`.
 pub async fn connect(address: &str) -> zbus::Result<Connection> {
     connection::Builder::address(address).build().await
+}
+
+/// Check that the bus answers `client`.
+pub async fn check_served(client: &Connection) -> zbus::Result<()> {
+    client
+        .call_method(Some(BUS_NAME), PATH, Some(BUS_NAME), "GetId", &())
+        .await?;
+
+    Ok(())
 }
 
 /// Await `future` for at most [`WAIT`].

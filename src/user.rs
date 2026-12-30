@@ -10,8 +10,15 @@ use crate::warn;
 
 /// The users of the bus, by uid.
 ///
-/// Like dbus-broker, the bus accounts what it keeps for its peers by user. So a uid can't have the
-/// bus keep more by opening more connections.
+/// Like dbus-broker, the bus accounts what it keeps for its clients by user. So a uid can't have
+/// the bus keep more by opening more connections. It accounts:
+///
+/// - each connection, to the user of its client: see [`Connection::RESOURCES`];
+/// - what the client sent of messages that aren't whole yet, to the same user: see [`Reader`];
+/// - each call that waits for its reply, as an object of the user of the callee.
+///
+/// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
+/// [`Reader`]: crate::connection::Reader
 ///
 /// A handle: cheap to clone, and all clones refer to the same users.
 #[derive(Clone, Debug)]
@@ -144,6 +151,17 @@ impl Charge {
     pub fn user(&self) -> &User {
         &self.user
     }
+
+    /// What is charged.
+    pub(crate) fn amounts(&self) -> Resources {
+        self.amounts
+    }
+
+    /// Take `amounts` off the charge, for what the bus no longer keeps of it.
+    pub(crate) fn release(&mut self, amounts: Resources) {
+        self.amounts -= amounts;
+        self.user.0.balance.borrow_mut().remove(self.actor, amounts);
+    }
 }
 
 impl Drop for Charge {
@@ -188,6 +206,14 @@ impl Resources {
     pub const fn bytes(num_bytes: usize) -> Self {
         Self {
             num_bytes,
+            ..Self::NONE
+        }
+    }
+
+    /// This many file descriptors, and nothing else.
+    pub const fn fds(num_fds: usize) -> Self {
+        Self {
+            num_fds,
             ..Self::NONE
         }
     }
@@ -237,7 +263,7 @@ pub enum Resource {
     Fds,
     /// The match rules of the peers.
     MatchRules,
-    /// The peers, and the calls to them that wait for replies.
+    /// The connections, and the calls that wait for replies.
     Objects,
 }
 
@@ -307,6 +333,9 @@ impl Balance {
         amounts: Resources,
         max: Resources,
     ) -> Option<Resource> {
+        if amounts == Resources::NONE {
+            return None;
+        }
         self.used += amounts;
         let share = self.shares.entry(actor).or_default();
         share.amounts += amounts;
@@ -327,6 +356,9 @@ impl Balance {
 
     /// Remove `amounts` that the bus kept on behalf of `actor`.
     fn remove(&mut self, actor: u32, amounts: Resources) {
+        if amounts == Resources::NONE {
+            return;
+        }
         self.used -= amounts;
         let Some(share) = self.shares.get_mut(&actor) else {
             unreachable!("a charge without a share");
@@ -491,6 +523,28 @@ mod tests {
             assert_eq!(used(), amounts(100, 1));
         }
         assert_eq!(used(), amounts(40, 1));
+    }
+
+    /// What is released of a charge doesn't count any more. A charge that is released as a whole
+    /// counts for nothing, and neither does its actor.
+    #[test]
+    fn released_charges() {
+        let users = users(3);
+        let [user, other] = [1, 2].map(|uid| users.user(uid));
+        let _others = {
+            let mut own = user.charge(&user, objects(3)).unwrap();
+
+            own.release(objects(2));
+            assert_eq!(own.amounts(), objects(1));
+            assert_eq!(shares(&user), [(1, 1)]);
+            assert_eq!(charge_all(&user, &user).len(), 2);
+
+            own.release(objects(1));
+            assert_eq!(shares(&user), []);
+
+            charge(&user, &other).unwrap()
+        };
+        assert_eq!(shares(&user), [(2, 1)]);
     }
 
     /// The share of a user gets smaller with each user that has anything, whatever the resource.

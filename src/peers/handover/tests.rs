@@ -32,7 +32,6 @@ use crate::{
     match_rules::MatchRules,
     peer::SEND_TIMEOUT,
     peers::MAX_BATCH_BYTES,
-    user::Resources,
 };
 
 /// A client that sends a last signal and shuts its writes down, once the bus settled, but before it
@@ -659,8 +658,9 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
     crate::testing::block_on(async {
         let bus = Bus::for_address(Some(&address())).await.unwrap();
         let peers = bus.peers().clone();
-        // The client is the one object of its user.
-        peers.users().set_max(Resources::OBJECT);
+        // The bus keeps one connection for the user of the client at most.
+        let connection = crate::connection::Connection::RESOURCES;
+        peers.users().set_max(connection);
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let uid = crate::process::getuid();
@@ -688,7 +688,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
             })
             .await;
             let user = peers.users().user(uid);
-            assert!(user.charge(&user, Resources::OBJECT).is_none());
+            assert!(user.charge(&user, connection).is_none());
             peers.pause(Duration::from_millis(100)).await.unwrap();
             // A bus that still had the client would answer this, and keep the connection.
             let (answer, ended) = unblock(move || {
@@ -716,7 +716,7 @@ fn a_handshake_under_way_once_the_bus_paused_is_cut_off() {
         added.unwrap();
         let user = peers.users().user(uid);
         assert!(
-            user.charge(&user, Resources::OBJECT).is_some(),
+            user.charge(&user, connection).is_some(),
             "the client is still charged to its user"
         );
     });

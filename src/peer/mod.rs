@@ -13,10 +13,7 @@ use std::{rc::Rc, time::Duration};
 use zbus::{fdo::ConnectionCredentials, names::BusName, OwnedGuid, OwnedMatchRule};
 
 #[cfg(target_os = "linux")]
-use crate::{
-    connection,
-    user::{Resources, Users},
-};
+use crate::{connection, user::Users};
 use crate::{
     connection::{Connection, Reader},
     match_rules::MatchRules,
@@ -44,7 +41,8 @@ impl Peer {
     /// `socket` has authenticated to the bus of `guid`.
     ///
     /// The client has `credentials`, as its socket reports them, and the bus gives it
-    /// `send_timeout` to take each message. The peer is of the user that `charge` charges it to.
+    /// `send_timeout` to take each message. The peer is of the user that `charge` charges its
+    /// connection to.
     ///
     /// It fails if `credentials` tell no user, if the socket can't go on the `LocalRuntime` that
     /// the calling thread runs, or if the handshake does.
@@ -62,10 +60,17 @@ impl Peer {
         let socket_uid = credentials
             .unix_user_id()
             .context("The client has no user")?;
-        let (reader, connection) =
-            Connection::accept(socket, guid, socket_uid, unique_name(id), send_timeout).await?;
+        let (reader, connection) = Connection::accept(
+            socket,
+            guid,
+            socket_uid,
+            unique_name(id),
+            send_timeout,
+            charge,
+        )
+        .await?;
         trace!("created: {:?}", connection);
-        let client = Client::new(Rc::new(connection), id, MatchRules::default(), charge);
+        let client = Client::new(Rc::new(connection), id, MatchRules::default());
 
         // The bus gives the peer its policy as it adds the peer.
         Ok(Self::assemble(
@@ -184,9 +189,9 @@ impl Peer {
 
     /// The peer that another instance of the bus handed over, `client`.
     ///
-    /// The peer is an object of its user among `users`, as it was in the instance that handed it
-    /// over, whatever the quota of the user. It fails if its credentials can't be looked up, which
-    /// tell its user, or if its socket can't go on the `LocalRuntime` that the calling thread runs.
+    /// Its connection is charged to its user among `users`, whatever the quota of the user. It
+    /// fails if its credentials can't be looked up, which tell its user, or if its socket can't go
+    /// on the `LocalRuntime` that the calling thread runs.
     #[cfg(target_os = "linux")]
     pub(crate) async fn handed_over(
         client: HandedOver,
@@ -212,11 +217,11 @@ impl Peer {
         // the previous instance read from the client and didn't take, from the start of a message,
         // before what the socket holds. The connection writes what the previous instance left to
         // write to the client before anything else.
-        let (reader, connection) = Connection::taken_over(handover, unique_name(id), send_timeout)?;
-        trace!("handed over: {:?}", connection);
         let user = users.user(uid);
-        let charge = user.charge_taken_over(&user, Resources::OBJECT);
-        let client = Client::new(Rc::new(connection), id, match_rules, charge);
+        let (reader, connection) =
+            Connection::taken_over(handover, unique_name(id), send_timeout, &user)?;
+        trace!("handed over: {:?}", connection);
+        let client = Client::new(Rc::new(connection), id, match_rules);
 
         // The bus gives the peer its policy as it adds the peer.
         Ok(Self::assemble(

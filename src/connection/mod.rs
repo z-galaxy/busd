@@ -34,7 +34,11 @@ use futures_util::future::{select, Either};
 use zbus::{names::OwnedUniqueName, Message, OwnedGuid};
 use zruntime::{net::unix::UnixStream, Event, Local};
 
-use crate::{debug, runtime, warn};
+use crate::{
+    debug, runtime,
+    user::{Charge, Resources, User},
+    warn,
+};
 use write::Outgoing;
 #[cfg(target_os = "linux")]
 use write::State;
@@ -60,6 +64,9 @@ use write::State;
 pub struct Connection {
     socket: Rc<UnixStream<Local>>,
     unique_name: OwnedUniqueName,
+    /// The charge for the connection itself, to the user of the client: see
+    /// [`Connection::RESOURCES`].
+    charge: Charge,
     fd_passing: bool,
     timeout: Duration,
     /// What is left to write to the client, and how the bus writes to it.
@@ -70,6 +77,24 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// What the bus keeps for each connection, whatever its client does: its file descriptors, and
+    /// about as much memory as this.
+    ///
+    /// The file descriptors are the socket and, on Linux, one that refers to the client's process
+    /// ([`ConnectionCredentials::process_fd`]). Linux before 6.5 gives the bus none of the latter,
+    /// but it counts there too.
+    ///
+    /// What waits for the client, and what the client sent of a message that isn't whole yet, come
+    /// on top.
+    ///
+    /// [`ConnectionCredentials::process_fd`]: zbus::fdo::ConnectionCredentials::process_fd
+    pub const RESOURCES: Resources = Resources {
+        num_bytes: 8 * 1024,
+        num_fds: if cfg!(target_os = "linux") { 2 } else { 1 },
+        num_objects: 1,
+        ..Resources::NONE
+    };
+
     /// The two halves of the connection of a client that connected on `socket`, once the client has
     /// authenticated.
     ///
@@ -77,6 +102,10 @@ impl Connection {
     /// with the `EXTERNAL` mechanism, as with zbus's server. What the client sends after `BEGIN` is
     /// the start of its first message, and the `Reader` yields that first. The `Connection` gives
     /// the client `timeout` to take each send. The client goes by `unique_name`.
+    ///
+    /// `charge` charges the connection to the user that it is accounted to, for as long as the
+    /// connection lasts: see [`Connection::RESOURCES`]. The `Reader` charges what it keeps to the
+    /// same user.
     ///
     /// The socket goes on the `LocalRuntime` that runs the calling code.
     ///
@@ -91,14 +120,18 @@ impl Connection {
         uid: u32,
         unique_name: OwnedUniqueName,
         timeout: Duration,
+        charge: Charge,
     ) -> zbus::Result<(Reader, Self)> {
         #[cfg(target_os = "linux")]
         socket::read_urgent_data(&socket)?;
         let socket = Rc::new(UnixStream::from_std(&runtime::local()?, socket)?);
-        let mut reader = Reader::new(socket.clone());
+        let mut reader = Reader::new(socket.clone(), charge.user().clone());
         let fd_passing = reader.authenticate(guid, uid).await?;
 
-        Ok((reader, Self::new(socket, unique_name, fd_passing, timeout)))
+        Ok((
+            reader,
+            Self::new(socket, unique_name, fd_passing, timeout, charge),
+        ))
     }
 
     /// The two halves of a connection that the previous instance handed over in `handover`.
@@ -107,6 +140,9 @@ impl Connection {
     /// reads itself. The `Connection` writes what the previous instance left to write before
     /// anything else, as part of the next send or flush. The client goes by `unique_name`, and the
     /// bus gives it `timeout` to take each send.
+    ///
+    /// The connection is charged to `user`, and so is what the `Reader` keeps, whatever the quota
+    /// of `user`.
     ///
     /// The socket goes on the `LocalRuntime` that runs the calling code.
     ///
@@ -119,38 +155,41 @@ impl Connection {
         handover: Handover,
         unique_name: OwnedUniqueName,
         timeout: Duration,
+        user: &User,
     ) -> io::Result<(Reader, Self)> {
         let Handover {
             socket,
             fd_passing,
             unread,
-            unread_fds,
-            fds_dropped,
             rest,
             kept,
         } = handover;
         let socket = std::os::unix::net::UnixStream::from(socket);
         let socket = Rc::new(UnixStream::from_std(&runtime::local()?, socket)?);
-        let reader = Reader::taken_over(socket.clone(), unread, unread_fds, fds_dropped);
+        let reader = Reader::taken_over(socket.clone(), user.clone(), unread);
+        let charge = user.charge_taken_over(user, Self::RESOURCES);
         let outgoing = Outgoing::taken_over(rest, kept);
 
         Ok((
             reader,
-            Self::with_outgoing(socket, unique_name, fd_passing, timeout, outgoing),
+            Self::with_outgoing(socket, unique_name, fd_passing, timeout, charge, outgoing),
         ))
     }
 
     /// The connection of the client at the other end of `socket`.
     ///
     /// The client goes by `unique_name`, and takes file descriptors if `fd_passing`. The bus gives
-    /// the client `timeout` to take each send.
+    /// the client `timeout` to take each send. `charge` charges the connection to its user.
     pub fn new(
         socket: Rc<UnixStream<Local>>,
         unique_name: OwnedUniqueName,
         fd_passing: bool,
         timeout: Duration,
+        charge: Charge,
     ) -> Self {
-        Self::with_outgoing(socket, unique_name, fd_passing, timeout, Outgoing::new())
+        let outgoing = Outgoing::new();
+
+        Self::with_outgoing(socket, unique_name, fd_passing, timeout, charge, outgoing)
     }
 
     /// Whether the client can take the file descriptors of `msg`, if any. A client that didn't
@@ -265,15 +304,11 @@ impl Connection {
             }
         };
         let (rest, kept) = outgoing.into_unwritten();
-        let fds_dropped = reader.fds_dropped();
-        let (unread, unread_fds) = reader.into_unread();
 
         Some(Handover {
             socket,
             fd_passing: self.fd_passing,
-            unread,
-            unread_fds,
-            fds_dropped,
+            unread: reader.into_unread(),
             rest,
             kept,
         })
@@ -309,6 +344,11 @@ impl Connection {
         &self.unique_name
     }
 
+    /// The user of the client. The connection is charged to this user.
+    pub fn user(&self) -> &User {
+        self.charge.user()
+    }
+
     /// The connection of the client at the other end of `socket`, as [`Connection::new`] makes it,
     /// with `outgoing` to write.
     fn with_outgoing(
@@ -316,11 +356,13 @@ impl Connection {
         unique_name: OwnedUniqueName,
         fd_passing: bool,
         timeout: Duration,
+        charge: Charge,
         outgoing: Outgoing,
     ) -> Self {
         Self {
             socket,
             unique_name,
+            charge,
             fd_passing,
             timeout,
             outgoing: RefCell::new(outgoing),

@@ -14,10 +14,11 @@
 //! ```text
 //! offset  size            field
 //!      0  8               b"busd-cnx"
-//!      8  2               format version, 2
+//!      8  2               format version, 3
 //!     10  2               flags: bit 0 if the client passes file descriptors, bit 1 if the
-//!                         kernel dropped file descriptors that came in over the socket; no
-//!                         other bits
+//!                         kernel dropped file descriptors that came in over the socket, bit 2 if
+//!                         the bus charged the client's user for the message that the unread
+//!                         bytes are the start of; no other bits
 //!     12  4               W, the number of whole messages left to write
 //!     16  8               U, the length of the unread bytes
 //!     24  8               C, the length of the rest of a partly written message
@@ -41,6 +42,8 @@ use std::{
 use zbus::Message;
 use zoter::{Restore, Save};
 
+use super::read::Unread;
+
 /// The hand-over of a client's connection: its socket, its unread bytes, and what is left to write
 /// to it, with the file descriptors of both.
 ///
@@ -58,13 +61,8 @@ use zoter::{Restore, Save};
 pub struct Handover {
     pub(super) socket: OwnedFd,
     pub(super) fd_passing: bool,
-    /// The unread bytes, from the start of a message, and their file descriptors that no message
-    /// took, in the order that they came in.
-    pub(super) unread: Vec<u8>,
-    pub(super) unread_fds: Vec<OwnedFd>,
-    /// Whether the kernel dropped file descriptors that came in over the socket, after which those
-    /// that come close: see [`Reader`](super::Reader).
-    pub(super) fds_dropped: bool,
+    /// What the bus read from the socket and didn't take as messages.
+    pub(super) unread: Unread,
     /// The rest of a partly written message, without its file descriptors, which went with its
     /// first byte.
     pub(super) rest: Vec<u8>,
@@ -80,7 +78,7 @@ impl Handover {
 
     /// How many unread bytes are handed over, with the sender field if the bus added it to them.
     pub fn unread_len(&self) -> usize {
-        self.unread.len()
+        self.unread.bytes.len()
     }
 
     /// How many bytes are left to write to the client.
@@ -97,8 +95,9 @@ impl fmt::Debug for Handover {
             .field("socket", &self.socket)
             .field("fd_passing", &self.fd_passing)
             .field("unread_len", &self.unread_len())
-            .field("unread_fds", &self.unread_fds.len())
-            .field("fds_dropped", &self.fds_dropped)
+            .field("unread_fds", &self.unread.fds.len())
+            .field("fds_dropped", &self.unread.fds_dropped)
+            .field("message_charged", &self.unread.message_charged)
             .field("unwritten_len", &self.unwritten_len())
             .field("unwritten_fds", &unwritten_fds)
             .finish()
@@ -114,7 +113,7 @@ impl Save for Handover {
         Some(
             HEADER
                 + ENTRY * self.kept.len()
-                + self.unread.len().next_multiple_of(8)
+                + self.unread_len().next_multiple_of(8)
                 + self.unwritten_len().next_multiple_of(8),
         )
     }
@@ -136,7 +135,7 @@ impl Save for Handover {
                 .map_err(|_| invalid_input("too many messages or file descriptors for a record"))
         };
         let kept = count(self.kept.len())?;
-        let unread_fds = count(self.unread_fds.len())?;
+        let unread_fds = count(self.unread.fds.len())?;
         let table = self
             .kept
             .iter()
@@ -146,8 +145,11 @@ impl Save for Handover {
         if self.fd_passing {
             flags |= FD_PASSING;
         }
-        if self.fds_dropped {
+        if self.unread.fds_dropped {
             flags |= FDS_DROPPED;
+        }
+        if self.unread.message_charged {
+            flags |= MESSAGE_CHARGED;
         }
 
         // Nothing fails from here on.
@@ -156,7 +158,7 @@ impl Save for Handover {
         record.put(&VERSION.to_le_bytes());
         record.put(&flags.to_le_bytes());
         record.put(&kept.to_le_bytes());
-        record.put(&(self.unread.len() as u64).to_le_bytes());
+        record.put(&(self.unread_len() as u64).to_le_bytes());
         record.put(&(self.rest.len() as u64).to_le_bytes());
         record.put(&unread_fds.to_le_bytes());
         record.zeros(4);
@@ -164,8 +166,8 @@ impl Save for Handover {
             record.put(&len.to_le_bytes());
             record.put(&fds.to_le_bytes());
         }
-        record.put(&self.unread);
-        record.zeros(padding(self.unread.len()));
+        record.put(&self.unread.bytes);
+        record.zeros(padding(self.unread_len()));
         record.put(&self.rest);
         for msg in &self.kept {
             record.put(msg.data().bytes());
@@ -188,7 +190,7 @@ impl Save for Handover {
         let kept = self.kept.iter().flat_map(|msg| msg.data().fds());
 
         iter::once(self.socket.as_fd())
-            .chain(self.unread_fds.iter().map(AsFd::as_fd))
+            .chain(self.unread.fds.iter().map(AsFd::as_fd))
             .chain(kept.map(AsFd::as_fd))
             .collect()
     }
@@ -219,7 +221,8 @@ impl Restore for Handover {
             _ => return Err(malformed()),
         }
         let flags = u16::from_le_bytes(field(record, 10)?);
-        if flags & !(FD_PASSING | FDS_DROPPED) != 0 || field::<4>(record, 36)? != [0; 4] {
+        let known_flags = FD_PASSING | FDS_DROPPED | MESSAGE_CHARGED;
+        if flags & !known_flags != 0 || field::<4>(record, 36)? != [0; 4] {
             return Err(malformed());
         }
         let kept = count_at(record, 12)?;
@@ -275,9 +278,12 @@ impl Restore for Handover {
         Ok(Self {
             socket,
             fd_passing: flags & FD_PASSING != 0,
-            unread: unread.to_vec(),
-            unread_fds,
-            fds_dropped: flags & FDS_DROPPED != 0,
+            unread: Unread {
+                bytes: unread.to_vec(),
+                fds: unread_fds,
+                fds_dropped: flags & FDS_DROPPED != 0,
+                message_charged: flags & MESSAGE_CHARGED != 0,
+            },
             rest: rest.to_vec(),
             kept,
         })
@@ -378,12 +384,15 @@ fn invalid_input(reason: &'static str) -> io::Error {
 /// The bytes that start a record.
 const MAGIC: &[u8] = b"busd-cnx";
 /// Record format version. Readers reject records with a newer version.
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 /// The flag of a record of a client that passes file descriptors.
 const FD_PASSING: u16 = 1;
 /// The flag of a record of a connection whose kernel dropped file descriptors that came in over its
 /// socket.
 const FDS_DROPPED: u16 = 1 << 1;
+/// The flag of a record of a connection whose bus charged the client's user for the message that
+/// the unread bytes are the start of.
+const MESSAGE_CHARGED: u16 = 1 << 2;
 /// The length of a record's header, after which comes the table of the whole messages.
 const HEADER: usize = 40;
 /// The length of an entry of the table: a message's length, then its number of file descriptors,

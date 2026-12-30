@@ -5,11 +5,7 @@ use zbus::names::OwnedUniqueName;
 use zruntime::{spawn_local, Local, Task};
 use zruntime::{Event, EventListener};
 
-use crate::{
-    connection::Connection,
-    match_rules::MatchRules,
-    user::{Charge, User},
-};
+use crate::{connection::Connection, match_rules::MatchRules, user::User};
 #[cfg(target_os = "linux")]
 use crate::{
     connection::{Handover, Reader},
@@ -26,9 +22,6 @@ pub struct Client {
     id: usize,
     unique_name: OwnedUniqueName,
     match_rules: MatchRules,
-    /// The client as an object that the bus keeps for its user, as in dbus-broker. This holds for
-    /// a peer and for the monitor that the peer becomes.
-    charge: Charge,
     /// Notified when the client leaves, when it becomes a monitor, and when the bus pauses to hand
     /// over, so that the task that serves the client checks why.
     canceled: Canceled,
@@ -65,9 +58,9 @@ impl Client {
         &self.unique_name
     }
 
-    /// The user of the client. The client is charged to this user.
+    /// The user of the client. Its connection is charged to this user.
     pub fn user(&self) -> &User {
-        self.charge.user()
+        self.connection.user()
     }
 
     pub fn match_rules(&self) -> &MatchRules {
@@ -152,19 +145,13 @@ impl Client {
 
     /// Create the client numbered `id` on `connection`. The client goes by the unique name of the
     /// connection, and the bus sends messages to the client through the connection. The client has
-    /// `match_rules`, and `charge` counts the client as an object of its user.
-    pub(super) fn new(
-        connection: Rc<Connection>,
-        id: usize,
-        match_rules: MatchRules,
-        charge: Charge,
-    ) -> Self {
+    /// `match_rules`.
+    pub(super) fn new(connection: Rc<Connection>, id: usize, match_rules: MatchRules) -> Self {
         Self {
             unique_name: connection.unique_name().clone(),
             connection,
             id,
             match_rules,
-            charge,
             canceled: Canceled::default(),
             #[cfg(target_os = "linux")]
             paused: None,

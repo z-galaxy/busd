@@ -15,22 +15,24 @@ use ntest::timeout;
 use super::*;
 use crate::{
     connection::{
-        read::fds_dropped_error,
+        read::{fds_dropped_error, Unread},
         tests::{
             assert_read_end_closed, at_the_fd_limit, concat, connection, fd_pair, fill,
-            in_own_process, name, next, pair, poll_once, read_exact, read_fill, read_to_end,
-            recv_exact, send_raw, signal, signal_with_fds, start_send, write_all, LONG_TIMEOUT,
+            in_own_process, is_io_error, name, next, pair, poll_once, read_exact, read_fill,
+            read_to_end, reader_of, recv_exact, send_raw, signal, signal_with_fds, start_send, uid,
+            user, write_all, LONG_TIMEOUT,
         },
-        Connection, Reader,
+        Connection,
     },
     runtime,
     testing::{within, WAIT},
+    user::{Resources, Users},
 };
 
 /// A hand-over goes through its record and its file descriptors whole: the socket, whether the
-/// client passes FDs, the unread bytes with their FDs, whether the kernel dropped FDs that came in,
-/// and what is left to write. The unread bytes run from the start of a message. What is left to
-/// write is the rest of a message, and whole messages with their FDs.
+/// client passes FDs, what the bus read and didn't take, and what is left to write. The unread
+/// bytes run from the start of a message. What is left to write is the rest of a message, and whole
+/// messages with their FDs.
 #[test]
 fn records_go_through_whole() {
     let pairs: Vec<_> = (0..4).map(|_| fd_pair()).collect();
@@ -40,26 +42,36 @@ fn records_go_through_whole() {
     partly.extend_from_slice(&signal(100, 3).data().bytes()[..30]);
     let cases = [
         // Nothing but the socket.
-        (false, Vec::new(), 0, false, Vec::new(), Vec::new()),
+        (false, Vec::new(), 0, false, false, Vec::new(), Vec::new()),
         // Unread bytes: whole messages and the start of one, with the FD that one of the messages
         // carries, and an FD for a message to come.
-        (true, partly.clone(), 2, false, Vec::new(), Vec::new()),
-        // The start of a message longer than a reader reads at a time.
+        (
+            true,
+            partly.clone(),
+            2,
+            false,
+            false,
+            Vec::new(),
+            Vec::new(),
+        ),
+        // The start of a message longer than a reader reads at a time, which the bus charged.
         (
             true,
             long.data().bytes()[..6000].to_vec(),
             0,
             false,
+            true,
             Vec::new(),
             Vec::new(),
         ),
         // The kernel dropped FDs that came in, from a client that doesn't pass any.
-        (false, Vec::new(), 0, true, Vec::new(), Vec::new()),
+        (false, Vec::new(), 0, true, false, Vec::new(), Vec::new()),
         // What is left to write: the rest of a message, and whole ones, with FDs.
         (
             true,
             Vec::new(),
             0,
+            false,
             false,
             long.data().bytes()[3..].to_vec(),
             vec![
@@ -69,25 +81,37 @@ fn records_go_through_whole() {
             ],
         ),
         // A message alone, whose length is a multiple of 8, so that no zeros follow it.
-        (true, Vec::new(), 0, false, Vec::new(), vec![signal(4, 5)]),
+        (
+            true,
+            Vec::new(),
+            0,
+            false,
+            false,
+            Vec::new(),
+            vec![signal(4, 5)],
+        ),
         // All of those.
         (
             true,
             partly,
             1,
             true,
+            true,
             long.data().bytes()[5000..].to_vec(),
             vec![signal(20, 6), signal_with_fds(&[theirs(1), theirs(3)])],
         ),
     ];
-    for (fd_passing, unread, unread_fds, fds_dropped, rest, kept) in cases {
+    for (fd_passing, bytes, num_fds, fds_dropped, message_charged, rest, kept) in cases {
         let (socket, _peer) = net::UnixStream::pair().unwrap();
         let handover = Handover {
             socket: socket.into(),
             fd_passing,
-            unread,
-            unread_fds: (0..unread_fds).map(|i| owned(theirs(i))).collect(),
-            fds_dropped,
+            unread: Unread {
+                bytes,
+                fds: (0..num_fds).map(|i| owned(theirs(i))).collect(),
+                fds_dropped,
+                message_charged,
+            },
             rest,
             kept,
         };
@@ -109,9 +133,10 @@ fn records_are_saved_into_their_length_alone() {
     let handover = Handover {
         socket: socket.into(),
         fd_passing: true,
-        unread: vec![1; 10],
-        unread_fds: Vec::new(),
-        fds_dropped: false,
+        unread: Unread {
+            bytes: vec![1; 10],
+            ..Unread::default()
+        },
         rest: Vec::new(),
         kept: vec![signal(10, 1)],
     };
@@ -137,10 +162,13 @@ fn malformed_records_are_refused() {
     let handover = Handover {
         socket: socket.into(),
         fd_passing: true,
-        // Not a multiple of 8 long, so that zeros follow it.
-        unread: concat(&[signal(5, 2)])[..21].to_vec(),
-        unread_fds: vec![owned(&pairs[1].1), owned(&pairs[2].1)],
-        fds_dropped: true,
+        unread: Unread {
+            // Not a multiple of 8 long, so that zeros follow it.
+            bytes: concat(&[signal(5, 2)])[..21].to_vec(),
+            fds: vec![owned(&pairs[1].1), owned(&pairs[2].1)],
+            fds_dropped: true,
+            message_charged: true,
+        },
         rest: vec![7; 13],
         kept: kept.to_vec(),
     };
@@ -176,14 +204,14 @@ fn malformed_records_are_refused() {
             invalid,
         ),
         ("version 0", Box::new(|r| u16_at(r, 8, 0)), 4, invalid),
-        ("version 1", Box::new(|r| u16_at(r, 8, 1)), 4, invalid),
+        ("version 2", Box::new(|r| u16_at(r, 8, 2)), 4, invalid),
         (
-            "version 3",
-            Box::new(|r| u16_at(r, 8, 3)),
+            "version 4",
+            Box::new(|r| u16_at(r, 8, 4)),
             4,
             io::ErrorKind::Unsupported,
         ),
-        ("unknown flag", Box::new(|r| u16_at(r, 10, 7)), 4, invalid),
+        ("unknown flag", Box::new(|r| u16_at(r, 10, 15)), 4, invalid),
         ("not 0", Box::new(|r| r[38] = 1), 4, invalid),
         (
             "one message more",
@@ -332,7 +360,7 @@ fn connections_of_clients_that_the_bus_disconnects_are_not_handed_over() {
     crate::testing::block_on(async {
         let (bus, _client) = pair();
         fill(&bus);
-        let reader = Reader::new(bus.clone());
+        let reader = reader_of(bus.clone());
         let connection = connection(bus, Duration::from_millis(100));
 
         within(connection.send(&[signal(10, 1)])).await;
@@ -349,7 +377,7 @@ fn hand_overs_take_what_the_paused_sends_left() {
     crate::testing::block_on(async {
         let (bus, _client) = pair();
         fill(&bus);
-        let reader = Reader::new(bus.clone());
+        let reader = reader_of(bus.clone());
         let connection = connection(bus, LONG_TIMEOUT);
         let msg = signal(10, 1);
         let sending = start_send(&connection, vec![msg.clone()]).await;
@@ -380,7 +408,7 @@ fn clients_that_fail_to_be_handed_over_are_disconnected() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
         let filled = fill(&bus);
-        let reader = Reader::new(bus.clone());
+        let reader = reader_of(bus.clone());
         let connection = connection(bus, LONG_TIMEOUT);
         let sending = start_send(&connection, vec![signal(10, 1)]).await;
         connection.pause();
@@ -407,7 +435,7 @@ fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
     }
     crate::testing::block_on(async {
         let (bus, client) = pair();
-        let mut reader = Reader::new(bus.clone());
+        let mut reader = reader_of(bus.clone());
         let connection = connection(bus, LONG_TIMEOUT);
         let (_ours, theirs) = fd_pair();
         let lacking = signal_with_fds(&[&theirs]);
@@ -416,9 +444,9 @@ fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
         assert!(at_the_fd_limit(|| reader.next().now_or_never()).is_none());
 
         let handover = alone(connection).hand_over(reader).unwrap();
-        assert!(handover.fds_dropped);
-        assert_eq!(handover.unread, start);
-        assert!(handover.unread_fds.is_empty());
+        assert!(handover.unread.fds_dropped);
+        assert_eq!(handover.unread.bytes, start);
+        assert!(handover.unread.fds.is_empty());
         // The next FD to come, which the message would take, is the only read end of a pipe.
         let write_end = {
             let (read_end, write_end) = io::pipe().unwrap();
@@ -428,11 +456,73 @@ fn hand_overs_carry_over_that_the_kernel_dropped_fds() {
         };
         let handover = carried(handover, true);
         let (mut reader, _connection) =
-            Connection::taken_over(handover, name(), LONG_TIMEOUT).unwrap();
+            Connection::taken_over(handover, name(), LONG_TIMEOUT, &user()).unwrap();
 
         let error = reader.next().await.unwrap().unwrap_err();
         assert_eq!(error.to_string(), fds_dropped_error().to_string());
         assert_read_end_closed(&write_end);
+    });
+}
+
+/// A long message that the client is in the middle of sending counts for its user in the next
+/// instance too, by its whole length. The client can go on with it, even if the next instance may
+/// keep less for the user.
+#[test]
+#[timeout(30000)]
+fn partly_read_messages_count_in_the_next_instance() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = reader_of(bus.clone());
+        let connection = connection(bus, LONG_TIMEOUT);
+        let msg = signal(10_000, 1);
+        let (start, rest) = msg.data().bytes().split_at(5_000);
+        send_raw(&client, start, &[]);
+        assert!(poll_once(&mut reader).await.is_pending());
+
+        let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
+        let max = Resources {
+            num_bytes: Connection::RESOURCES.num_bytes + msg.data().len() - 1,
+            ..Resources::MAX_PER_USER
+        };
+        let user = Users::new(max).user(uid());
+        let (mut reader, _connection) =
+            Connection::taken_over(handover, name(), LONG_TIMEOUT, &user).unwrap();
+        assert!(user.charge(&user, Resources::bytes(1)).is_none());
+
+        send_raw(&client, rest, &[]);
+        assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+        assert!(user.charge(&user, Resources::bytes(1)).is_some());
+    });
+}
+
+/// A long message whose start came along with the message before it counts for its user once the
+/// bus gets to it. If that is only after a hand-over, it is an error if the next instance may not
+/// keep as much for the user.
+#[test]
+#[timeout(30000)]
+fn long_messages_that_the_bus_did_not_get_to_count_in_the_next_instance() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = reader_of(bus.clone());
+        let connection = connection(bus, LONG_TIMEOUT);
+        let (msg, long) = (signal(10, 1), signal(10_000, 2));
+        let mut bytes = msg.data().to_vec();
+        bytes.extend_from_slice(&long.data()[..500]);
+        send_raw(&client, &bytes, &[]);
+        assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+
+        let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
+        assert_eq!(handover.unread.bytes, long.data()[..500]);
+        let max = Resources {
+            num_bytes: Connection::RESOURCES.num_bytes + long.data().len() - 1,
+            ..Resources::MAX_PER_USER
+        };
+        let user = Users::new(max).user(uid());
+        let (mut reader, _connection) =
+            Connection::taken_over(handover, name(), LONG_TIMEOUT, &user).unwrap();
+
+        let error = reader.next().await.unwrap().unwrap_err();
+        assert!(is_io_error(&error, io::ErrorKind::QuotaExceeded), "{error}");
     });
 }
 
@@ -482,7 +572,7 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     // The bus sends to a client that doesn't read until its socket is full, and then reads what
     // filled it.
     let filled = fill(&bus);
-    let mut reader = Reader::new(bus.clone());
+    let mut reader = reader_of(bus.clone());
     let connection = connection(bus, LONG_TIMEOUT);
     let pairs: Vec<_> = (0..4).map(|_| fd_pair()).collect();
     let theirs = |i: usize| &pairs[i].1;
@@ -528,11 +618,11 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     within(sending).await.unwrap();
 
     let handover = alone(connection).hand_over(reader).unwrap();
-    assert_eq!(handover.unread.len(), first.len() - unwritten(&sent[..3]));
-    assert_eq!(handover.unread_fds.len(), 1);
+    assert_eq!(handover.unread_len(), first.len() - unwritten(&sent[..3]));
+    assert_eq!(handover.unread.fds.len(), 1);
     assert!(!handover.rest.is_empty());
     assert_eq!(handover.kept.len(), 1);
-    let unread = handover.unread.clone();
+    let unread = handover.unread.bytes.clone();
     let long = to_client[1].data().bytes();
     let went = long.len() - handover.rest.len();
     // While the bus hands over, the client sends the rest of the message that it started, and
@@ -548,7 +638,8 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
     // The hand-over took the connection and the reader, and the socket closed with them. The
     // duplicate in the hand-over keeps the client connected.
     let handover = carried(handover, through_the_record);
-    let (reader, connection) = Connection::taken_over(handover, name(), LONG_TIMEOUT).unwrap();
+    let (reader, connection) =
+        Connection::taken_over(handover, name(), LONG_TIMEOUT, &user()).unwrap();
 
     // The next instance hands the connection over in turn, before it has read anything. It does
     // so once it has written some of the rest of the long message while paused. The socket took
@@ -567,13 +658,14 @@ async fn go_on_where_it_stopped(through_the_record: bool) {
         "the socket took nothing"
     );
     let handover = connection.hand_over(reader).unwrap();
-    assert_eq!(handover.unread, unread);
-    assert_eq!(handover.unread_fds.len(), 1);
+    assert_eq!(handover.unread.bytes, unread);
+    assert_eq!(handover.unread.fds.len(), 1);
     assert!(handover.rest.len() < long.len() - went);
     assert_eq!(handover.rest, long[long.len() - handover.rest.len()..]);
     assert_eq!(handover.kept.len(), 1);
     let handover = carried(handover, through_the_record);
-    let (mut reader, connection) = Connection::taken_over(handover, name(), LONG_TIMEOUT).unwrap();
+    let (mut reader, connection) =
+        Connection::taken_over(handover, name(), LONG_TIMEOUT, &user()).unwrap();
 
     for msg in sent[3..].iter().chain(&after) {
         took.push(next(&mut reader).await);
@@ -631,12 +723,11 @@ fn assert_same(restored: &Handover, handover: &Handover) {
     };
     assert_eq!(identity(restored.socket()), identity(handover.socket()));
     assert_eq!(restored.fd_passing, handover.fd_passing);
-    assert_eq!(restored.unread, handover.unread);
-    assert_eq!(
-        identities(&restored.unread_fds),
-        identities(&handover.unread_fds)
-    );
-    assert_eq!(restored.fds_dropped, handover.fds_dropped);
+    let (unread, expected) = (&restored.unread, &handover.unread);
+    assert_eq!(unread.bytes, expected.bytes);
+    assert_eq!(identities(&unread.fds), identities(&expected.fds));
+    assert_eq!(unread.fds_dropped, expected.fds_dropped);
+    assert_eq!(unread.message_charged, expected.message_charged);
     assert_eq!(restored.rest, handover.rest);
     assert_eq!(restored.kept.len(), handover.kept.len());
     for (restored, kept) in restored.kept.iter().zip(&handover.kept) {

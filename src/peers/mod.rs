@@ -15,6 +15,7 @@ use zruntime::{spawn_local, unblock};
 use crate::debug;
 use crate::{
     config::Config,
+    connection::Connection,
     fdo,
     match_rules::MatchRules,
     peer::{Peer, Recipient, Stream},
@@ -195,7 +196,7 @@ impl Peers {
         self.routing().policy.may_connect(uid, gids)
     }
 
-    /// Add a client that connected on `socket`, as an object of the user of `uid`.
+    /// Add a client that connected on `socket`, and charge its connection to the user of `uid`.
     ///
     /// The client has `credentials`, as its socket reports them. The bus gives the client
     /// `send_timeout` to take each message. The client authenticates by `credentials`.
@@ -203,8 +204,8 @@ impl Peers {
     /// `uid` is the user of `credentials`, except for the clients of other users that the tests
     /// connect. The credentials of those clients are those of the user that runs the test.
     ///
-    /// The client is an object of its user from the start, as with dbus-broker, so the bus refuses
-    /// a client beyond the quota of its user before the client authenticates.
+    /// The connection is charged from the start. So the bus refuses a client beyond the quota of
+    /// its user before the client authenticates. dbus-broker does the same.
     ///
     /// A client whose handshake is still under way once the bus is done pausing, as it hands over,
     /// gets disconnected then, before it has a name: the bus hands over the clients that it paused,
@@ -220,8 +221,8 @@ impl Peers {
     ) -> Result<()> {
         let user = self.users().user(uid);
         let charge = user
-            .charge(&user, Resources::OBJECT)
-            .ok_or_else(|| anyhow!("the bus keeps as many objects for the user {uid} as it may"))?;
+            .charge(&user, Connection::RESOURCES)
+            .ok_or_else(|| anyhow!("the bus keeps as much for the user {uid} as it may"))?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow

@@ -75,6 +75,9 @@ impl Stream {
     fn check(&self, msg: zbus::Result<Message>) -> Result<Message, Invalid> {
         match msg {
             Ok(msg) => checked(msg, &self.unique_name),
+            Err(zbus::Error::InputOutput(e)) if e.kind() == io::ErrorKind::QuotaExceeded => {
+                Err(Invalid::QuotaExceeded)
+            }
             Err(e) => Err(Invalid::Dropped(e.into())),
         }
     }
@@ -94,6 +97,9 @@ pub enum Invalid {
     /// signal that a D-Bus library raises locally as its connection goes, which clients are not
     /// to send: the bus disconnects the peer, as the reference implementation and dbus-broker do.
     Local,
+    /// It isn't whole yet, and the bus keeps as much for the user of the peer as it may without
+    /// it. Like dbus-broker, the bus disconnects the peer.
+    QuotaExceeded,
     /// Anything else that is wrong with it: the bus drops the message, and serves the peer on.
     Dropped(anyhow::Error),
 }
@@ -115,6 +121,7 @@ impl fmt::Display for Invalid {
                 "a message with the interface or the path that the specification reserves for \
                  local use, `{LOCAL_INTERFACE}`"
             ),
+            Self::QuotaExceeded => write!(f, "more than the bus may keep for its user"),
             Self::Dropped(e) => write!(f, "{e}"),
         }
     }
@@ -211,7 +218,11 @@ mod tests {
     use zruntime::net::unix::UnixStream;
 
     use super::*;
-    use crate::{runtime, testing::within};
+    use crate::{
+        runtime,
+        testing::within,
+        user::{Resources, Users},
+    };
 
     /// A message with header fields that the bus doesn't know comes out as it is but for them, and
     /// with the sender field of its peer, whether or not it came with that.
@@ -296,9 +307,10 @@ mod tests {
         crate::testing::block_on(async {
             let peer = OwnedUniqueName::try_from(":busd.42").unwrap();
             let files = [(); 2].map(|()| File::open("/dev/null").unwrap());
+            let user = Users::new(Resources::MAX_PER_USER).user(1);
             let (bus, client) = UnixStream::pair(&runtime::local().unwrap()).unwrap();
             let mut stream = Stream {
-                reader: Reader::new(Rc::new(bus)).with_sender(peer.clone()),
+                reader: Reader::new(Rc::new(bus), user).with_sender(peer.clone()),
                 unique_name: peer.clone(),
             };
             for (endian, pinned) in [Endian::Little, Endian::Big].into_iter().zip(WITH_SENDER) {
