@@ -262,7 +262,7 @@ impl Peers {
                 greeted: state.greeted,
                 match_rules: state.match_rules,
             };
-            match Peer::handed_over(client, &self.inner.users).await {
+            match Peer::handed_over(client, &self.inner.users, self.on_fds_refused(id)).await {
                 Ok(peer) => restored.push(peer),
                 Err(e) => {
                     warn!("Disconnecting `{unique_name}`, as serving it failed: {e}");
@@ -282,7 +282,7 @@ impl Peers {
                 greeted: true,
                 match_rules: Vec::new(),
             };
-            match Peer::handed_over(client, &self.inner.users).await {
+            match Peer::handed_over(client, &self.inner.users, self.on_fds_refused(id)).await {
                 Ok((peer, stream)) => {
                     let match_rules = MatchRules::taken_over(state.match_rules, peer.user());
                     let monitor = peer.become_monitor(match_rules);

@@ -1,9 +1,11 @@
 use std::{
+    fs::File,
     future::poll_fn,
     io::{self, Read, Write},
     mem,
     net::Shutdown,
     os::unix::net::UnixStream,
+    slice,
     task::Poll,
 };
 
@@ -18,6 +20,7 @@ use zbus::{
     fdo::{ConnectionCredentials, RequestNameFlags},
     message,
     names::WellKnownName,
+    wire::Fd,
     Connection, MatchRule, Message, MessageStream, OwnedGuid,
 };
 use zoter::{Restore, Save};
@@ -33,7 +36,7 @@ use crate::{
     },
     match_rules::MatchRules,
     peers::MAX_BATCH_BYTES,
-    testing::call_bus,
+    testing::{call_bus, drop_privileges, in_own_process, FdsRefused},
 };
 
 /// A client that sends a last signal and shuts its writes down, once the bus settled, but before it
@@ -769,6 +772,51 @@ fn client_whose_connection_is_still_held_is_disconnected() {
         if let Err(e) = socket.read_to_end(&mut Vec::new()) {
             panic!("the connection outlived the hand-over: {e}");
         }
+    });
+}
+
+/// A call whose file descriptors Linux refuses once the bus has paused goes to the next instance,
+/// which tries again. If Linux refuses them there too, that instance sends the caller an error.
+#[test]
+#[timeout(30000)]
+fn next_instance_answers_a_call_whose_fds_linux_refuses() {
+    if !in_own_process(
+        module_path!(),
+        "next_instance_answers_a_call_whose_fds_linux_refuses",
+    ) {
+        return;
+    }
+    drop_privileges();
+    crate::testing::block_on(async {
+        let bus = Bus::for_address(Some(&address())).await.unwrap();
+        let peers = bus.peers().clone();
+        let (caller, _) = connect(&bus, 1).await;
+        let (_callee, _) = connect(&bus, 2).await;
+        let mut messages = MessageStream::from(&caller);
+        let call = Message::method_call("/org/zbus/Test", "Open")
+            .sender(unique_name(1))
+            .destination(unique_name(2))
+            .build(&Fd::from(&File::open("/dev/null").unwrap()))
+            .unwrap();
+
+        peers.pause(STOP_TIMEOUT).await.unwrap();
+        let _refused = FdsRefused::new();
+        let served = Served::new(&peers.routing().peers[&unique_name(1)]);
+        peers.forward(&served, slice::from_ref(&call));
+        let _next = HandedOver::new(bus).take_over(Carry::AsItIs).await;
+
+        let error = loop {
+            let msg = messages.next().await.unwrap().unwrap();
+            if msg.message_type() == message::Type::Error {
+                break msg;
+            }
+        };
+        let header = error.header();
+        assert_eq!(
+            header.error_name().unwrap(),
+            "org.freedesktop.DBus.Error.LimitsExceeded"
+        );
+        assert_eq!(header.reply_serial(), Some(serial(&call)));
     });
 }
 

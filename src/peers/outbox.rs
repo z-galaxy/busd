@@ -32,7 +32,7 @@ impl Outbox {
     ///
     /// # Errors
     ///
-    /// Same as [`Connection::queue`].
+    /// Same as [`Client::queue`].
     pub(super) fn queue(
         &self,
         client: &Client,
@@ -40,7 +40,7 @@ impl Outbox {
         sender: &User,
     ) -> Result<(), Refusal> {
         self.add(client);
-        client.connection().queue(msg, sender)?;
+        client.queue(msg, sender)?;
         // If the bus had to make room for `msg`, it emptied the outbox.
         self.add(client);
 

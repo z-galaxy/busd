@@ -117,9 +117,10 @@ argument parsing via clap). Key modules:
   `serve.rs` is the task that reads a peer's messages, `turns.rs` has the peers that keep the bus
   busy take turns, `forward.rs` picks the recipients of each message, and `outbox.rs` writes what a
   batch queued for each recipient. `eviction.rs` picks the clients that the bus disconnects if it
-  has no room for a message. `chores.rs` counts the bus's own work, such as its clean-up after the
-  clients that went, which a hand-over waits for, `stats.rs` gathers the statistics, and
-  `handover/mod.rs` builds and restores the state that goes to the next instance.
+  has no room for a message. `refused_fds/mod.rs` sends errors for the calls that get no reply
+  because Linux refuses file descriptors. `chores.rs` counts the bus's own work, such as its
+  clean-up after the clients that went, which a hand-over waits for, `stats.rs` gathers the
+  statistics, and `handover/mod.rs` builds and restores the state that goes to the next instance.
 - **`user.rs`** — the accounts of the users: how many bytes, file descriptors, match rules and
   objects the bus keeps for the clients of each user, up to a maximum of each, and on behalf of
   which users.

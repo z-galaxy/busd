@@ -70,9 +70,12 @@ fn records_go_through_whole() {
             false,
             Some((long.data().bytes()[3..].to_vec(), 1000)),
             vec![
-                (signal_with_fds(&[theirs(1)]), 0),
-                (signal(10, 4), 1001),
-                (signal_with_fds(&[theirs(2), theirs(3)]), u32::MAX),
+                (Chunk::Message(signal_with_fds(&[theirs(1)])), 0),
+                (Chunk::Message(signal(10, 4)), 1001),
+                (
+                    Chunk::Monitored(signal_with_fds(&[theirs(2), theirs(3)])),
+                    u32::MAX,
+                ),
             ],
         ),
         // A message alone, whose length is a multiple of 8, so that no zeros follow it.
@@ -83,7 +86,7 @@ fn records_go_through_whole() {
             false,
             false,
             None,
-            vec![(signal(4, 5), 1000)],
+            vec![(Chunk::Message(signal(4, 5)), 1000)],
         ),
         // All of those.
         (
@@ -94,8 +97,11 @@ fn records_go_through_whole() {
             true,
             Some((long.data().bytes()[5000..].to_vec(), 0)),
             vec![
-                (signal(20, 6), 1000),
-                (signal_with_fds(&[theirs(1), theirs(3)]), 1001),
+                (Chunk::Monitored(signal(20, 6)), 1000),
+                (
+                    Chunk::Message(signal_with_fds(&[theirs(1), theirs(3)])),
+                    1001,
+                ),
             ],
         ),
     ];
@@ -142,7 +148,7 @@ fn records_are_saved_into_their_length_alone() {
         },
         undelivered: Undelivered {
             rest: None,
-            kept: vec![(signal(10, 1), 1000)],
+            kept: vec![(Chunk::Message(signal(10, 1)), 1000)],
             fds_in_flight: None,
         },
     };
@@ -177,7 +183,10 @@ fn malformed_records_are_refused() {
         },
         undelivered: Undelivered {
             rest: Some((vec![7; 13], 1000)),
-            kept: kept.iter().map(|msg| (msg.clone(), 1001)).collect(),
+            kept: kept
+                .iter()
+                .map(|msg| (Chunk::Message(msg.clone()), 1001))
+                .collect(),
             fds_in_flight: None,
         },
     };
@@ -213,15 +222,20 @@ fn malformed_records_are_refused() {
             invalid,
         ),
         ("version 0", Box::new(|r| u16_at(r, 8, 0)), 4, invalid),
-        ("version 4", Box::new(|r| u16_at(r, 8, 4)), 4, invalid),
+        ("version 5", Box::new(|r| u16_at(r, 8, 5)), 4, invalid),
         (
-            "version 6",
-            Box::new(|r| u16_at(r, 8, 6)),
+            "version 7",
+            Box::new(|r| u16_at(r, 8, 7)),
             4,
             io::ErrorKind::Unsupported,
         ),
         ("unknown flag", Box::new(|r| u16_at(r, 10, 15)), 4, invalid),
-        ("not 0", Box::new(|r| r[HEADER + 14] = 1), 4, invalid),
+        (
+            "invalid monitor flag (2)",
+            Box::new(|r| u32_at(r, HEADER + 12, 2)),
+            4,
+            invalid,
+        ),
         (
             "one message more",
             Box::new(|r| u32_at(r, 12, 3)),
@@ -392,10 +406,7 @@ fn hand_overs_take_what_is_left_to_write() {
         let handover = alone(connection).hand_over(reader).unwrap();
         assert_eq!(handover.undelivered.rest, None);
         assert_eq!(handover.undelivered.kept.len(), 1);
-        assert_eq!(
-            handover.undelivered.kept[0].0.data().bytes(),
-            msg.data().bytes()
-        );
+        assert_eq!(handover.undelivered.kept[0].0.bytes(), msg.data().bytes());
     });
 }
 
@@ -801,15 +812,10 @@ fn assert_same(restored: &Handover, handover: &Handover) {
     assert_eq!(undelivered.rest, expected.rest);
     assert_eq!(undelivered.kept.len(), expected.kept.len());
     for ((restored, restored_actor), (kept, actor)) in undelivered.kept.iter().zip(&expected.kept) {
-        assert_eq!(restored.data().bytes(), kept.data().bytes());
+        assert_eq!(mem::discriminant(restored), mem::discriminant(kept));
+        assert_eq!(restored.bytes(), kept.bytes());
         assert_eq!(restored_actor, actor);
-        let fds = |msg: &Message| {
-            msg.data()
-                .fds()
-                .iter()
-                .map(|fd| identity(fd.as_fd()))
-                .collect::<Vec<_>>()
-        };
+        let fds = |chunk: &Chunk| chunk.fds().map(identity).collect::<Vec<_>>();
         assert_eq!(fds(restored), fds(kept));
     }
     assert_eq!(

@@ -154,6 +154,18 @@ impl User {
         self.count(actor, amounts)
     }
 
+    /// Charge `amounts` to the user, on behalf of the user of the uid `actor`, whatever `actor` has
+    /// of the resources of the user already.
+    pub(crate) fn count(&self, actor: u32, amounts: Resources) -> Charge {
+        self.0.balance.borrow_mut().add(actor, amounts);
+
+        Charge {
+            user: self.clone(),
+            actor,
+            amounts,
+        }
+    }
+
     /// How much less the bus would have to keep for the user, to have room for `amounts` on behalf
     /// of the user itself.
     ///
@@ -198,17 +210,6 @@ impl User {
 
             amount > 0 && balance.exceeds(resource, self.uid(), actor, amount, max[resource])
         })
-    }
-
-    /// Charge `amounts` to the user, on behalf of the user of the uid `actor`.
-    fn count(&self, actor: u32, amounts: Resources) -> Charge {
-        self.0.balance.borrow_mut().add(actor, amounts);
-
-        Charge {
-            user: self.clone(),
-            actor,
-            amounts,
-        }
     }
 }
 

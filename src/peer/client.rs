@@ -2,10 +2,14 @@
 use std::mem;
 use std::rc::Rc;
 
-use zbus::names::OwnedUniqueName;
+use zbus::{names::OwnedUniqueName, Message};
 use zruntime::{Event, EventListener};
 
-use crate::{connection::Connection, match_rules::MatchRules, user::User};
+use crate::{
+    connection::{Connection, Refusal},
+    match_rules::MatchRules,
+    user::User,
+};
 #[cfg(target_os = "linux")]
 use crate::{
     connection::{Handover, Reader},
@@ -19,6 +23,8 @@ pub struct Client {
     connection: Rc<Connection>,
     id: usize,
     unique_name: OwnedUniqueName,
+    /// Whether the client is a monitor by now.
+    is_monitor: bool,
     match_rules: MatchRules,
     /// Notified when the client leaves, when it becomes a monitor, and when the bus pauses to hand
     /// over, so that the task that serves the client checks why.
@@ -58,6 +64,19 @@ impl Client {
 
     pub fn listen_cancellation(&self) -> EventListener {
         self.canceled.0.listen()
+    }
+
+    /// Queue `msg` for the client, on behalf of the user `sender`. A monitor gets it as a monitor.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Connection::queue`].
+    pub(crate) fn queue(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
+        if self.is_monitor {
+            self.connection.queue_monitored(msg, sender)
+        } else {
+            self.connection.queue(msg, sender)
+        }
     }
 
     /// Pause the client while the bus hands over.
@@ -124,11 +143,18 @@ impl Client {
             unique_name: connection.unique_name().clone(),
             connection,
             id,
+            is_monitor: false,
             match_rules,
             canceled: Canceled::default(),
             #[cfg(target_os = "linux")]
             paused: None,
         }
+    }
+
+    /// Note that the client, a peer until then, is a monitor now. It gets what the bus queues for
+    /// it from now on as a monitor.
+    pub(super) fn set_monitor(&mut self) {
+        self.is_monitor = true;
     }
 
     /// The client's match rules, as a mutable reference.

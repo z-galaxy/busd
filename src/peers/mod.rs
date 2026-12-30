@@ -30,6 +30,7 @@ mod forward;
 pub(crate) mod handover;
 mod outbox;
 mod pending_calls;
+mod refused_fds;
 mod routing;
 mod serve;
 mod stats;
@@ -227,7 +228,8 @@ impl Peers {
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow
         // that the answer to `Hello` takes.
-        let handshake = Peer::new(guid, id, socket, credentials, charge);
+        let on_fds_refused = self.on_fds_refused(id);
+        let handshake = Peer::new(guid, id, socket, credentials, charge, on_fds_refused);
         // Dropping the handshake closes the connection, and lets go of the charge.
         #[cfg(target_os = "linux")]
         let Some(handshake) = self.unless_sealed(handshake).await

@@ -112,6 +112,25 @@ impl Peers {
 
         to_bus
     }
+
+    /// Send `msg`, a message of the bus itself, to the monitors that watch it.
+    ///
+    /// The client numbered `recipient` has `msg` already. So it doesn't get `msg` again if it is a
+    /// monitor.
+    pub(super) fn send_to_monitors(&self, msg: &Message, recipient: usize) {
+        let Inner { itself, outbox, .. } = &*self.inner;
+        {
+            let header = msg.header();
+            let facts = match_rules::Facts::new(msg, &header);
+            let mut routing = self.routing_mut();
+            Router::new(&mut routing, &itself.served, itself, outbox).monitors(
+                msg,
+                &facts,
+                Some(recipient),
+            );
+        }
+        outbox.flush();
+    }
 }
 
 /// Why the bus answers a call with an error of its own, rather than pass the call on to its
@@ -265,7 +284,7 @@ impl<'r> Router<'r> {
             // `peer::Stream` lets no such message through, and the bus sends none.
             (_, None, _) => debug!("Dropping {msg:?}, as it has no destination"),
         }
-        self.monitors(msg, &facts);
+        self.monitors(msg, &facts, None);
         if let Some(rejection) = rejected {
             self.reject(&header, rejection);
         }
@@ -290,7 +309,7 @@ impl<'r> Router<'r> {
         let facts = match_rules::Facts::new(&error, &header);
         self.flushed_for.clear();
         self.queue_own(caller.client(), &error);
-        self.monitors(&error, &facts);
+        self.monitors(&error, &facts, None);
     }
 
     /// Queue `msg`, a signal from `sender` without a destination, for each peer that subscribed to
@@ -418,8 +437,9 @@ impl<'r> Router<'r> {
         self.queue_own(caller.client(), msg);
     }
 
-    /// Queue `msg` for each monitor that watches it. The facts of the message are `facts`.
-    fn monitors(&mut self, msg: &Message, facts: &match_rules::Facts<'_>) {
+    /// Queue `msg` for each monitor that watches it, but for the client numbered `except`, if there
+    /// is one. The facts of the message are `facts`.
+    fn monitors(&mut self, msg: &Message, facts: &match_rules::Facts<'_>, except: Option<usize>) {
         if self.monitors.is_empty() {
             return;
         }
@@ -429,12 +449,16 @@ impl<'r> Router<'r> {
             msg
         );
         for (name, monitor) in self.monitors {
+            let client = monitor.client();
+            if except == Some(client.id()) {
+                continue;
+            }
             if !monitor.interested(facts, self.name_registry) {
                 trace!("Monitor {} not interested in {msg:?}", name);
                 continue;
             }
 
-            self.queue_own(monitor.client(), msg);
+            self.queue_own(client, msg);
         }
     }
 
@@ -568,7 +592,7 @@ impl<'r> Party<'r> {
 }
 
 /// Whether `msg` is a call that expects a reply.
-fn expects_reply(msg: &Message) -> bool {
+pub(super) fn expects_reply(msg: &Message) -> bool {
     let flags = msg.primary_header().flags();
 
     msg.message_type() == Type::MethodCall && !flags.contains(Flags::NO_REPLY_EXPECTED)

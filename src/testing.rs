@@ -428,6 +428,12 @@ impl RawClient {
         Ok(())
     }
 
+    /// Shut the writes of the client down, like a client that sends nothing more. It can still read
+    /// what the bus sends.
+    pub fn shut_writes_down(&self) -> io::Result<()> {
+        self.0.shutdown(Shutdown::Write)
+    }
+
     /// Disconnect from the bus. This also ends a call on the client in another thread.
     pub fn disconnect(&self) -> io::Result<()> {
         self.0.shutdown(Shutdown::Both)

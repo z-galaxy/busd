@@ -915,8 +915,9 @@ fn messages_are_written_with_their_fds() {
     });
 }
 
-/// A message whose file descriptors Linux refuses to pass is dropped. The client gets the messages
-/// around it, and those that come later, with their FDs.
+/// A message whose file descriptors Linux refuses to pass is dropped, and the connection tells the
+/// bus of it, unless the client gets it as a monitor. The bus can send another message in its
+/// place. The client gets the messages around it, and those that come later, with their FDs.
 #[cfg(target_os = "linux")]
 #[test]
 #[timeout(30000)]
@@ -930,23 +931,57 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
     drop_privileges();
     crate::testing::block_on(async {
         let (bus, client) = pair();
-        let connection = connection(bus);
+        let all_dropped = Rc::new(RefCell::new(Vec::new()));
+        let instead = Rc::new(RefCell::new(None));
+        let on_fds_refused = {
+            let (all_dropped, instead) = (all_dropped.clone(), instead.clone());
+
+            move |dropped: Dropped<'_>| {
+                let bytes = dropped.message().data().bytes().to_vec();
+                all_dropped.borrow_mut().push(bytes);
+                if let Some(msg) = instead.take() {
+                    dropped.replace(msg);
+                }
+            }
+        };
+        let connection =
+            Connection::new(&reader_of(bus), name(), true, charge()).on_fds_refused(on_fds_refused);
+        let connection = Rc::new(connection);
         let mut client = reader_of(Rc::new(client));
         let (_ours, theirs) = fd_pair();
         let with_fds = signal_with_fds(&[&theirs]);
         let msgs = [signal(10, 1), with_fds.clone(), signal(10, 2)];
 
-        {
-            let _refused = FdsRefused::new();
-            send(&connection, &msgs);
+        let bytes = with_fds.data().bytes().to_vec();
+        for (monitored, replacement, told) in [
+            (false, None, vec![bytes.clone()]),
+            (false, Some(signal(10, 3)), vec![bytes]),
+            (true, None, vec![]),
+        ] {
+            instead.replace(replacement.clone());
+            {
+                let _refused = FdsRefused::new();
+                for msg in &msgs {
+                    let queued = if monitored {
+                        connection.queue_monitored(msg, connection.user())
+                    } else {
+                        connection.queue(msg, connection.user())
+                    };
+                    queued.unwrap();
+                }
+                connection.flush();
+                let received = [Some(&msgs[0]), replacement.as_ref(), Some(&msgs[2])];
+                for msg in received.into_iter().flatten() {
+                    assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
+                }
+            }
+            assert_eq!(all_dropped.take(), told);
+            assert_eq!(connection.queued(), Resources::NONE);
         }
-        for msg in [&msgs[0], &msgs[2]] {
-            assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
-        }
-        assert_eq!(connection.queued(), Resources::NONE);
 
         send(&connection, &[with_fds]);
         assert_eq!(next(&mut client).await.data().fds().len(), 1);
+        assert!(all_dropped.take().is_empty());
     });
 }
 
