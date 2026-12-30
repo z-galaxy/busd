@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     connection::{self, Connection},
-    debug, fdo, match_rules,
+    debug, fdo,
     name_registry::NameRegistry,
     peer::{Client, Monitor, Peer, BUS_ID},
     policy::{self, PeerPolicy},
@@ -121,11 +121,10 @@ impl Peers {
         let Inner { itself, outbox, .. } = &*self.inner;
         {
             let header = msg.header();
-            let facts = match_rules::Facts::new(msg, &header);
             let mut routing = self.routing_mut();
             Router::new(&mut routing, &itself.served, itself, outbox).monitors(
                 msg,
-                &facts,
+                &header,
                 Some(recipient),
             );
         }
@@ -263,7 +262,6 @@ impl<'r> Router<'r> {
     fn route(&mut self, msg: &Message) {
         self.flushed_for.clear();
         let header = msg.header();
-        let facts = match_rules::Facts::new(msg, &header);
         let mut rejected = None;
         match (msg.message_type(), header.destination(), self.sender_party) {
             (Type::MethodReturn | Type::Error, Some(destination), _) => {
@@ -273,7 +271,7 @@ impl<'r> Router<'r> {
                 let sender = &self.sender.unique_name;
                 trace!("Dropping {msg:?}, as `{sender}` is a peer no more");
             }
-            (Type::Signal, None, Some(sender)) => self.broadcast(msg, &facts, sender),
+            (Type::Signal, None, Some(sender)) => self.broadcast(msg, &header, sender),
             (Type::MethodCall | Type::Signal, Some(destination), Some(sender)) => {
                 match self.unicast(msg, &header, sender, destination) {
                     Err(rejection) if expects_reply(msg) => rejected = Some(rejection),
@@ -284,7 +282,7 @@ impl<'r> Router<'r> {
             // `peer::Stream` lets no such message through, and the bus sends none.
             (_, None, _) => debug!("Dropping {msg:?}, as it has no destination"),
         }
-        self.monitors(msg, &facts, None);
+        self.monitors(msg, &header, None);
         if let Some(rejection) = rejected {
             self.reject(&header, rejection);
         }
@@ -306,24 +304,23 @@ impl<'r> Router<'r> {
             }
         };
         let header = error.header();
-        let facts = match_rules::Facts::new(&error, &header);
         self.flushed_for.clear();
         self.queue_own(caller.client(), &error, Resources::of(&error, &header));
-        self.monitors(&error, &facts, None);
+        self.monitors(&error, &header, None);
     }
 
     /// Queue `msg`, a signal from `sender` without a destination, for each peer that subscribed to
-    /// it and that the policy lets receive it. The facts of the signal are `facts`.
-    fn broadcast(&mut self, msg: &Message, facts: &match_rules::Facts<'_>, sender: Party<'r>) {
+    /// it and that the policy lets receive it. Its header is `header`.
+    fn broadcast(&mut self, msg: &Message, header: &Header<'_>, sender: Party<'r>) {
         trace!("Broadcasting message: {:?}", msg);
-        let amounts = Resources::of(msg, facts.header());
+        let amounts = Resources::of(msg, header);
         for (name, peer) in self.peers {
             let match_rules = peer.client().match_rules();
-            if !match_rules.matches(facts, self.name_registry) {
+            if !match_rules.matches(msg, header, self.name_registry) {
                 trace!("Peer {} not interested in {msg:?}", name);
                 continue;
             }
-            let facts = || policy::Facts::new(msg, facts.header());
+            let facts = || policy::Facts::new(msg, header);
             if denial(sender, Party::Peer(peer), facts, self.name_registry).is_none() {
                 self.queue_own(peer.client(), msg, amounts);
             }
@@ -443,8 +440,8 @@ impl<'r> Router<'r> {
     }
 
     /// Queue `msg` for each monitor that watches it, but for the client numbered `except`, if there
-    /// is one. The facts of the message are `facts`.
-    fn monitors(&mut self, msg: &Message, facts: &match_rules::Facts<'_>, except: Option<usize>) {
+    /// is one. The header of the message is `header`.
+    fn monitors(&mut self, msg: &Message, header: &Header<'_>, except: Option<usize>) {
         if self.monitors.is_empty() {
             return;
         }
@@ -453,13 +450,13 @@ impl<'r> Router<'r> {
             self.monitors.len(),
             msg
         );
-        let amounts = Resources::of(msg, facts.header());
+        let amounts = Resources::of(msg, header);
         for (name, monitor) in self.monitors {
             let client = monitor.client();
             if except == Some(client.id()) {
                 continue;
             }
-            if !monitor.interested(facts, self.name_registry) {
+            if !monitor.interested(msg, header, self.name_registry) {
                 trace!("Monitor {} not interested in {msg:?}", name);
                 continue;
             }

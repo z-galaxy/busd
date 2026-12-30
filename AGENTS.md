@@ -125,8 +125,8 @@ argument parsing via clap). Key modules:
   objects the bus keeps for the clients of each user, up to a maximum of each, and on behalf of
   which users.
 - **`name_registry/`** — ownership of well-known bus names.
-- **`match_rules/`** — the match rules of the clients (`mod.rs`), and what they look at in a message
-  (`facts.rs`). The bus reads that once for all rules.
+- **`match_rules/`** — the match rules of the clients. zbus checks a message against them. busd only
+  checks who owns the well-known names in a rule and in a message, as zbus can't.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one
   at a time, out of a queue that the peers' tasks fill (`mod.rs`). The task of a peer waits for the
   answer before it takes the peer's next message. The bus forwards its replies and signals as it

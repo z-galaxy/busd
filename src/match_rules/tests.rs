@@ -349,14 +349,14 @@ fn many_rules_and_a_large_body() {
     }
     let msg = signal().build(&(vec![0u8; 16 * 1024 * 1024], "x")).unwrap();
 
-    assert!(!rules.matches(&Facts::new(&msg, &msg.header()), &names()));
+    assert!(!rules.matches(&msg, &msg.header(), &names()));
 }
 
 /// Whether `rule` matches `msg`, with the owners of [`names`].
 fn matches(rule: &str, msg: &Message) -> bool {
     let rules = MatchRules::new(&[rule], &user(Resources::MAX_PER_USER)).unwrap();
 
-    rules.matches(&Facts::new(msg, &msg.header()), &names())
+    rules.matches(msg, &msg.header(), &names())
 }
 
 /// A user that the bus keeps up to `max` for.

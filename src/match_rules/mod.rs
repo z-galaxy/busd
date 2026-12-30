@@ -4,16 +4,15 @@ use std::collections::{hash_map::Entry, HashMap};
 
 use zbus::{
     fdo::{Error, Result},
-    OwnedMatchRule,
+    message::Header,
+    names::BusName,
+    MatchRule, Message, OwnedMatchRule,
 };
 
 use crate::{
     name_registry::NameRegistry,
     user::{Charge, Resources, User},
 };
-
-mod facts;
-pub use facts::Facts;
 
 /// The match rules of a client.
 ///
@@ -55,10 +54,12 @@ impl MatchRules {
         Self(rules.collect())
     }
 
-    /// Whether any of the rules matches the message of `facts`. `names` tells the owners of the
-    /// well-known names.
-    pub fn matches(&self, facts: &Facts<'_>, names: &NameRegistry) -> bool {
-        self.0.keys().any(|rule| facts.satisfy(rule, names))
+    /// Whether any of the rules matches `msg`, whose header is `header`. `names` tells the owners
+    /// of the well-known names.
+    pub fn matches(&self, msg: &Message, header: &Header<'_>, names: &NameRegistry) -> bool {
+        self.0
+            .keys()
+            .any(|rule| matches!(rule.matches(msg), Ok(true)) && match_owners(rule, header, names))
     }
 
     /// Add the rule that `rule` spells out, and charge it to `user`, the user of the client.
@@ -151,6 +152,34 @@ struct Added {
     times: u64,
     /// The charge for the rule. It counts for as long as the client has the rule.
     _charge: Charge,
+}
+
+/// Whether a message passes the checks of `rule` that depend on who owns a well-known name. The
+/// header of the message is `header`, and `names` tells the owners.
+///
+/// [`MatchRule::matches`] knows no owners, so it takes each well-known name as one that matches.
+/// That leaves two checks:
+///
+/// * If the rule asks for a sender by a well-known name, the message has to come from the owner of
+///   that name.
+/// * If the rule asks for a destination and the message goes to a well-known name, that destination
+///   has to own the name.
+fn match_owners(rule: &MatchRule<'_>, header: &Header<'_>, names: &NameRegistry) -> bool {
+    let is_from_sender = match rule.sender() {
+        // No message comes from a name that has no owner.
+        Some(BusName::WellKnown(name)) => names
+            .lookup(name)
+            .is_some_and(|owner| header.sender() == Some(owner)),
+        _ => true,
+    };
+    let is_for_destination = match (rule.destination(), header.destination()) {
+        (Some(destination), Some(BusName::WellKnown(name))) => {
+            names.lookup(name).is_some_and(|owner| owner == destination)
+        }
+        _ => true,
+    };
+
+    is_from_sender && is_for_destination
 }
 
 /// The rule that `rule` spells out.

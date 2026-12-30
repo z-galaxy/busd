@@ -425,9 +425,10 @@ const MESSAGE_OVERHEAD: usize = 512;
 /// How many bytes more the bus counts for each character of the signature of the body.
 ///
 /// zbus keeps the parsed signature for as long as the message. Each type in it takes 32 bytes, and
-/// a container can need an allocation for what it holds. This is an allowance for the signatures
-/// that take the most. The others take less: the parentheses of a structure count as characters
-/// too, for example.
+/// a container can need an allocation for what it holds. Once a match rule asks for an argument,
+/// zbus also keeps where the first 64 arguments lie. That takes 12 bytes for each of these. This is
+/// an allowance for the signatures that take the most. The others take less: the parentheses of a
+/// structure count as characters too, for example.
 const BYTES_PER_SIGNATURE_CHAR: usize = 48;
 
 /// The accounts of the users.
