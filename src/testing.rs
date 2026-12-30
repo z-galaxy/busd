@@ -11,13 +11,14 @@ use std::{
     cell::RefCell,
     env::temp_dir,
     future::{Future, IntoFuture},
-    io,
+    io::{self, Read, Write},
+    net::Shutdown,
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         raw::c_int,
         unix::net::UnixStream,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::pin,
     process::Child,
     str::FromStr,
@@ -25,20 +26,24 @@ use std::{
     time::Duration,
 };
 
+use anyhow::ensure;
 use futures_util::future::{join, select, Either};
 use zbus::{
     address::{transport::UnixSocket, Transport},
     connection,
     fdo::ConnectionCredentials,
-    Address, Connection, OwnedGuid,
+    names::OwnedUniqueName,
+    Address, Connection, Message, OwnedGuid,
 };
 use zruntime::{Event, Local, LocalRuntime, SharedRuntime, Task};
 
 pub use crate::bus::address_of;
 use crate::{
     bus::Bus,
-    peer::SEND_TIMEOUT,
+    connection::num_queued,
+    peer::{MAX_MESSAGE_FDS, SEND_TIMEOUT},
     peers::{Peers, WeakPeers},
+    process::getuid,
 };
 
 /// Run `future` to completion on a `LocalRuntime` of the calling thread.
@@ -260,16 +265,182 @@ pub fn socket_path() -> PathBuf {
     temp_dir().join(name)
 }
 
-/// How many bytes are in `socket`, yet to be read.
-pub fn unread(socket: impl AsFd) -> io::Result<usize> {
-    let mut unread: c_int = 0;
-    // SAFETY: `unread` is the `int` that the call writes, and `socket` stays open for as long as
-    // the call lasts.
-    if unsafe { libc::ioctl(socket.as_fd().as_raw_fd(), libc::FIONREAD, &raw mut unread) } < 0 {
-        return Err(io::Error::last_os_error());
+/// A client on a socket of its own. It reads and writes only when a test has it do so.
+///
+/// It passes the file descriptors of a message over as many writes as Linux needs, where zbus
+/// passes them all with the first write. Its calls block the thread. Run those that wait for the
+/// bus on another thread than the one that runs the bus, for example with [`zruntime::unblock()`].
+#[derive(Debug)]
+pub struct RawClient(UnixStream);
+
+impl RawClient {
+    /// Connect to the bus on `path`, negotiate passing file descriptors, and say hello.
+    ///
+    /// Returns the client, and the unique name that the bus gave it.
+    pub fn connect(path: &Path) -> anyhow::Result<(Self, OwnedUniqueName)> {
+        let mut stream = UnixStream::connect(path)?;
+        let uid = getuid().to_string();
+        let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
+        stream.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())?;
+        read_line(&stream, "OK ")?;
+        stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+        read_line(&stream, "AGREE_UNIX_FD")?;
+        stream.write_all(b"BEGIN\r\n")?;
+        let hello = Message::method_call("/org/freedesktop/DBus", "Hello")
+            .destination("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .build(&())?;
+        stream.write_all(hello.data())?;
+        // Wait for the reply, as clients do, since zbus takes the file descriptors that it reads
+        // along with the handshake for those of the first message after it.
+        let client = Self(stream);
+        let reply = client.read_message()?;
+        // The body is the unique name, a string: its length, and then its bytes.
+        let body = &reply[body_start(&reply)..];
+        let name = &body[4..4 + u32_at(body, 0)];
+        let name = OwnedUniqueName::try_from(std::str::from_utf8(name)?)?;
+
+        Ok((client, name))
     }
 
-    usize::try_from(unread).map_err(io::Error::other)
+    /// Send `msg`, with at most [`MAX_MESSAGE_FDS`] of its file descriptors per write.
+    pub fn send(&self, msg: &Message) -> io::Result<()> {
+        let data = msg.data();
+        let fds: Vec<_> = data.fds().iter().map(AsFd::as_fd).collect();
+
+        self.send_with_fds(data, &fds)
+    }
+
+    /// Send the message of `data` with `fds`, whatever its header declares, with at most
+    /// [`MAX_MESSAGE_FDS`] of them per write.
+    pub fn send_with_fds(&self, data: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        let chunks: Vec<_> = fds.chunks(MAX_MESSAGE_FDS).collect();
+        let socket = zocket::Socket::new(&self.0);
+        let mut sent = 0;
+        for (i, chunk) in chunks.iter().enumerate() {
+            // A byte goes with each write of file descriptors but the last, which takes the rest.
+            let end = if i + 1 < chunks.len() {
+                sent + 1
+            } else {
+                data.len()
+            };
+            let msg = zocket::Message::new(&data[sent..end]).with_fds(chunk);
+            sent += socket.send(&msg)?;
+        }
+
+        (&self.0).write_all(&data[sent..])
+    }
+
+    /// Read the next message that the bus sends.
+    pub fn read_message(&self) -> io::Result<Vec<u8>> {
+        self.read_message_with_fds().map(|(msg, _)| msg)
+    }
+
+    /// Read the next message that the bus sends, and the file descriptors that come with it.
+    ///
+    /// The reads take no more than the bytes of the message, so the file descriptors are those
+    /// that the bus sends with any of them.
+    pub fn read_message_with_fds(&self) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+        let mut msg = vec![0; 16];
+        let mut fds = vec![];
+        self.read_exact_with_fds(&mut msg, &mut fds)?;
+        msg.resize(message_len(&msg), 0);
+        self.read_exact_with_fds(&mut msg[16..], &mut fds)?;
+
+        Ok((msg, fds))
+    }
+
+    /// Read what the bus has sent so far, be it whole messages or not. This leaves out the file
+    /// descriptors that come with them.
+    ///
+    /// This doesn't block, as long as nothing else reads from the client meanwhile.
+    pub fn read_available(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; unread(self)?];
+        if bytes.is_empty() {
+            // Even a read of no bytes would wait for some.
+            return Ok(bytes);
+        }
+        // The socket can count more bytes than the read brings: see `num_queued`.
+        let len = (&self.0).read(&mut bytes)?;
+        bytes.truncate(len);
+
+        Ok(bytes)
+    }
+
+    /// Fill `buf` from the socket, and add the file descriptors that come with it to `fds`.
+    fn read_exact_with_fds(&self, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
+        let socket = zocket::Socket::new(&self.0);
+        while !buf.is_empty() {
+            let received = socket.recv(buf)?;
+            let len = received.bytes().len();
+            fds.extend(received.into_fds());
+            if len == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buf = &mut buf[len..];
+        }
+
+        Ok(())
+    }
+
+    /// Disconnect from the bus. This also ends a call on the client in another thread.
+    pub fn disconnect(&self) -> io::Result<()> {
+        self.0.shutdown(Shutdown::Both)
+    }
+
+    /// Wait for the bus to disconnect the client, and return what it sends until then.
+    pub fn disconnected(&self) -> io::Result<Vec<u8>> {
+        self.0.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut received = vec![];
+        (&self.0).read_to_end(&mut received)?;
+
+        Ok(received)
+    }
+}
+
+impl AsFd for RawClient {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// How many bytes are in `socket`, yet to be read.
+pub fn unread(socket: impl AsFd) -> io::Result<usize> {
+    num_queued(socket)
+}
+
+/// Read a line of the handshake, which must start with `expected`.
+pub fn read_line(mut stream: &UnixStream, expected: &str) -> anyhow::Result<()> {
+    let mut line = vec![];
+    let mut byte = [0];
+    while !line.ends_with(b"\r\n") {
+        stream.read_exact(&mut byte)?;
+        line.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&line);
+    ensure!(
+        line.starts_with(expected),
+        "unexpected `{}`",
+        line.trim_end()
+    );
+
+    Ok(())
+}
+
+/// The length of the message that `bytes` start with, from the 16 bytes that every message starts
+/// with. The bus sends messages in the byte order of the machine.
+pub fn message_len(bytes: &[u8]) -> usize {
+    body_start(bytes) + u32_at(bytes, 4)
+}
+
+/// Where the body of the message that `bytes` start with starts: after the header fields, the
+/// length of which is in the first 16 bytes, padded to 8 bytes.
+pub fn body_start(bytes: &[u8]) -> usize {
+    (16 + u32_at(bytes, 12)).next_multiple_of(8)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> usize {
+    u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
 }
 
 /// Send `signal` to the process of `child`.

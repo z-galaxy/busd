@@ -102,19 +102,20 @@ argument parsing via clap). Key modules:
   (`bus/systemd/restart.mmd`, in mermaid), and name the many kinds of FDs that it takes. The
   tests restart busd through zoter's fake service manager, and the benchmark through a fake
   systemd of its own (`benches/bus/handover.rs`).
-- **`connection/`** — the bus's end of each client's connection: its reads (`read.rs`), its
-  writes (`write.rs`, and `Connection` in `mod.rs`), its handshake (`handshake.rs`), its
-  credentials, and, on Linux, its records for a hand-over (`handover/mod.rs`).
+- **`connection/`** — the bus's end of each client's connection: its reads (`read.rs`), the sender
+  field that they add to its messages (`sender.rs`), its writes (`write.rs`, and `Connection` in
+  `mod.rs`), its handshake (`handshake.rs`), its credentials, and, on Linux, its records for a
+  hand-over (`handover/mod.rs`).
 - **`peer/`** — the state of one connection. A connection starts as a peer and can become a
   monitor (an eavesdropper); `client.rs` holds the state that both share.
 - **`peers/`** — the set of connected peers, as a handle that the bus and the task that answers
   the calls to it share. `routing.rs` holds the peers, the monitors, the name registry and the
   calls that wait for replies (`pending_calls.rs`) in one `RefCell`.
-  `serve.rs` is the task that reads a peer's messages, `forward.rs` picks the recipients of each
-  message, and `outbox.rs` collects what a batch sends to each recipient. `chores.rs` counts the
-  bus's own work, such as the calls to the bus that it has yet to answer, which a hand-over waits
-  for, `stats.rs` gathers the statistics, and `handover/mod.rs` builds and restores the state that
-  goes to the next instance.
+  `serve.rs` is the task that reads a peer's messages, `turns.rs` has the peers that keep the bus
+  busy take turns, `forward.rs` picks the recipients of each message, and `outbox.rs` collects what
+  a batch sends to each recipient. `chores.rs` counts the bus's own work, such as the calls to the
+  bus that it has yet to answer, which a hand-over waits for, `stats.rs` gathers the statistics, and
+  `handover/mod.rs` builds and restores the state that goes to the next instance.
 - **`name_registry/`** — ownership of well-known bus names.
 - **`match_rules.rs`** — match-rule parsing and signal delivery.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one

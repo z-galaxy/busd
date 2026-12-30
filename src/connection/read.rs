@@ -1,35 +1,44 @@
 //! The reader of a client's messages.
 
 use std::{
-    collections::VecDeque,
-    fmt,
-    future::poll_fn,
-    io, mem,
-    os::fd::OwnedFd,
-    pin::Pin,
-    rc::Rc,
-    task::{ready, Context, Poll},
+    borrow::Cow, collections::VecDeque, fmt, future::poll_fn, io, mem, os::fd::OwnedFd, rc::Rc,
+    task::Poll,
 };
 
-use futures_util::Stream;
 use zbus::{
     message::{Flags, PrimaryHeader},
+    names::OwnedUniqueName,
     Message, OwnedGuid,
 };
 use zocket::Socket;
-use zruntime::{net::unix::UnixStream, Local};
+use zruntime::{net::unix::UnixStream, yield_now, Local};
 
-use super::handshake::{write_answer, Server};
+use super::{
+    handshake::{write_answer, Server},
+    num_queued,
+    sender::add_sender,
+};
 use crate::trace;
 
 /// The reader of a client's messages.
 ///
 /// It yields the messages that the client sends, in order, as the bus takes them. It reads only
-/// when the bus takes messages, and only once no whole message is left in its buffer. A read then
-/// takes as much as the socket holds, up to 4 KiB. The reader takes each whole message out of its
-/// buffer without reading again. A message longer than 4 KiB gets its own allocation, and the rest
-/// of the message is read straight into it. What the client sent and the bus didn't read waits in
-/// the socket.
+/// when the bus takes messages, and only once no whole message is left in its buffer. The buffer
+/// holds up to 4 KiB. The reader takes each whole message out of it without reading again. What the
+/// client sent and the bus didn't read waits in the socket.
+///
+/// A message longer than 4 KiB gets its own allocation, and the rest of the message is read
+/// straight into it. The allocation has room for the whole message from the start. But it takes up
+/// physical memory only as the message comes in.
+///
+/// # Clients that write as fast as the bus reads
+///
+/// The kernel goes on with a read for as long as the socket holds anything, up to the size of the
+/// read. If a client writes a few bytes at a time, but as fast as the kernel takes them out, a
+/// large read lasts far longer than the copy of its bytes. So the reader first reads up to 1 KiB,
+/// which most messages fit in. If that fills up, the reader asks the socket how many bytes it still
+/// holds, and reads those. If they leave a message unfinished, the other tasks of the bus have
+/// their turn before the reader goes on.
 ///
 /// # Flags
 ///
@@ -37,6 +46,14 @@ use crate::trace;
 /// The specification asks for such flags to be ignored, but a recipient may stop reading from its
 /// connection when it receives a message with one, as zbus did before 6.0. Clients do send them:
 /// dbus-java sets one of its own, 0x40, on each of its asynchronous calls.
+///
+/// # The sender
+///
+/// Most clients leave the sender field out of their messages, and the bus has to add it. The reader
+/// of a peer's messages does so ([`Reader::with_sender`]). It adds the field before it parses the
+/// message, as it copies the message, or the start of a long one, out of its buffer. So the bus
+/// parses most messages only once. The reader copies a message once more for the field only if the
+/// message is long and its header takes more than one read.
 ///
 /// # File descriptors
 ///
@@ -60,9 +77,9 @@ use crate::trace;
 ///
 /// # The end
 ///
-/// The stream ends once the client has closed its end of the socket or shut its writes down, at the
-/// end of a message. It also ends once the bus has shut the socket down, at the end of what the
-/// socket still holds. An error ends the stream too, after the messages before it. The errors are:
+/// The messages end once the client has closed its end of the socket or shut its writes down, at
+/// the end of a message. They also end once the bus has shut the socket down, at the end of what
+/// the socket still holds. An error ends them too, after the messages before it. The errors are:
 ///
 /// - a message that isn't one, such as a message whose header is invalid, or that lacks the FDs
 ///   that its header counts;
@@ -70,18 +87,26 @@ use crate::trace;
 /// - too many FDs that wait;
 /// - a read that fails.
 ///
-/// The error comes once, and the end of the stream after it.
+/// The error comes once, and nothing after it.
 pub struct Reader {
     socket: Rc<UnixStream<Local>>,
+    /// The sender for the messages without a sender field, if the reader adds the field.
+    sender: Option<OwnedUniqueName>,
     /// The unread bytes, which were read and not taken yet: `buffer[start..end]`.
     buffer: Vec<u8>,
     start: usize,
     end: usize,
-    /// A message longer than the buffer, of which `long_filled` bytes came in, or nothing. While
-    /// there is one, the buffer holds nothing, because the bytes that it held of the message moved
-    /// into this allocation.
-    long: Vec<u8>,
-    long_filled: usize,
+    /// How many bytes the buffer may hold.
+    ///
+    /// That is [`BUFFER_SIZE`], or the length of the message that the reader is in the middle of
+    /// if the message is longer than that. The buffer holds nothing else then, and the message
+    /// takes its allocation.
+    size: usize,
+    /// How many bytes the socket still holds of those that it held when the reader last asked.
+    ///
+    /// `None` if the reader has to ask again. That is once a read that it made without asking
+    /// filled up.
+    queued: Option<usize>,
     /// The file descriptors that came and that no message took, in the order that they came in.
     fds: Vec<OwnedFd>,
     /// How many of `fds` came with each read whose file descriptors are still among them, oldest
@@ -90,27 +115,8 @@ pub struct Reader {
     /// Whether the kernel dropped file descriptors that came in, after which those that come
     /// close.
     fds_dropped: bool,
-    /// Whether the stream ended, at EOF or on an error.
-    ///
-    /// Nothing comes out after that.
+    /// Whether the messages ended, at EOF or on an error.
     ended: bool,
-}
-
-impl Stream for Reader {
-    type Item = zbus::Result<Message>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.ended {
-            return Poll::Ready(None);
-        }
-        let next = ready!(this.poll_message(cx));
-        if !matches!(next, Ok(Some(_))) {
-            this.ended = true;
-        }
-
-        Poll::Ready(next.transpose())
-    }
 }
 
 impl Reader {
@@ -118,11 +124,12 @@ impl Reader {
     pub fn new(socket: Rc<UnixStream<Local>>) -> Self {
         Self {
             socket,
-            buffer: vec![0; BUFFER_SIZE],
+            sender: None,
+            buffer: Vec::new(),
             start: 0,
             end: 0,
-            long: Vec::new(),
-            long_filled: 0,
+            size: BUFFER_SIZE,
+            queued: Some(0),
             fds: Vec::new(),
             fd_sets: VecDeque::new(),
             fds_dropped: false,
@@ -140,45 +147,38 @@ impl Reader {
     /// come close, as they did in the previous instance.
     ///
     /// The FDs wait as one set, which stands for the sets that waited in the previous instance.
-    /// There was at least one such set, so no more sets wait here than waited there. If `unread`
-    /// starts a message longer than the reader reads at a time and holds nothing more, it gets its
-    /// own allocation, as any such message does. Any other bytes go into the buffer that the reader
-    /// reads into.
+    /// There was at least one such set, so no more sets wait here than waited there.
     #[cfg(target_os = "linux")]
     pub fn taken_over(
         socket: Rc<UnixStream<Local>>,
-        unread: Vec<u8>,
+        mut unread: Vec<u8>,
         fds: Vec<OwnedFd>,
         fds_dropped: bool,
     ) -> Self {
+        let size = match PrimaryHeader::parse_with_len(&unread) {
+            // The previous instance was in the middle of a long message. The reader goes on with
+            // it, in the same allocation.
+            Ok((_, len)) if unread.len() > BUFFER_SIZE => {
+                unread.reserve_exact(len.saturating_sub(unread.len()));
+
+                len
+            }
+            // An error comes again as the reader takes the message.
+            _ => BUFFER_SIZE,
+        };
         let fd_sets = match fds.len() {
             0 => VecDeque::new(),
             count => VecDeque::from([count]),
         };
-        // The buffer is only as long as what it holds, which leaves it no room to read into. The
-        // reader grows it back to its usual size before each read.
-        let (buffer, end, long, long_filled) = match long_start(&unread) {
-            Some(len) => {
-                let filled = unread.len();
-                let mut long = unread;
-                long.resize(len, 0);
-
-                (Vec::new(), 0, long, filled)
-            }
-            None => {
-                let end = unread.len();
-
-                (unread, end, Vec::new(), 0)
-            }
-        };
 
         Self {
             socket,
-            buffer,
+            sender: None,
             start: 0,
-            end,
-            long,
-            long_filled,
+            end: unread.len(),
+            buffer: unread,
+            size,
+            queued: Some(0),
             fds,
             fd_sets,
             fds_dropped,
@@ -186,28 +186,81 @@ impl Reader {
         }
     }
 
+    /// The same reader, which adds a sender field of `sender` to each message without one.
+    ///
+    /// It doesn't add the field to a message with header fields that the bus doesn't know, nor to
+    /// one that would be longer with the field than the specification allows.
+    pub fn with_sender(self, sender: OwnedUniqueName) -> Self {
+        Self {
+            sender: Some(sender),
+            ..self
+        }
+    }
+
+    /// The next message, as soon as it is whole, or nothing at the end.
+    ///
+    /// If the future is dropped before it completes, nothing is lost: the next call goes on where
+    /// this one was.
+    pub async fn next(&mut self) -> Option<zbus::Result<Message>> {
+        if self.ended {
+            return None;
+        }
+        let next = self.read_message().await;
+        self.ended = !matches!(next, Ok(Some(_)));
+
+        next.transpose()
+    }
+
+    /// What [`Reader::next`] gives, if it came with the messages before it, or [`Poll::Pending`].
+    ///
+    /// This reads the socket again only if the socket may hold more of what was there at the last
+    /// read. So it may give nothing for a message that came since that read, or for EOF.
+    /// `Reader::next` gives those.
+    ///
+    /// Unlike a poll of the future of `Reader::next`, this doesn't arrange for a wake-up of the
+    /// task.
+    pub fn try_next(&mut self) -> Poll<Option<zbus::Result<Message>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let next = loop {
+            match self.take_message().transpose() {
+                Some(next) => break next,
+                None if self.queued == Some(0) => return Poll::Pending,
+                None => match self.fill() {
+                    // EOF. The socket can count bytes even so: see `num_queued`.
+                    Ok(0) => return Poll::Pending,
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                    Err(e) => break Err(e.into()),
+                },
+            }
+        };
+        self.ended = next.is_err();
+
+        Poll::Ready(Some(next))
+    }
+
+    /// Whether the client has sent anything after the messages that the reader yielded.
+    ///
+    /// The socket can count bytes that no read brings: see `num_queued`. So this can be true even
+    /// if nothing more comes.
+    pub fn has_input(&self) -> bool {
+        self.start < self.end || num_queued(&self.socket).is_ok_and(|num_bytes| num_bytes > 0)
+    }
+
     /// The unread bytes, from the start of a message, and their file descriptors that no message
     /// took, in the order that they came in, for the next instance to take over.
     ///
     /// If the reader is in the middle of a message longer than it reads at a time, the unread bytes
-    /// are the bytes of that message that came in. Otherwise, they are what the reader read after
-    /// the last message that it yielded.
+    /// are the bytes of that message that came in, along with the sender field if the reader added
+    /// it. Otherwise, they are what the reader read after the last message that it yielded.
     #[cfg(target_os = "linux")]
-    pub fn into_unread(self) -> (Vec<u8>, Vec<OwnedFd>) {
-        let unread = if self.long.is_empty() {
-            let mut buffer = self.buffer;
-            buffer.copy_within(self.start..self.end, 0);
-            buffer.truncate(self.end - self.start);
+    pub fn into_unread(mut self) -> (Vec<u8>, Vec<OwnedFd>) {
+        self.compact();
+        self.buffer.truncate(self.end);
 
-            buffer
-        } else {
-            let mut long = self.long;
-            long.truncate(self.long_filled);
-
-            long
-        };
-
-        (unread, self.fds)
+        (self.buffer, self.fds)
     }
 
     /// Whether the kernel dropped file descriptors that came in, after which those that come close,
@@ -247,7 +300,8 @@ impl Reader {
     ///
     /// The bus answers each command of the client on the reader's socket, as zbus 6.4's server
     /// answers it. A client that claims to be another user is rejected, and may try again. The
-    /// handshake fails, without an answer, on:
+    /// other tasks of the bus have their turn after each answer. The handshake fails, without an
+    /// answer, on:
     ///
     /// - a line that holds no command that zbus knows, such as `AUTH` with a mechanism that zbus
     ///   doesn't support;
@@ -260,12 +314,14 @@ impl Reader {
     pub(super) async fn authenticate(&mut self, guid: &OwnedGuid, uid: u32) -> zbus::Result<bool> {
         let mut server = Server::new(guid, uid);
         loop {
-            let line = poll_fn(|cx| self.poll_line(cx)).await?;
+            let line = self.read_line().await?;
             let Some(answer) = server.answer_line(&line)? else {
                 return Ok(server.fd_passing());
             };
             trace!("Answering `{answer}`");
             write_answer(&self.socket, &answer).await?;
+            // The client may have sent many lines at once.
+            yield_now().await;
         }
     }
 
@@ -277,126 +333,201 @@ impl Reader {
     ///
     /// A line that has a `\n` without a `\r` before it is an error, and so is a line that doesn't
     /// fit in the 4 KiB buffer. EOF is an error too.
-    fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<zbus::Result<Vec<u8>>> {
-        loop {
-            let buffered = &self.buffer[self.start..self.end];
-            if let Some(lf) = buffered.iter().position(|&byte| byte == b'\n') {
-                let Some(cr) = lf.checked_sub(1).filter(|&cr| buffered[cr] == b'\r') else {
-                    return Poll::Ready(Err(handshake(
-                        "A line of the handshake doesn't end with `\\r\\n`",
-                    )));
-                };
-                let line = buffered[..cr].to_vec();
-                self.start += lf + 1;
+    async fn read_line(&mut self) -> zbus::Result<Vec<u8>> {
+        let line = self.read_whole(Self::take_line).await?;
 
-                return Poll::Ready(Ok(line));
-            }
-            if buffered.len() >= BUFFER_SIZE {
-                return Poll::Ready(Err(handshake(
-                    "A line of the handshake is longer than 4 KiB",
-                )));
-            }
-            if ready!(self.poll_fill(cx))? == 0 {
-                return Poll::Ready(Err(handshake("The input ended in the handshake")));
-            }
-        }
+        line.ok_or_else(|| handshake("The input ended in the handshake"))
     }
 
     /// The next message, as soon as it is whole, or none at EOF.
-    fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<zbus::Result<Option<Message>>> {
-        loop {
-            if !self.long.is_empty() {
-                while self.long_filled < self.long.len() {
-                    let room = &mut self.long[self.long_filled..];
-                    let read = ready!(poll_recv(
-                        &self.socket,
-                        cx,
-                        room,
-                        &mut self.fds,
-                        &mut self.fd_sets,
-                        &mut self.fds_dropped,
-                    ))?;
-                    if read == 0 {
-                        return Poll::Ready(Err(ended_in_a_message()));
-                    }
-                    self.long_filled += read;
-                }
-                let bytes = mem::take(&mut self.long);
-                self.long_filled = 0;
-
-                return Poll::Ready(self.frame(bytes).map(Some));
-            }
-
-            let buffered = &self.buffer[self.start..self.end];
-            if buffered.len() >= MIN_MESSAGE_SIZE {
-                let (_, len) = PrimaryHeader::parse_with_len(buffered)?;
-                if buffered.len() >= len {
-                    // A copy of the message alone, which the message keeps as its own allocation.
-                    let bytes = buffered[..len].to_vec();
-                    self.start += len;
-                    if self.start == self.end {
-                        self.start = 0;
-                        self.end = 0;
-                    }
-
-                    return Poll::Ready(self.frame(bytes).map(Some));
-                }
-                if len > BUFFER_SIZE {
-                    // The message gets its own allocation. What the buffer holds of the message
-                    // moves into it, and the rest of the message is read straight into it.
-                    let mut long = Vec::with_capacity(len);
-                    long.extend_from_slice(buffered);
-                    self.long_filled = long.len();
-                    long.resize(len, 0);
-                    self.long = long;
-                    self.start = 0;
-                    self.end = 0;
-
-                    continue;
-                }
-            }
-
-            if ready!(self.poll_fill(cx))? == 0 {
-                return Poll::Ready(match self.end {
-                    0 => Ok(None),
-                    _ => Err(ended_in_a_message()),
-                });
-            }
+    async fn read_message(&mut self) -> zbus::Result<Option<Message>> {
+        let msg = self.read_whole(Self::take_message).await?;
+        if msg.is_none() && self.start < self.end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the input ended in the middle of a message",
+            )
+            .into());
         }
+
+        Ok(msg)
+    }
+
+    /// What `take` takes out of the buffer, as soon as the buffer holds it whole, or nothing at
+    /// EOF.
+    async fn read_whole<T>(
+        &mut self,
+        take: fn(&mut Self) -> zbus::Result<Option<T>>,
+    ) -> zbus::Result<Option<T>> {
+        let mut read = false;
+        loop {
+            if let Some(whole) = take(self)? {
+                return Ok(Some(whole));
+            }
+            if read && self.queued == Some(0) {
+                // The client may write the rest as fast as the bus reads it.
+                yield_now().await;
+            }
+            if self.read().await? == 0 {
+                return Ok(None);
+            }
+            read = true;
+        }
+    }
+
+    /// Take the next line of the handshake out of the buffer, without the `\r\n` that ends it, if
+    /// the buffer holds it whole.
+    fn take_line(&mut self) -> zbus::Result<Option<Vec<u8>>> {
+        let buffered = &self.buffer[self.start..self.end];
+        let Some(lf) = buffered.iter().position(|&byte| byte == b'\n') else {
+            if buffered.len() >= BUFFER_SIZE {
+                return Err(handshake("A line of the handshake is longer than 4 KiB"));
+            }
+
+            return Ok(None);
+        };
+        let Some(cr) = lf.checked_sub(1).filter(|&cr| buffered[cr] == b'\r') else {
+            return Err(handshake(
+                "A line of the handshake doesn't end with `\\r\\n`",
+            ));
+        };
+        let line = buffered[..cr].to_vec();
+        self.start += lf + 1;
+
+        Ok(Some(line))
+    }
+
+    /// Take the next message out of the buffer, if the buffer holds it whole.
+    ///
+    /// If the buffer is too small for the message, it makes room for it.
+    fn take_message(&mut self) -> zbus::Result<Option<Message>> {
+        let buffered = &self.buffer[self.start..self.end];
+        if buffered.len() < MIN_MESSAGE_SIZE {
+            return Ok(None);
+        }
+        let (_, len) = PrimaryHeader::parse_with_len(buffered)?;
+        if buffered.len() < len {
+            if len > self.size {
+                let start = self.add_sender(buffered).unwrap_or_else(|| {
+                    let mut start = Vec::with_capacity(len);
+                    start.extend_from_slice(buffered);
+
+                    start
+                });
+                // The message is as much longer than it was as its start is.
+                self.size = len + start.len() - buffered.len();
+                self.start = 0;
+                self.end = start.len();
+                self.buffer = start;
+            }
+
+            return Ok(None);
+        }
+
+        self.size = BUFFER_SIZE;
+        let message = if len > BUFFER_SIZE && len == self.buffer.len() {
+            // The message has the buffer to itself, and takes its allocation.
+            Cow::Owned(mem::take(&mut self.buffer))
+        } else {
+            // The message gets a copy of its bytes, which it keeps as its own allocation.
+            Cow::Borrowed(&self.buffer[self.start..][..len])
+        };
+        let bytes = self
+            .add_sender(&message)
+            .unwrap_or_else(|| message.into_owned());
+        self.start += len;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+
+        self.frame(bytes).map(Some)
+    }
+
+    /// `start`, the start of a message, with the sender field that the reader adds to it, if it
+    /// does: see [`add_sender`].
+    fn add_sender(&self, start: &[u8]) -> Option<Vec<u8>> {
+        add_sender(start, self.sender.as_ref()?)
+    }
+
+    /// Read what the socket holds into the buffer with [`Reader::fill`], as soon as the socket has
+    /// anything.
+    async fn read(&mut self) -> io::Result<usize> {
+        let socket = self.socket.clone();
+
+        poll_fn(|cx| socket.poll_read_with(cx, |_| self.fill())).await
     }
 
     /// Read what the socket holds into the room after the bytes in the buffer, and return how many
     /// bytes came, 0 at EOF.
     ///
-    /// The buffer first moves its bytes to its start.
+    /// The file descriptors that came join those that wait, as their own set. If [`MAX_FD_SETS`]
+    /// sets wait already, that is an error. Once the kernel dropped some that came in, those that
+    /// come close instead: see [`Reader`].
     ///
-    /// A read is made only once no whole message is left in the buffer, and the start of a message
-    /// longer than [`BUFFER_SIZE`] has gone to its own allocation by then. So the buffer holds less
-    /// than that size, and it has room after its bytes once it is of that size again.
-    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<zbus::Result<usize>> {
-        if self.start > 0 {
-            self.buffer.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
-            self.start = 0;
+    /// A read is made only once the buffer holds no whole message or line. So the buffer isn't full
+    /// then.
+    fn fill(&mut self) -> io::Result<usize> {
+        self.compact();
+        let short = self.queued == Some(0);
+        let queued = match self.queued {
+            Some(queued) => queued,
+            None => num_queued(&self.socket)?,
+        };
+        // This makes room for a byte at least. A read into no room would bring nothing, like a read
+        // at EOF.
+        let room = if short { SHORT_READ } else { queued }.clamp(1, self.size - self.end);
+        let filled = self.end + room;
+        if self.buffer.len() < filled {
+            self.buffer.resize(filled, 0);
         }
-        // The buffer of a taken-over reader is only as long as the unread bytes that it took over,
-        // which leaves no room after them. A read into no room would come back with nothing,
-        // as at EOF.
-        if self.buffer.len() < BUFFER_SIZE {
-            self.buffer.resize(BUFFER_SIZE, 0);
-        }
-        let room = &mut self.buffer[self.end..];
-        let read = ready!(poll_recv(
-            &self.socket,
-            cx,
-            room,
-            &mut self.fds,
-            &mut self.fd_sets,
-            &mut self.fds_dropped,
-        ))?;
-        self.end += read;
+        let received = match Socket::new(&self.socket).recv(&mut self.buffer[self.end..filled]) {
+            Ok(received) => received,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    // The socket is empty, even if it counts some bytes: see `num_queued`.
+                    self.queued = Some(0);
+                }
 
-        Poll::Ready(Ok(read))
+                return Err(e);
+            }
+        };
+        let read = received.bytes().len();
+        let control_truncated = received.is_control_truncated();
+        let mut fds = received.into_fds();
+        self.end += read;
+        self.queued = if short && read == room {
+            None
+        } else {
+            Some(queued.saturating_sub(read))
+        };
+        if self.fds_dropped {
+            fds.clear();
+        } else if control_truncated {
+            self.fds_dropped = true;
+        }
+        if !fds.is_empty() {
+            if self.fd_sets.len() == MAX_FD_SETS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many file descriptors that no message counts",
+                ));
+            }
+            self.fd_sets.push_back(fds.len());
+            self.fds.append(&mut fds);
+        }
+
+        Ok(read)
+    }
+
+    /// Move the bytes in the buffer to its start.
+    fn compact(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        self.buffer.copy_within(self.start..self.end, 0);
+        self.end -= self.start;
+        self.start = 0;
     }
 
     /// The message of `bytes`, which hold exactly one message, without the flags that the bus
@@ -432,73 +563,16 @@ impl fmt::Debug for Reader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
             .field("socket", &self.socket)
+            .field("sender", &self.sender)
             .field("buffered", &(self.end - self.start))
-            .field("long", &self.long.len())
-            .field("long_filled", &self.long_filled)
+            .field("size", &self.size)
+            .field("queued", &self.queued)
             .field("fds", &self.fds.len())
             .field("fd_sets", &self.fd_sets)
             .field("fds_dropped", &self.fds_dropped)
             .field("ended", &self.ended)
             .finish()
     }
-}
-
-/// One read of `stream` into `room`, as soon as the socket has anything: how many bytes came,
-/// 0 at EOF.
-///
-/// The file descriptors that came join those that wait in `fds`, as their own set in `fd_sets`. If
-/// [`MAX_FD_SETS`] sets wait already, that is an error. Once the kernel dropped some that came in,
-/// as `fds_dropped` says, which this sets, those that come close instead: see [`Reader`].
-fn poll_recv(
-    stream: &UnixStream<Local>,
-    cx: &mut Context<'_>,
-    room: &mut [u8],
-    fds: &mut Vec<OwnedFd>,
-    fd_sets: &mut VecDeque<usize>,
-    fds_dropped: &mut bool,
-) -> Poll<zbus::Result<usize>> {
-    let (read, control_truncated, mut came) = ready!(stream.poll_read_with(cx, |stream| {
-        let msg = Socket::new(stream).recv(room)?;
-        let len = msg.bytes().len();
-
-        Ok((len, msg.is_control_truncated(), msg.into_fds()))
-    }))?;
-    if *fds_dropped {
-        came.clear();
-    } else if control_truncated {
-        *fds_dropped = true;
-    }
-    if !came.is_empty() {
-        if fd_sets.len() == MAX_FD_SETS {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "too many file descriptors that no message counts",
-            )
-            .into()));
-        }
-        fd_sets.push_back(came.len());
-        fds.append(&mut came);
-    }
-
-    Poll::Ready(Ok(read))
-}
-
-/// The length of the message that `bytes` start, if it is longer than [`BUFFER_SIZE`], and `bytes`
-/// hold no more than that message.
-#[cfg(target_os = "linux")]
-fn long_start(bytes: &[u8]) -> Option<usize> {
-    let (_, len) = PrimaryHeader::parse_with_len(bytes).ok()?;
-
-    (len > BUFFER_SIZE && bytes.len() <= len).then_some(len)
-}
-
-/// The error of an input that ended in the middle of a message.
-fn ended_in_a_message() -> zbus::Error {
-    io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "the input ended in the middle of a message",
-    )
-    .into()
 }
 
 /// The error of a message that lacks file descriptors, once the kernel dropped some that came in.
@@ -518,12 +592,18 @@ const MIN_MESSAGE_SIZE: usize = 16;
 /// Where the flags of a message lie in its bytes.
 const FLAGS: usize = 2;
 
-/// How many bytes a [`Reader`] reads at a time, at most, as zbus reads.
+/// How many bytes the buffer of a [`Reader`] holds, unless a message is longer.
 ///
 /// Most messages are much smaller than this, so one read takes in several messages that come in
 /// quick succession. A longer message costs a copy of no more than this out of the buffer, before
-/// the rest of it is read straight into its own allocation.
+/// the rest of it is read straight into its own allocation. The sender field can cost a copy of the
+/// whole message: see [`Reader`].
 const BUFFER_SIZE: usize = 4 * 1024;
+
+/// How many bytes a [`Reader`] reads at most without asking the socket how many it holds.
+///
+/// Such a read may last for as long as the client takes to write as many, a byte at a time.
+pub(super) const SHORT_READ: usize = 1024;
 
 /// How many sets of file descriptors may wait for messages to take them, as zbus lets wait.
 ///

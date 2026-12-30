@@ -15,6 +15,9 @@ pub use handover::Handover;
 mod handshake;
 mod read;
 pub use read::Reader;
+mod sender;
+mod socket;
+pub(crate) use socket::num_queued;
 mod write;
 
 use std::{
@@ -86,6 +89,8 @@ impl Connection {
         unique_name: OwnedUniqueName,
         timeout: Duration,
     ) -> zbus::Result<(Reader, Self)> {
+        #[cfg(target_os = "linux")]
+        socket::read_urgent_data(&socket)?;
         let socket = Rc::new(UnixStream::from_std(&runtime::local()?, socket)?);
         let mut reader = Reader::new(socket.clone());
         let fd_passing = reader.authenticate(guid, uid).await?;

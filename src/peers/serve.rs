@@ -1,10 +1,11 @@
-use std::{future::poll_fn, task::Poll};
+use std::{
+    future::{poll_fn, Future},
+    pin::pin,
+    task::Poll,
+};
 
 use anyhow::Result;
-use futures_util::{
-    future::{select, Either},
-    stream::StreamExt,
-};
+use futures_util::future::{select, Either};
 use zbus::{
     names::{OwnedUniqueName, UniqueName},
     Message,
@@ -31,28 +32,49 @@ impl Peers {
     ) -> Result<()> {
         let mut batch = Vec::new();
         let mut outbox = Outbox::default();
+        let mut turn = self.inner.turns.start();
         // Whether the peer became a monitor, or the bus pauses to hand over, rather than the peer
         // went.
         let canceled = loop {
-            let msg = match select(cancellation_listener, peer_stream.next()).await {
-                Either::Left(_) => break true,
-                Either::Right((None, _)) => break false,
-                Either::Right((Some(msg), listener)) => {
-                    cancellation_listener = listener;
+            // The peer may send messages as fast as the bus forwards them. The bus takes none of
+            // them before the peer has its turn, so that it holds none while the peer waits. If the
+            // peer has sent nothing more, it doesn't wait for a turn.
+            if turn.is_over() && peer_stream.has_input() {
+                turn.wait_for_next().await;
+            }
+            let mut waited = false;
+            let msg = {
+                let mut next = pin!(peer_stream.next());
+                let next = poll_fn(|cx| {
+                    let next = next.as_mut().poll(cx);
+                    waited |= next.is_pending();
 
-                    msg
+                    next
+                });
+                match select(cancellation_listener, next).await {
+                    Either::Left(_) => break true,
+                    Either::Right((None, _)) => break false,
+                    Either::Right((Some(msg), listener)) => {
+                        cancellation_listener = listener;
+
+                        msg
+                    }
                 }
             };
+            if waited {
+                turn = self.inner.turns.start();
+            }
             // The messages that the peer sent after this one go along with it, as far as they are
             // here already.
             let mut next = Some(msg);
-            let mut bytes = 0;
+            let (mut num_msgs, mut num_bytes) = (0, 0);
             let mut violation = None;
             let mut ended = false;
             while let Some(msg) = next.take() {
+                num_msgs += 1;
                 match msg {
                     Ok(msg) => {
-                        bytes += msg.data().len();
+                        num_bytes += msg.data().len();
                         batch.push(msg);
                     }
                     Err(Invalid::Dropped(e)) => debug!("{e}"),
@@ -62,12 +84,10 @@ impl Peers {
                         break;
                     }
                 }
-                if batch.len() == MAX_BATCH || bytes >= MAX_BATCH_BYTES {
+                if num_msgs == MAX_BATCH || num_bytes >= MAX_BATCH_BYTES {
                     break;
                 }
-                // Polled with the waker of this task, which the stream keeps if it has nothing yet,
-                // for the wait for the next batch.
-                match poll_fn(|cx| Poll::Ready(peer_stream.poll_next_unpin(cx))).await {
+                match peer_stream.try_next() {
                     Poll::Ready(Some(msg)) => next = Some(msg),
                     Poll::Ready(None) => ended = true,
                     Poll::Pending => (),
@@ -182,7 +202,7 @@ impl Peers {
         cancellation_listener: EventListener,
         unique_name: OwnedUniqueName,
     ) {
-        let msg = match select(cancellation_listener, reader.next()).await {
+        let msg = match select(cancellation_listener, pin!(reader.next())).await {
             Either::Left(_) => None,
             Either::Right((msg, _)) => Some(msg),
         };

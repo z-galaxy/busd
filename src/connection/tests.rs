@@ -2,10 +2,12 @@ use std::{
     fmt::Display,
     future::poll_fn,
     io::{Read, Write},
+    mem,
     os::{
         fd::{AsRawFd, BorrowedFd, OwnedFd},
         unix::net,
     },
+    pin::pin,
     slice,
     task::Poll,
 };
@@ -15,15 +17,23 @@ use ntest::timeout;
 use serde_bytes::Bytes;
 use zbus::{message::Flags, wire::Fd, Guid, MessageStream};
 use zocket::Socket;
-use zruntime::Task;
+use zruntime::{yield_now, Task};
 #[cfg(target_os = "linux")]
 use {
     futures_util::FutureExt,
-    std::{env, process::Command},
+    std::{
+        env, fs,
+        process::Command,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        thread,
+    },
 };
 
 use super::*;
-use crate::testing::within;
+use crate::testing::{unread, within};
 
 // The reads.
 
@@ -35,8 +45,10 @@ fn messages_whole_in_one_read() {
     crate::testing::block_on(async {
         let (bus, client) = pair();
         let mut reader = Reader::new(bus);
-        let msgs = [signal(0, 0), signal(100, 1), signal(1000, 2)];
-        send_raw(&client, &concat(&msgs), &[]);
+        let msgs = [signal(0, 0), signal(100, 1), signal(300, 2)];
+        let bytes = concat(&msgs);
+        assert!(bytes.len() < read::SHORT_READ);
+        send_raw(&client, &bytes, &[]);
 
         for msg in &msgs {
             assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
@@ -93,6 +105,250 @@ fn messages_longer_than_the_buffer() {
         let ((), read) = join(write_all(&client, &bytes, &[]), reading).await;
         for (read, msg) in read.iter().zip(&msgs) {
             assert_eq!(read.data().bytes(), msg.data().bytes());
+        }
+    });
+}
+
+/// The reader of a peer adds a sender field to each message without one, however long the message
+/// or its header is, and in however many pieces it comes.
+#[test]
+#[timeout(30000)]
+fn sender_is_added() {
+    let with_path = |path_len: usize, body_len: usize| {
+        Message::signal(
+            format!("/{}", "p".repeat(path_len)),
+            "org.busd.Test",
+            "Bytes",
+        )
+        .build(&(Bytes::new(&vec![3; body_len]),))
+        .unwrap()
+    };
+    let with_sender = Message::signal("/org/busd/Test", "org.busd.Test", "Bytes")
+        .sender(name())
+        .build(&(Bytes::new(&[4; 10_000]),))
+        .unwrap();
+    // The header of the third takes the reader more than one read, and that of the fourth doesn't
+    // fit in its buffer.
+    let msgs = [
+        signal(10, 1),
+        signal(10_000, 2),
+        with_path(2 * read::SHORT_READ, 10_000),
+        with_path(8 * read::SHORT_READ, 10_000),
+        with_sender,
+        signal(10, 5),
+    ];
+    let expected: Vec<_> = msgs
+        .iter()
+        .map(|msg| {
+            let bytes = msg.data().bytes();
+
+            sender::add_sender(bytes, &name()).unwrap_or_else(|| bytes.to_vec())
+        })
+        .collect();
+
+    crate::testing::block_on(async {
+        let bytes = concat(&msgs);
+        for piece_len in [bytes.len(), 3000, 100] {
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus).with_sender(name());
+            let writing = async {
+                for piece in bytes.chunks(piece_len) {
+                    write_all(&client, piece, &[]).await;
+                    // The reader reads this piece before the next one comes.
+                    yield_now().await;
+                }
+            };
+            let reading = async {
+                let mut read = Vec::new();
+                for _ in &msgs {
+                    read.push(next(&mut reader).await);
+                }
+
+                read
+            };
+
+            let ((), read) = join(writing, reading).await;
+            for (read, expected) in read.iter().zip(&expected) {
+                assert_eq!(read.header().sender(), Some(&name().as_ref()));
+                assert_eq!(read.data().bytes(), expected);
+            }
+        }
+    });
+}
+
+/// A turn of the reader takes no more than one short read and what the socket then holds, even from
+/// a client that writes as fast as the bus reads.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn client_that_writes_as_fast_as_the_bus_reads() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus.clone());
+        send_raw(&client, &start_of_a_long_message(), &[]);
+        // Two threads fill the socket a byte at a time, and go on as the reader makes room.
+        let writes = Arc::new(AtomicBool::new(true));
+        let (full, both_full) = mpsc::channel();
+        let threads = [(); 2].map(|()| {
+            let socket = net::UnixStream::from(client.as_fd().try_clone_to_owned().unwrap());
+            let (writes, full) = (writes.clone(), full.clone());
+            thread::spawn(move || {
+                let mut full = Some(full);
+                while writes.load(Ordering::Relaxed) {
+                    if (&socket).write(&[0]).is_err() {
+                        if let Some(full) = full.take() {
+                            full.send(()).unwrap();
+                        }
+                    }
+                }
+            })
+        });
+        for _ in 0..threads.len() {
+            both_full.recv().unwrap();
+        }
+
+        let held = unread(&*bus).unwrap();
+        assert!(poll_once(&mut reader).await.is_pending());
+        writes.store(false, Ordering::Relaxed);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let taken = reader.into_unread().0.len();
+        assert!(
+            taken <= read::SHORT_READ + held,
+            "{taken} bytes in one turn"
+        );
+    });
+}
+
+/// The bytes that a client sends as urgent data come with the others. So the socket doesn't go on
+/// counting them.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn urgent_data_comes_with_the_rest() {
+    crate::testing::block_on(async {
+        let (bus, client) = std_pair();
+        let auth = format!("\0AUTH EXTERNAL {}\r\nBEGIN\r\n", id(uid()));
+        send_raw(&client, auth.as_bytes(), &[]);
+        let (mut reader, connection) =
+            Connection::accept(bus, &guid(), uid(), name(), LONG_TIMEOUT)
+                .await
+                .unwrap();
+
+        let msg = signal(10, 1);
+        let (last, rest) = msg.data().bytes().split_last().unwrap();
+        send_raw(&client, rest, &[]);
+        if !send_urgent(&client, *last) {
+            return;
+        }
+        assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+        assert_eq!(unread(&*connection.socket).unwrap(), 0);
+    });
+}
+
+/// A message longer than the reader reads at a time takes up physical memory only as its bytes
+/// come. Its allocation has room for all the bytes that its header tells, though.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn long_message_takes_memory_as_it_comes() {
+    if !in_own_process(module_path!(), "long_message_takes_memory_as_it_comes") {
+        return;
+    }
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        let before = resident_memory();
+        send_raw(&client, &start_of_a_long_message(), &[]);
+        assert!(poll_once(&mut reader).await.is_pending());
+
+        let taken = resident_memory() - before;
+        assert!(taken < LONG_MESSAGE / 10, "{taken} bytes of memory");
+    });
+}
+
+/// [`Reader::try_next`] yields the messages that came along with the last one, and what the socket
+/// held besides, but nothing that came later. It also yields an error and the end.
+///
+/// [`Reader::has_input`] tells of all of them until they are yielded, also of what came later.
+#[test]
+#[timeout(30000)]
+fn messages_that_came_along() {
+    crate::testing::block_on(async {
+        let (bus, client) = pair();
+        let mut reader = Reader::new(bus);
+        assert!(!reader.has_input());
+        assert!(reader.try_next().is_pending());
+
+        // More than the buffer of the reader holds.
+        let msgs: Vec<_> = (0..25).map(|n| signal(100, n)).collect();
+        send_raw(&client, &concat(&msgs), &[]);
+        let (first, rest) = msgs.split_first().unwrap();
+        assert!(reader.has_input());
+        assert_eq!(next(&mut reader).await.data().bytes(), first.data().bytes());
+        for msg in rest {
+            assert!(reader.has_input());
+            let Poll::Ready(Some(Ok(read))) = reader.try_next() else {
+                panic!("a message that came along is left out");
+            };
+            assert_eq!(read.data().bytes(), msg.data().bytes());
+        }
+        assert!(!reader.has_input());
+        assert!(reader.try_next().is_pending());
+
+        // The reader hasn't looked at the socket since these came.
+        let mut bytes = signal(1, 1).data().to_vec();
+        bytes.extend([b'x'; 16]);
+        send_raw(&client, &bytes, &[]);
+        assert!(reader.try_next().is_pending());
+        assert!(reader.has_input());
+        next(&mut reader).await;
+        assert!(matches!(reader.try_next(), Poll::Ready(Some(Err(_)))));
+        assert!(matches!(reader.try_next(), Poll::Ready(None)));
+    });
+}
+
+/// [`Reader::try_next`] stops once the socket is empty, even if the socket counts more bytes than
+/// the reads brought. It then leaves what comes later to [`Reader::next`], be it a message or EOF.
+///
+/// macOS counts file descriptors as bytes, too. Linux counts urgent data, which the reads from this
+/// socket leave out.
+#[test]
+#[timeout(30000)]
+fn bytes_that_no_read_brings() {
+    crate::testing::block_on(async {
+        for at_eof in [false, true] {
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus);
+            // The first read doesn't take all of the first message. So the reader asks the socket
+            // how many bytes it still holds.
+            let long = signal(read::SHORT_READ, 0);
+            send_raw(&client, long.data(), &[]);
+            let (_ours, theirs) = fd_pair();
+            let with_fd = signal_with_fds(&[&theirs]);
+            send_raw(&client, with_fd.data(), &[theirs.as_fd()]);
+            // The rest holds without the byte, too.
+            #[cfg(target_os = "linux")]
+            let _ = send_urgent(&client, 0);
+            if at_eof {
+                client.shutdown(Shutdown::Write).unwrap();
+            }
+
+            assert_eq!(next(&mut reader).await.data().bytes(), long.data().bytes());
+            let Poll::Ready(Some(Ok(read))) = reader.try_next() else {
+                panic!("the message that came along is left out");
+            };
+            assert_eq!(read.data().bytes(), with_fd.data().bytes());
+            assert!(reader.try_next().is_pending());
+            if at_eof {
+                assert!(reader.next().await.is_none());
+                continue;
+            }
+            send_raw(&client, long.data(), &[]);
+            assert!(reader.try_next().is_pending());
+            #[cfg(target_os = "linux")]
+            assert!(reader.into_unread().0.is_empty());
         }
     });
 }
@@ -1107,6 +1363,40 @@ fn handshake_line_by_line() {
     });
 }
 
+/// The other tasks of the bus have their turn after each answer of the handshake, even if the
+/// client sends many lines at once.
+#[test]
+#[timeout(30000)]
+fn handshake_of_many_lines_at_once() {
+    crate::testing::block_on(async {
+        let (bus, client) = std_pair();
+        let num_lines = 5;
+        let mut input = vec![0];
+        input.extend(b"AUTH\r\n".repeat(num_lines));
+        send_raw(&client, &input, &[]);
+        let _accepting = zruntime::spawn_local(async move {
+            Connection::accept(bus, &guid(), uid(), name(), LONG_TIMEOUT).await
+        });
+
+        // The most that the bus answered between two turns of a task that is always ready.
+        let mut answered = 0;
+        let mut most = 0;
+        let most = zruntime::spawn_local(poll_fn(move |cx| {
+            let before = mem::replace(&mut answered, unread(&client).unwrap());
+            most = most.max(answered - before);
+            if answered == num_lines * REJECTED.len() {
+                return Poll::Ready(most);
+            }
+            cx.waker().wake_by_ref();
+
+            Poll::Pending
+        }))
+        .await
+        .unwrap();
+        assert_eq!(most, REJECTED.len());
+    });
+}
+
 /// `REJECTED` answers a client that claims to be the user that its socket reports, when the bus
 /// authenticates another user. A zbus client then gives up.
 #[test]
@@ -1455,6 +1745,59 @@ mod linux {
         });
     }
 
+    /// A reader that took over the start of a long message, to which the previous instance added a
+    /// sender field, yields the message with that one field.
+    #[test]
+    #[timeout(30000)]
+    fn taken_over_long_message_with_a_sender() {
+        crate::testing::block_on(async {
+            let long = signal(10_000, 7);
+            let bytes = long.data().bytes();
+            let expected = sender::add_sender(bytes, &name()).unwrap();
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus.clone()).with_sender(name());
+            send_raw(&client, &bytes[..6000], &[]);
+            assert!(poll_once(&mut reader).await.is_pending());
+            let (unread, fds) = reader.into_unread();
+            assert_eq!(unread, expected[..unread.len()]);
+
+            let mut reader = Reader::taken_over(bus, unread, fds, false).with_sender(name());
+            send_raw(&client, &bytes[6000..], &[]);
+            assert_eq!(next(&mut reader).await.data().bytes(), expected);
+            assert!(poll_once(&mut reader).await.is_pending());
+        });
+    }
+
+    /// A reader that took over more than 4 KiB of a message goes on where the previous one was. It
+    /// keeps the bytes as they are, even if the previous one added no sender field because the
+    /// header came with more than one read. The message gets the field once it is whole.
+    #[test]
+    #[timeout(30000)]
+    fn taken_over_long_message_stays_as_it_is() {
+        crate::testing::block_on(async {
+            let long = signal(10_000, 7);
+            let bytes = long.data().bytes();
+            let (bus, client) = pair();
+            let mut reader = Reader::new(bus.clone()).with_sender(name());
+            // The first piece tells the length of the message, and lacks most of its header.
+            for piece in [&bytes[..20], &bytes[20..6000]] {
+                send_raw(&client, piece, &[]);
+                assert!(poll_once(&mut reader).await.is_pending());
+            }
+
+            for _ in 0..2 {
+                let (unread, fds) = reader.into_unread();
+                assert_eq!(unread, bytes[..6000]);
+                reader = Reader::taken_over(bus.clone(), unread, fds, false).with_sender(name());
+                assert!(poll_once(&mut reader).await.is_pending());
+            }
+
+            send_raw(&client, &bytes[6000..], &[]);
+            let expected = sender::add_sender(bytes, &name()).unwrap();
+            assert_eq!(next(&mut reader).await.data().bytes(), expected);
+        });
+    }
+
     /// A reader that took over a message and then the start of a message longer than it reads at a
     /// time yields the message, then the long message once the rest of it has come, and then the
     /// messages after it. A reader that read both at once hands such bytes over.
@@ -1619,6 +1962,16 @@ pub(super) fn name() -> OwnedUniqueName {
     OwnedUniqueName::try_from(":busd.1").unwrap()
 }
 
+/// The start of a message whose header tells that it is longer than [`LONG_MESSAGE`].
+#[cfg(target_os = "linux")]
+fn start_of_a_long_message() -> Vec<u8> {
+    let mut bytes = signal(0, 0).data().to_vec();
+    // The length of the body.
+    bytes[4..8].copy_from_slice(&u32::try_from(LONG_MESSAGE).unwrap().to_ne_bytes());
+
+    bytes
+}
+
 /// A signal with `len` times `byte` in its body.
 pub(super) fn signal(len: usize, byte: u8) -> Message {
     Message::signal("/org/busd/Test", "org.busd.Test", "Bytes")
@@ -1672,7 +2025,7 @@ pub(super) async fn next(reader: &mut Reader) -> Message {
 /// What `reader` yields at once, polled once, whatever share of I/O operations the poll of the
 /// test has left.
 pub(super) async fn poll_once(reader: &mut Reader) -> Poll<Option<zbus::Result<Message>>> {
-    zruntime::unconstrained(poll_fn(|cx| Poll::Ready(reader.poll_next_unpin(cx)))).await
+    zruntime::unconstrained(async { poll!(pin!(reader.next())) }).await
 }
 
 /// Send `msgs` on `connection` in its own task, once the send has queued them, written what the
@@ -1686,21 +2039,6 @@ pub(super) async fn start_send(connection: &Rc<Connection>, msgs: Vec<Message>) 
     yield_now().await;
 
     task
-}
-
-/// Let the other tasks of the runtime run before going on.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    })
-    .await;
 }
 
 /// Fill the socket of `bus` with [`FILL`] until a write would block, and return how many bytes
@@ -1757,6 +2095,24 @@ pub(super) fn send_raw(client: &impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>])
     let msg = zocket::Message::new(bytes).with_fds(fds);
     let sent = Socket::new(client).send(&msg).unwrap();
     assert_eq!(sent, bytes.len(), "the socket took only part of the write");
+}
+
+/// Write `byte` to the socket of `client` as urgent data, and return whether the kernel takes any.
+///
+/// Linux can be built without urgent data on unix sockets.
+#[cfg(target_os = "linux")]
+fn send_urgent(client: &impl AsFd, byte: u8) -> bool {
+    let socket = client.as_fd().as_raw_fd();
+    // SAFETY: The call reads one byte, from `byte`. The socket stays open for as long as the call
+    // lasts.
+    let sent = unsafe { libc::send(socket, (&raw const byte).cast(), 1, libc::MSG_OOB) };
+    if sent == 1 {
+        return true;
+    }
+    let error = io::Error::last_os_error();
+    assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+
+    false
 }
 
 /// Write all of `bytes` to `client`, with `fds` along with the first byte, as the socket takes
@@ -1835,6 +2191,23 @@ pub(super) async fn read_to_end(client: &UnixStream<Local>) -> Vec<u8> {
 /// It is far longer than the tests wait for what should happen at once, so that a send that waits
 /// for no reason fails the test.
 pub(super) const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a message is that a test only starts, in bytes.
+#[cfg(target_os = "linux")]
+const LONG_MESSAGE: usize = 100 * 1024 * 1024;
+
+/// How much memory the process has in use, in bytes.
+#[cfg(target_os = "linux")]
+fn resident_memory() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .unwrap();
+    let kib: usize = line.trim().trim_end_matches(" kB").parse().unwrap();
+
+    kib * 1024
+}
 
 /// Check that `write_end` has no read end open, which makes a write fail.
 #[cfg(target_os = "linux")]
