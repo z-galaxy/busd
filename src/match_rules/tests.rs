@@ -108,7 +108,15 @@ fn invalid_rules() {
     let of_len = |len| format!("arg0='{}'", "x".repeat(len - "arg0=''".len()));
 
     assert!(rules.add(&of_len(MAX_LEN), &user).unwrap());
-    for rule in [&*of_len(MAX_LEN + 1), "no rule", "path='a'", "x='y'"] {
+    for rule in [
+        &*of_len(MAX_LEN + 1),
+        "no rule",
+        "path='a'",
+        "path='/a',path_namespace='/a'",
+        "arg0pathfoo='/a'",
+        "arg+1='x'",
+        "x='y'",
+    ] {
         let added = rules.add(rule, &user);
         assert!(
             matches!(added, Err(Error::MatchRuleInvalid(_))),
@@ -268,6 +276,13 @@ fn path_arguments() {
         assert!(matches("arg0path='/'", &msg), "{msg:?}");
     }
     assert!(!matches("arg0path='/'", &string("a")));
+    // The path of a rule can end with a `/` though it's not the root.
+    for msg in [path("/a/b"), path("/"), string("/a/"), string("/a/b/c")] {
+        assert!(matches("arg0path='/a/'", &msg), "{msg:?}");
+    }
+    for msg in [path("/a"), path("/ab"), string("/ab/")] {
+        assert!(!matches("arg0path='/a/'", &msg), "{msg:?}");
+    }
 }
 
 /// A rule finds an argument after arguments of every other type, in both byte orders.
@@ -334,14 +349,14 @@ fn many_rules_and_a_large_body() {
     }
     let msg = signal().build(&(vec![0u8; 16 * 1024 * 1024], "x")).unwrap();
 
-    assert!(!rules.matches(&Facts::new(&msg, &msg.header()), &names()));
+    assert!(!rules.matches(&msg, &msg.header(), &names()));
 }
 
 /// Whether `rule` matches `msg`, with the owners of [`names`].
 fn matches(rule: &str, msg: &Message) -> bool {
     let rules = MatchRules::new(&[rule], &user(Resources::MAX_PER_USER)).unwrap();
 
-    rules.matches(&Facts::new(msg, &msg.header()), &names())
+    rules.matches(msg, &msg.header(), &names())
 }
 
 /// A user that the bus keeps up to `max` for.

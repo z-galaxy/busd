@@ -188,7 +188,7 @@ async fn greet_client(address: &Address) -> anyhow::Result<()> {
         .interface("org.zbus.MyGreeter1")
         .member("Greeted")
         .add_arg("Maria")
-        .arg_path(2, "/org/zbus/MyGreeter")
+        .path_arg(2, "/org/zbus/MyGreeter")
         .build()?;
     DBusProxy::new(&conn)
         .await?

@@ -386,7 +386,7 @@ async fn get_all_match_rules_(address: String) -> anyhow::Result<()> {
         .destination(":busd.42")
         .arg(0, "it's")
         .arg(1, "a,b='c'")
-        .arg_path(2, "/org/busd/Stats")
+        .path_arg(2, "/org/busd/Stats")
         .build()?;
     // A rule that a connection adds twice is one rule.
     for rule in [&plain, &quoted, &plain] {
