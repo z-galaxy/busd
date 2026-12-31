@@ -29,7 +29,10 @@ pub struct NameRegistry {
     /// The well-known names that each peer owns or queues for, by its unique name: what the policy
     /// knows the peer by. A peer without any has no entry. It is kept up to date as names change
     /// hands, so that telling the names of a peer takes no pass over the names.
-    names_of: HashMap<OwnedUniqueName, BTreeSet<OwnedWellKnownName>>,
+    ///
+    /// If the bus checks a call or a signal against the policy, it looks up the names of both
+    /// parties here. Foldhash takes a fraction of the time of the SipHash of the standard library.
+    names_of: HashMap<OwnedUniqueName, BTreeSet<OwnedWellKnownName>, foldhash::fast::RandomState>,
     /// The most names that had an owner at a time.
     peak_names: usize,
     /// The most names that one owner had at a time.
@@ -47,7 +50,7 @@ impl Default for NameRegistry {
         Self {
             names: BTreeMap::new(),
             owned: HashMap::new(),
-            names_of: HashMap::from([(bus, BTreeSet::from([name]))]),
+            names_of: HashMap::from_iter([(bus, BTreeSet::from([name]))]),
             peak_names: 0,
             peak_names_per_owner: 0,
         }
