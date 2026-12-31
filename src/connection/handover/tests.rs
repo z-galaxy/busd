@@ -19,9 +19,9 @@ use crate::{
         read::{fds_dropped_error, Unread},
         tests::{
             assert_read_end_closed, at_the_fd_limit, concat, fd_pair, fill, halves, halves_of,
-            is_io_error, long_signal_with_fds, name, next, pair, poll_once, read_exact, read_fill,
-            read_to_end, reader_of, recv_exact, send, send_raw, signal, signal_with_fds, uid, user,
-            write_all,
+            is_io_error, long_signal_with_fds, name, next, pair, poll_once, queue, read_exact,
+            read_fill, read_to_end, reader_of, recv_exact, send, send_raw, signal, signal_with_fds,
+            uid, user, write_all,
         },
         write::Chunk,
         Connection,
@@ -426,7 +426,7 @@ fn unwritten_messages_count_for_their_sender_in_the_next_instance() {
             let (reader, connection) = halves(bus);
             connection.pause();
             let [_, sender] = client_and_sender(Resources::MAX_PER_USER);
-            connection.queue(&msg, &sender).unwrap();
+            queue(&connection, &msg, &sender).unwrap();
             connection.flush();
 
             let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
@@ -752,8 +752,8 @@ fn fds_in_flight_are_handed_over() {
             let [user, sender] = client_and_sender(max);
             let (reader, connection) = halves_of(bus, &user);
             connection.pause();
-            connection.queue(&first, &sender).unwrap();
-            connection.queue(&last, &user).unwrap();
+            queue(&connection, &first, &sender).unwrap();
+            queue(&connection, &last, &user).unwrap();
             connection.flush();
             assert_eq!(user.charge(&sender, first_bytes).is_err(), partly);
 

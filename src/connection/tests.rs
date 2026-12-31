@@ -1003,10 +1003,11 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
             {
                 let _refused = FdsRefused::new();
                 for msg in &msgs {
+                    let amounts = Resources::of(msg);
                     let queued = if monitored {
-                        connection.queue_monitored(msg, connection.user())
+                        connection.queue_monitored(msg, amounts, connection.user())
                     } else {
-                        connection.queue(msg, connection.user())
+                        connection.queue(msg, amounts, connection.user())
                     };
                     queued.unwrap();
                 }
@@ -1038,7 +1039,7 @@ fn messages_that_a_client_takes() {
             let (bus, _client) = pair();
             let connection = Connection::new(&reader_of(bus), name(), fd_passing, charge());
 
-            assert_eq!(connection.queue(&with_fds, connection.user()), queued);
+            assert_eq!(queue(&connection, &with_fds, connection.user()), queued);
         }
     });
 }
@@ -1123,7 +1124,7 @@ fn failed_write_leaves_a_task_only_for_unread_fds() {
         for (msg, has_unread_fds) in [(signal(10, 1), false), (with_fds, true)] {
             let (bus, client) = pair();
             let connection = connection(bus);
-            connection.queue(&msg, connection.user()).unwrap();
+            queue(&connection, &msg, connection.user()).unwrap();
             if has_unread_fds {
                 // The reader of the client writes like this to make room, and starts no task.
                 let _ = connection.outgoing().write(connection.socket.as_fd());
@@ -1234,7 +1235,7 @@ fn messages_count_for_the_user_of_the_client() {
         send(&connection, slice::from_ref(&msg));
         assert_eq!(connection.queued(), Resources::message(msg.data().len(), 0));
         let refusal = out_of(&user, Resource::Bytes);
-        assert_eq!(connection.queue(&msg, &user), Err(refusal));
+        assert_eq!(queue(&connection, &msg, &user), Err(refusal));
         read_fill(&client, filled).await;
         let read = read_exact(&client, msg.data().len()).await;
         assert_eq!(read, msg.data().bytes());
@@ -1259,7 +1260,7 @@ fn read_messages_make_room_at_once() {
         let (mut reader, connection) = halves_of(bus, &user);
         send(&connection, slice::from_ref(&msg));
         let refusal = out_of(&user, Resource::Bytes);
-        assert_eq!(connection.queue(&msg, &user), Err(refusal));
+        assert_eq!(queue(&connection, &msg, &user), Err(refusal));
 
         // The task has no turn, as nothing awaits here.
         read_fill_now(&client, filled);
@@ -1299,7 +1300,7 @@ fn fds_count_until_the_client_reads_them() {
             let bytes = Resources::bytes(resources(&with_fds).num_bytes);
             assert!(user.charge(&user, bytes).is_ok());
             let refusal = out_of(&user, Resource::Fds);
-            assert_eq!(connection.queue(&with_fds, &user), Err(refusal));
+            assert_eq!(queue(&connection, &with_fds, &user), Err(refusal));
 
             assert_eq!(next(&mut client).await.data().fds().len(), 2);
             assert_eq!(next(&mut client).await.data().bytes(), after.data().bytes());
@@ -1325,7 +1326,7 @@ fn read_fds_make_room_at_once() {
 
         for _ in 0..3 {
             send(&connection, slice::from_ref(&msg));
-            assert!(connection.queue(&msg, &user).is_err());
+            assert!(queue(&connection, &msg, &user).is_err());
             assert_eq!(next(&mut client_reader).await.data().fds().len(), 2);
 
             send_raw(&client, msg.data().bytes(), &[theirs.as_fd(); 2]);
@@ -1458,10 +1459,10 @@ fn messages_count_on_behalf_of_their_sender() {
         let sender = Users::new(Resources::MAX_PER_USER).user(uid() + 1);
         let connection = connection_of(bus, &user);
 
-        assert_eq!(connection.queue(&msg, &sender), Ok(()));
+        assert_eq!(queue(&connection, &msg, &sender), Ok(()));
         let refusal = out_of(&user, Resource::Bytes);
-        assert_eq!(connection.queue(&msg, &sender), Err(refusal));
-        assert_eq!(connection.queue(&msg, &user), Ok(()));
+        assert_eq!(queue(&connection, &msg, &sender), Err(refusal));
+        assert_eq!(queue(&connection, &msg, &user), Ok(()));
     });
 }
 
@@ -1481,7 +1482,7 @@ fn client_disconnected_to_make_room() {
             Connection::new(&Reader::new(bus, user), name(), true, charge)
         });
 
-        let queued = connection.queue(&signal(10, 1), connection.user());
+        let queued = queue(&connection, &signal(10, 1), connection.user());
         assert_eq!(queued, Ok(()));
         assert_disconnecting(&connection);
     });
@@ -2684,9 +2685,14 @@ pub(super) async fn poll_once(reader: &mut Reader) -> Poll<Option<zbus::Result<M
 /// the bus does.
 pub(super) fn send(connection: &Rc<Connection>, msgs: &[Message]) {
     for msg in msgs {
-        connection.queue(msg, connection.user()).unwrap();
+        queue(connection, msg, connection.user()).unwrap();
     }
     connection.flush();
+}
+
+/// Queue `msg` for the client of `connection`, on behalf of the user `sender`.
+pub(super) fn queue(connection: &Connection, msg: &Message, sender: &User) -> Result<(), Refusal> {
+    connection.queue(msg, Resources::of(msg), sender)
 }
 
 /// Assert that the bus is disconnecting the client of `connection`, and that the queue of what is

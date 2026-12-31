@@ -308,7 +308,7 @@ impl<'r> Router<'r> {
         let header = error.header();
         let facts = match_rules::Facts::new(&error, &header);
         self.flushed_for.clear();
-        self.queue_own(caller.client(), &error);
+        self.queue_own(caller.client(), &error, Resources::of(&error));
         self.monitors(&error, &facts, None);
     }
 
@@ -316,6 +316,7 @@ impl<'r> Router<'r> {
     /// it and that the policy lets receive it. The facts of the signal are `facts`.
     fn broadcast(&mut self, msg: &Message, facts: &match_rules::Facts<'_>, sender: Party<'r>) {
         trace!("Broadcasting message: {:?}", msg);
+        let amounts = Resources::of(msg);
         for (name, peer) in self.peers {
             let match_rules = peer.client().match_rules();
             if !match_rules.matches(facts, self.name_registry) {
@@ -324,7 +325,7 @@ impl<'r> Router<'r> {
             }
             let facts = || policy::Facts::new(msg, facts.header());
             if denial(sender, Party::Peer(peer), facts, self.name_registry).is_none() {
-                self.queue_own(peer.client(), msg);
+                self.queue_own(peer.client(), msg, amounts);
             }
         }
     }
@@ -369,13 +370,12 @@ impl<'r> Router<'r> {
             return Err(denial);
         }
 
+        let amounts = Resources::of(msg);
         match (sender, receiver) {
             (Party::Peer(sender), Party::Bus(_)) => {
                 // The call counts for the user of the sender while it waits for the bus. If the bus
                 // has to make room for it, it writes to the sender too.
                 self.outbox.add(sender.client());
-                let data = msg.data();
-                let amounts = Resources::message(data.len(), data.fds().len());
                 let user = sender.user();
                 let charge = user
                     .charge(user, amounts)
@@ -384,7 +384,9 @@ impl<'r> Router<'r> {
             }
             // The bus doesn't call itself.
             (Party::Bus(_), Party::Bus(_)) => (),
-            (Party::Bus(_), Party::Peer(receiver)) => self.queue_own(receiver.client(), msg),
+            (Party::Bus(_), Party::Peer(receiver)) => {
+                self.queue_own(receiver.client(), msg, amounts)
+            }
             (Party::Peer(sender), Party::Peer(receiver)) => {
                 // The record of a call counts for the user of the receiver. If the bus has to make
                 // room for it, it writes to the receiver too.
@@ -393,7 +395,10 @@ impl<'r> Router<'r> {
                 let call = expects_reply(msg)
                     .then(|| self.pending_calls.add(sender, receiver, serial))
                     .transpose()?;
-                if let Err(refusal) = self.outbox.queue(receiver.client(), msg, sender.user()) {
+                let queued = self
+                    .outbox
+                    .queue(receiver.client(), msg, amounts, sender.user());
+                if let Err(refusal) = queued {
                     // The callee doesn't get the call, so the call doesn't wait.
                     if let Some(call) = call {
                         self.pending_calls.remove(&call);
@@ -434,7 +439,7 @@ impl<'r> Router<'r> {
             return;
         }
 
-        self.queue_own(caller.client(), msg);
+        self.queue_own(caller.client(), msg, Resources::of(msg));
     }
 
     /// Queue `msg` for each monitor that watches it, but for the client numbered `except`, if there
@@ -448,6 +453,7 @@ impl<'r> Router<'r> {
             self.monitors.len(),
             msg
         );
+        let amounts = Resources::of(msg);
         for (name, monitor) in self.monitors {
             let client = monitor.client();
             if except == Some(client.id()) {
@@ -458,11 +464,12 @@ impl<'r> Router<'r> {
                 continue;
             }
 
-            self.queue_own(client, msg);
+            self.queue_own(client, msg, amounts);
         }
     }
 
-    /// Queue `msg` for `client`, on behalf of the client's own user.
+    /// Queue `msg`, which takes `amounts` to keep, for `client`, on behalf of the client's own
+    /// user.
     ///
     /// The bus sends a client this way what the client asked for, such as the replies to its calls
     /// and the signals that it subscribed to. A client that can't take the file descriptors of
@@ -475,11 +482,12 @@ impl<'r> Router<'r> {
     /// to all of them, and tries again. It does this only once for a message and a user. A signal
     /// can go to hundreds of clients of the same user, and the bus would write to all of them for
     /// each. That would hold the others up.
-    fn queue_own(&mut self, client: &Client, msg: &Message) {
+    fn queue_own(&mut self, client: &Client, msg: &Message, amounts: Resources) {
         let user = client.user();
         // This ends once `client` itself is disconnected, at the latest. The bus queues nothing for
         // it then.
-        while let Err(connection::Refusal::QuotaExceeded(_)) = self.outbox.queue(client, msg, user)
+        while let Err(connection::Refusal::QuotaExceeded(_)) =
+            self.outbox.queue(client, msg, amounts, user)
         {
             if self.flushed_for.insert(user.uid()) {
                 for connection in self.connections_of(user) {
@@ -488,7 +496,7 @@ impl<'r> Router<'r> {
 
                 continue;
             }
-            for (connection, queued) in self.to_disconnect(client, msg) {
+            for (connection, queued) in self.to_disconnect(client, amounts) {
                 warn!(
                     "Disconnecting `{}`, as the messages for it take up {} bytes and {} file \
                      descriptors, and the bus keeps as much for the user {} as it may",
@@ -502,16 +510,18 @@ impl<'r> Router<'r> {
         }
     }
 
-    /// The connections to close because the bus has no room for `msg` to `client`. Each comes with
-    /// what the messages for its client take up.
+    /// The connections to close because the bus has no room for a message to `client` that takes
+    /// `amounts` to keep. Each comes with what the messages for its client take up.
     ///
     /// This counts all that is queued for a client, whichever user it is kept on behalf of. All of
     /// it goes along with the client. On Linux, this doesn't count the file descriptors that are on
     /// their way to a client, because the bus can't take those back: see [`Connection::queued`].
-    fn to_disconnect(&self, client: &Client, msg: &Message) -> Vec<(Rc<Connection>, Resources)> {
+    fn to_disconnect(
+        &self,
+        client: &Client,
+        amounts: Resources,
+    ) -> Vec<(Rc<Connection>, Resources)> {
         let user = client.user();
-        let data = msg.data();
-        let amounts = Resources::message(data.len(), data.fds().len());
         let recipient = client.connection();
         let mut with_msg = recipient.queued();
         with_msg += amounts;
@@ -819,9 +829,7 @@ mod tests {
                 // If the bus may keep nothing, it is short of all that it keeps, and of what the
                 // last message takes.
                 peers.users().set_max(Resources::NONE);
-                let data = last.data();
-                let amounts = Resources::message(data.len(), data.fds().len());
-                let mut max = connections[0].user().shortage(amounts);
+                let mut max = connections[0].user().shortage(Resources::of(&last));
                 max -= shortage;
                 peers.users().set_max(max);
 
@@ -867,7 +875,7 @@ mod tests {
             .unwrap();
         let mut room = Connection::RESOURCES;
         room += Connection::RESOURCES;
-        room += Resources::message(msg.data().len(), 0);
+        room += Resources::of(&msg);
         let max = Resources {
             num_bytes: room.num_bytes,
             ..Resources::MAX_PER_USER

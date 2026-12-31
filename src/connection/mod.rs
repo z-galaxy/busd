@@ -228,15 +228,15 @@ impl Connection {
     /// The caller has to [`flush`](Self::flush) the connection once it is done queueing messages.
     ///
     /// The bus keeps the message for the client's user, on behalf of the user `sender`, until it is
-    /// written. On Linux, its file descriptors count until the client has read them. This drops the
-    /// message if the bus is disconnecting the client.
+    /// written. That takes `amounts`. On Linux, its file descriptors count until the client has
+    /// read them. This drops the message if the bus is disconnecting the client.
     ///
     /// # Errors
     ///
     /// Fails if the message has file descriptors that the client can't take, or if the user
     /// `sender` has as much of what the bus may keep for the client's user as it may.
-    pub fn queue(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
-        self.queue_chunk(Chunk::Message(msg.clone()), sender)
+    pub fn queue(&self, msg: &Message, amounts: Resources, sender: &User) -> Result<(), Refusal> {
+        self.queue_chunk(Chunk::Message(msg.clone()), amounts, sender)
     }
 
     /// Queue `msg` for the client, which gets it as a monitor. Otherwise, this does the same as
@@ -245,8 +245,13 @@ impl Connection {
     /// # Errors
     ///
     /// Same as [`queue`](Self::queue).
-    pub fn queue_monitored(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
-        self.queue_chunk(Chunk::Monitored(msg.clone()), sender)
+    pub fn queue_monitored(
+        &self,
+        msg: &Message,
+        amounts: Resources,
+        sender: &User,
+    ) -> Result<(), Refusal> {
+        self.queue_chunk(Chunk::Monitored(msg.clone()), amounts, sender)
     }
 
     /// Note that the bus is to flush the connection, and return whether this is new.
@@ -400,14 +405,16 @@ impl Connection {
         self.charge.user()
     }
 
-    /// Queue `chunk` for the client, on behalf of the user `sender`: see [`Connection::queue`].
-    fn queue_chunk(&self, chunk: Chunk, sender: &User) -> Result<(), Refusal> {
+    /// Queue `chunk`, which takes `amounts` to keep, for the client, on behalf of the user
+    /// `sender`: see [`Connection::queue`].
+    fn queue_chunk(&self, chunk: Chunk, amounts: Resources, sender: &User) -> Result<(), Refusal> {
+        debug_assert_eq!(amounts, chunk.resources(), "the amounts of another message");
         if !self.takes(&chunk) {
             return Err(Refusal::UnexpectedFds);
         }
         // To make room for the message, this may write to the client. If that fails, the bus
         // disconnects the client. So the look at the queue comes after this.
-        let charge = self.user().charge(sender, chunk.resources());
+        let charge = self.user().charge(sender, amounts);
         let mut outgoing = self.outgoing();
         if outgoing.disconnecting {
             return Ok(());

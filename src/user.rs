@@ -6,7 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use zbus::fdo;
+use zbus::{fdo, Message};
 
 use crate::warn;
 
@@ -324,6 +324,13 @@ impl Resources {
             num_fds,
             ..Self::NONE
         }
+    }
+
+    /// What it takes to keep `msg`.
+    pub(crate) fn of(msg: &Message) -> Self {
+        let data = msg.data();
+
+        Self::message(data.len(), data.fds().len())
     }
 
     /// What it takes to keep a message of `num_bytes`, or the rest of one, with `num_fds`.

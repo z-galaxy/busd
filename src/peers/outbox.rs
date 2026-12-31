@@ -6,7 +6,7 @@ use crate::{
     capacity,
     connection::{Connection, Refusal},
     peer::Client,
-    user::User,
+    user::{Resources, User},
 };
 
 /// The connections of the recipients of a batch, for the bus to write to.
@@ -28,7 +28,7 @@ use crate::{
 pub(super) struct Outbox(RefCell<Vec<Rc<Connection>>>);
 
 impl Outbox {
-    /// Queue `msg` for `client`, on behalf of the user `sender`.
+    /// Queue `msg`, which takes `amounts` to keep, for `client`, on behalf of the user `sender`.
     ///
     /// # Errors
     ///
@@ -37,10 +37,11 @@ impl Outbox {
         &self,
         client: &Client,
         msg: &Message,
+        amounts: Resources,
         sender: &User,
     ) -> Result<(), Refusal> {
         self.add(client);
-        client.queue(msg, sender)?;
+        client.queue(msg, amounts, sender)?;
         // If the bus had to make room for `msg`, it emptied the outbox.
         self.add(client);
 
@@ -82,10 +83,7 @@ mod tests {
     use zruntime::unblock;
 
     use super::*;
-    use crate::{
-        testing::{path_of, with_max_per_user, RawClient},
-        user::Resources,
-    };
+    use crate::testing::{path_of, with_max_per_user, RawClient};
 
     /// Before the bus refuses to keep a message, it writes what is left for the recipient from
     /// before. The client may have read since the bus last wrote to it, and the task that writes
@@ -143,8 +141,9 @@ mod tests {
     where
         F: FnOnce(&dyn Fn(), &Client, &RawClient) -> Result<()>,
     {
+        let amounts = Resources::of(msg);
         let mut max = Connection::RESOURCES;
-        max += Resources::message(msg.data().len(), msg.data().fds().len());
+        max += amounts;
 
         crate::testing::block_on(with_max_per_user(max, |bus| async move {
             let path = path_of(bus.address());
@@ -153,7 +152,9 @@ mod tests {
             let recipient = routing.peers[&name].client();
             let outbox = &bus.peers().inner.outbox;
             let send = || {
-                outbox.queue(recipient, msg, recipient.user()).unwrap();
+                outbox
+                    .queue(recipient, msg, amounts, recipient.user())
+                    .unwrap();
                 outbox.flush();
             };
 
