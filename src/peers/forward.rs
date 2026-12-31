@@ -62,7 +62,7 @@ impl Peers {
     ///   as objects, one of which the bus keeps for each call that waits.
     /// - The call has file descriptors, and the callee didn't negotiate passing them. The caller
     ///   would wait for a reply that can't come otherwise.
-    /// - No peer has the name that the call goes to.
+    /// - No peer has the name that the call goes to, or that peer has yet to call `Hello`.
     ///
     /// Whenever the bus refuses a call, it queues the error for the caller before it takes the next
     /// message out of `msgs`.
@@ -329,12 +329,16 @@ impl<'r> Router<'r> {
         let receiver = match self.party(destination) {
             // The bus takes calls alone.
             Some(Party::Bus(_)) if msg.message_type() == Type::Signal => return Ok(()),
-            Some(receiver) => receiver,
+            Some(receiver @ Party::Bus(_)) => receiver,
+            // The first message that a peer gets should be the reply to its `Hello`. So until the
+            // peer calls that, calls and directed signals to it go nowhere, as if nobody had its
+            // name. Broadcasts still reach the peer if it adds a match rule before its `Hello`.
+            Some(receiver @ Party::Peer(peer)) if peer.greeted() => receiver,
             // The bus starts no services, so no service can be started for any name.
-            None if msg.primary_header().flags().contains(Flags::NO_AUTO_START) => {
+            _ if msg.primary_header().flags().contains(Flags::NO_AUTO_START) => {
                 return Err(Rejection::NameHasNoOwner)
             }
-            None => return Err(Rejection::ServiceUnknown),
+            _ => return Err(Rejection::ServiceUnknown),
         };
         // The policy has its say on a call before the call waits for its reply.
         let facts = || policy::Facts::new(msg, header);

@@ -286,6 +286,62 @@ fn order_of_the_replies_and_the_signals_of_names() {
     }));
 }
 
+/// Calls and directed signals to a client go nowhere until the client calls `Hello`, as if nobody
+/// had its name. dbus-broker does the same. So the reply to `Hello` comes before them.
+#[test]
+#[timeout(30000)]
+fn calls_and_directed_signals_before_hello() {
+    crate::testing::block_on(with_bus(|address| async move {
+        let other = connect(&address).await?;
+        // A connection that says `Hello` itself. The bus numbers its clients in the order that they
+        // connect.
+        let conn = connection::Builder::address(address.as_str())
+            .p2p()
+            .build()
+            .await?;
+        let mut messages = MessageStream::from(&conn);
+        let (_, number) = other.unique_name().unwrap().rsplit_once('.').unwrap();
+        let name = format!(":busd.{}", number.parse::<usize>()? + 1);
+
+        let signal = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+            .destination(name.as_str())
+            .build(&())?;
+        let call = Message::method_call("/org/busd/Test", "Call")
+            .destination(name.as_str())
+            .build(&())?;
+        other.send(&signal).await?;
+        let error = answer(&other, &call).await;
+        ensure!(
+            error_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+            "{call:?} got {error:?}"
+        );
+        let hello = call_bus("Hello", &())?;
+        conn.send(&hello).await?;
+        let reply = messages.next().await.context("the stream ended")??;
+        ensure!(
+            reply.header().reply_serial() == Some(hello.primary_header().serial_num()),
+            "the bus sent {reply:?} first"
+        );
+        ensure!(
+            reply.body().deserialize::<String>()? == name,
+            "the client is not `{name}`: {reply:?}"
+        );
+
+        // The signal reaches the client now.
+        other.send(&signal).await?;
+        loop {
+            let msg = messages.next().await.context("the stream ended")??;
+            if msg
+                .header()
+                .member()
+                .is_some_and(|member| *member == "Sent")
+            {
+                return Ok(());
+            }
+        }
+    }));
+}
+
 /// A reload of the configuration holds back the calls to the bus that come after it, since the bus
 /// answers its calls one at a time. While the bus reads the configuration on a separate thread, a
 /// call of another client waits, and the bus answers it once the reload is done.
