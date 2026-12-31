@@ -548,25 +548,38 @@ fn partly_read_messages_count_in_the_next_instance() {
 #[timeout(30000)]
 fn long_messages_that_the_bus_did_not_get_to_count_in_the_next_instance() {
     crate::testing::block_on(async {
-        let (bus, client) = pair();
-        let (mut reader, connection) = halves(bus);
-        let (msg, long) = (signal(10, 1), signal(10_000, 2));
-        let mut bytes = msg.data().to_vec();
-        bytes.extend_from_slice(&long.data()[..500]);
-        send_raw(&client, &bytes, &[]);
-        assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+        for lacking in [0, 1] {
+            let (bus, client) = pair();
+            let (mut reader, connection) = halves(bus);
+            let (short, long) = (signal(600, 1), signal(10_000, 2));
+            // The second read brings the rest of the short messages, and more of the long one than
+            // the next instance reads at a time at first.
+            let msgs = [short.clone(), short.clone()];
+            let (start, rest) = long.data().bytes().split_at(5_000);
+            send_raw(&client, &[&concat(&msgs), start].concat(), &[]);
+            for msg in &msgs {
+                assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+            }
 
-        let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
-        assert_eq!(handover.unread.bytes, long.data()[..500]);
-        let max = Resources {
-            num_bytes: Connection::RESOURCES.num_bytes + long.data().len() - 1,
-            ..Resources::MAX_PER_USER
-        };
-        let user = Users::new(max).user(uid());
-        let (mut reader, _connection) = Connection::taken_over(handover, name(), &user).unwrap();
+            let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
+            assert_eq!(handover.unread.bytes, start);
+            let max = Resources {
+                num_bytes: Connection::RESOURCES.num_bytes + long.data().len() - lacking,
+                ..Resources::MAX_PER_USER
+            };
+            let user = Users::new(max).user(uid());
+            let (mut reader, _connection) =
+                Connection::taken_over(handover, name(), &user).unwrap();
 
-        let error = reader.next().await.unwrap().unwrap_err();
-        assert!(is_io_error(&error, io::ErrorKind::QuotaExceeded), "{error}");
+            send_raw(&client, rest, &[]);
+            let next = reader.next().await.unwrap();
+            if lacking == 0 {
+                assert_eq!(next.unwrap().data().bytes(), long.data().bytes());
+            } else {
+                let error = next.unwrap_err();
+                assert!(is_io_error(&error, io::ErrorKind::QuotaExceeded), "{error}");
+            }
+        }
     });
 }
 

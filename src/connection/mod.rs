@@ -91,6 +91,8 @@ impl Connection {
     /// What the bus keeps for each connection, whatever its client does: its file descriptors, and
     /// about as much memory as this.
     ///
+    /// Most of the memory is the buffer of the [`Reader`].
+    ///
     /// The file descriptors are the socket and, on Linux, one that refers to the client's process
     /// ([`ConnectionCredentials::process_fd`]). Linux before 6.5 gives the bus none of the latter,
     /// but it counts there too.
@@ -100,7 +102,7 @@ impl Connection {
     ///
     /// [`ConnectionCredentials::process_fd`]: zbus::fdo::ConnectionCredentials::process_fd
     pub const RESOURCES: Resources = Resources {
-        num_bytes: 8 * 1024,
+        num_bytes: read::LARGE_BUFFER_SIZE + 4 * 1024,
         num_fds: if cfg!(target_os = "linux") { 2 } else { 1 },
         num_objects: 1,
         ..Resources::NONE

@@ -87,31 +87,65 @@ fn message_across_reads() {
 #[test]
 #[timeout(30000)]
 fn messages_longer_than_the_buffer() {
+    let lens: [&[usize]; 2] = [
+        &[10, 10_000, 10, 100_000, 5_000],
+        // On Linux, the second read brings two of the long messages whole, and more than 4 KiB of
+        // the last one.
+        &[600, 600, 5_000, 600, 5_000, 5_000],
+    ];
     crate::testing::block_on(async {
-        let (bus, client) = pair();
-        let mut reader = reader_of(bus);
-        let msgs = [
-            signal(10, 1),
-            signal(10_000, 2),
-            signal(10, 3),
-            signal(100_000, 4),
-            signal(5_000, 5),
-        ];
-        let bytes = concat(&msgs);
+        for lens in lens {
+            let (bus, client) = pair();
+            let mut reader = reader_of(bus);
+            let msgs: Vec<_> = (1..).zip(lens).map(|(n, &len)| signal(len, n)).collect();
+            let bytes = concat(&msgs);
 
-        let reading = async {
-            let mut read = Vec::new();
-            for _ in &msgs {
-                read.push(next(&mut reader).await);
+            let reading = async {
+                let mut read = Vec::new();
+                for _ in &msgs {
+                    read.push(next(&mut reader).await);
+                }
+
+                read
+            };
+            let ((), read) = join(write_all(&client, &bytes, &[]), reading).await;
+            for (read, msg) in read.iter().zip(&msgs) {
+                assert_eq!(read.data().bytes(), msg.data().bytes());
             }
-
-            read
-        };
-        let ((), read) = join(write_all(&client, &bytes, &[]), reading).await;
-        for (read, msg) in read.iter().zip(&msgs) {
-            assert_eq!(read.data().bytes(), msg.data().bytes());
         }
     });
+}
+
+/// A read fills the buffer up to 4 KiB after a message longer than that, and up to 16 KiB after a
+/// shorter one.
+///
+/// This needs Linux, as a socket holds less than that on macOS.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn reads_after_long_and_short_messages() {
+    let (long, short) = (signal(5_000, 1), signal(1_000, 2));
+    let len = short.data().len();
+    // The read after the long message brings this many short messages whole. The next short message
+    // takes another read.
+    let num_whole = read::BUFFER_SIZE / len;
+    for (num_short, size) in [
+        (1, read::BUFFER_SIZE),
+        (num_whole + 1, read::LARGE_BUFFER_SIZE),
+    ] {
+        crate::testing::block_on(async {
+            let (bus, client) = pair();
+            let mut reader = reader_of(bus);
+            send_raw(&client, long.data(), &[]);
+            send_raw(&client, &concat(&vec![short.clone(); 30]), &[]);
+
+            for _ in 0..1 + num_short {
+                next(&mut reader).await;
+            }
+            // The last of these messages took a read, which filled the buffer from its start on.
+            assert_eq!(reader.into_unread().bytes.len(), size - len);
+        });
+    }
 }
 
 /// The reader of a peer adds a sender field to each message without one, however long the message
@@ -693,11 +727,18 @@ fn long_messages_count_for_their_user() {
         let (bus, client) = pair();
         let mut reader = Reader::new(bus, user.clone()).with_sender(name());
 
-        for _ in 0..2 {
-            send_raw(&client, &bytes[..5_000], &[]);
-            assert!(poll_once(&mut reader).await.is_pending());
-            assert!(user.charge(&user, Resources::bytes(1)).is_err());
-            send_raw(&client, &bytes[5_000..], &[]);
+        for after_short in [false, true] {
+            if after_short {
+                // The buffer then has room for the whole message.
+                send_raw(&client, signal(10, 2).data(), &[]);
+                next(&mut reader).await;
+            }
+            for piece in [&bytes[..5_000], &bytes[5_000..6_000]] {
+                send_raw(&client, piece, &[]);
+                assert!(poll_once(&mut reader).await.is_pending());
+                assert!(user.charge(&user, Resources::bytes(1)).is_err());
+            }
+            send_raw(&client, &bytes[6_000..], &[]);
             assert_eq!(next(&mut reader).await.data().bytes(), with_sender);
             assert!(user.charge(&user, Resources::bytes(1)).is_ok());
         }
