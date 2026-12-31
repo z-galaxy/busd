@@ -22,7 +22,8 @@ use crate::warn;
 /// - each match rule of the client, to the same user: see [`MatchRules`];
 /// - each name that the client owns or queues for, to the same user: see [`NameOwner`];
 /// - each call that waits for its reply, to the user of the callee, on behalf of that of the
-///   caller.
+///   caller;
+/// - each call to the bus itself that the bus has yet to take up, to the user of the caller.
 ///
 /// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
 /// [`Reader`]: crate::connection::Reader

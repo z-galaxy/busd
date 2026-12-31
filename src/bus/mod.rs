@@ -93,7 +93,8 @@ impl Bus {
     /// disconnects one or more clients of the same user: see `Peers::forward`. It answers a call
     /// to a connection of a user beyond the maximum with a `LimitsExceeded` error. The calls of
     /// other users only get a share of the maximum: see [`User::charge`]. The same error answers a
-    /// client that asks for match rules or names beyond the maximum.
+    /// client that asks for match rules or names beyond the maximum, and the calls to the bus
+    /// itself of the clients of a user beyond the maximum.
     ///
     /// The maximum is [`Resources::MAX_PER_USER`] unless set otherwise, or given to
     /// `Bus::take_over`, and applies to every user at once.

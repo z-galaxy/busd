@@ -67,8 +67,8 @@ impl Peers {
             let Batch {
                 violation, ended, ..
             } = batch;
-            if let Some(call) = to_bus {
-                self.inner.itself.calls.answer(call).await;
+            if let Some((call, charge)) = to_bus {
+                self.inner.itself.calls.answer(call, charge).await;
                 // The other clients had their turns meanwhile.
                 turn = self.inner.turns.start();
             }

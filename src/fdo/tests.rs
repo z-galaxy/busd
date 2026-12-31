@@ -12,7 +12,10 @@ use crate::{
     bus::Bus,
     config::Config,
     runtime,
-    testing::{call_bus, connect, unix_address, with, with_bus},
+    testing::{
+        call_bus, connect, path_of, unix_address, with, with_bus, with_max_per_user, RawClient,
+    },
+    user::Resources,
 };
 
 /// The introspection of each object of the bus lists the interfaces that the bus serves on it, and
@@ -437,6 +440,116 @@ fn call_and_then_a_message_that_builds_on_it() {
     });
 }
 
+/// A call that waits for the bus counts for the user of its caller. The bus refuses the calls of
+/// the user's other clients beyond the maximum, even while it is at another call. It takes calls of
+/// the user again once it took up those that waited.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn waiting_calls_beyond_the_maximum() {
+    // The bus takes this call up, and none of the calls after it until the gate opens.
+    let gated = call_to(hook::GATED_PATH, hook::GATED_INTERFACE, "Pass")
+        .build(&0u32)
+        .unwrap();
+    let [waiting, refused, last] = [(); 3].map(|_| long_ping());
+    let room = Resources::message(waiting.data().len(), 0);
+    // The room for three connections and a call.
+    let mut max = room;
+    for _ in 0..3 {
+        max += crate::connection::Connection::RESOURCES;
+    }
+    // The room for an error, but not for another call.
+    max += Resources::message(1000, 0);
+
+    crate::testing::block_on(with_max_per_user(max, |bus| async move {
+        let [first, second, third] = [
+            bus.connect().await?,
+            bus.connect().await?,
+            bus.connect().await?,
+        ];
+        let mut messages = MessageStream::from(&second);
+        let name = second.unique_name().unwrap();
+        let user = bus.peers().routing().peer(name.as_str())?.user().clone();
+        let gate = &bus.peers().hook().gate;
+        first.send(&gated).await?;
+        gate.reached().await;
+
+        second.send(&waiting).await?;
+        while user.shortage(room) == Resources::default() {
+            zruntime::yield_now().await;
+        }
+        let error = answer(&third, &refused).await;
+        ensure!(
+            error_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.LimitsExceeded"),
+            "{refused:?} got {error:?}"
+        );
+        gate.open();
+        let reply = next_reply(&mut messages, &waiting).await?;
+        ensure!(error_name(&reply).is_none(), "{waiting:?} got {reply:?}");
+        let reply = answer(&third, &last).await;
+        ensure!(error_name(&reply).is_none(), "{last:?} got {reply:?}");
+
+        Ok(())
+    }));
+}
+
+/// If the bus refuses a call for want of room, the error still has the room that is left. The bus
+/// sends it before the caller's next call takes that room.
+#[test]
+#[timeout(30000)]
+fn refused_call_and_then_one_that_fits() {
+    const ROOM: usize = 2048;
+    // The first call doesn't fit in the room. The second one does, but it leaves no room for an
+    // error.
+    let calls = [ROOM, 1200].map(ping);
+    let mut max = crate::connection::Connection::RESOURCES;
+    max.num_bytes += ROOM;
+
+    crate::testing::block_on(with_max_per_user(max, |bus| async move {
+        let path = path_of(bus.address());
+        let (refused, answered) = unblock(move || {
+            let (client, _) = RawClient::connect(&path)?;
+            // The `NameAcquired` signal of its unique name.
+            client.read_message()?;
+            // The client sends both calls in one write, so the bus gets them at once.
+            let calls = calls.each_ref().map(|call| call.data().bytes());
+            client.send_with_fds(&calls.concat(), &[])?;
+            let next = || Message::from_parts(client.read_message()?, &mut vec![]);
+
+            anyhow::Ok((next()?, next()?))
+        })
+        .await?;
+        ensure!(
+            error_name(&refused).as_deref() == Some("org.freedesktop.DBus.Error.LimitsExceeded"),
+            "the first call got {refused:?}"
+        );
+        ensure!(
+            error_name(&answered).is_none(),
+            "the second call got {answered:?}"
+        );
+
+        Ok(())
+    }));
+}
+
+/// The answer to a call to the bus has the room that the call took up while it waited.
+#[test]
+#[timeout(30000)]
+fn answer_in_the_room_of_its_call() {
+    let call = long_ping();
+    let mut max = crate::connection::Connection::RESOURCES;
+    // The bus adds the sender to the call.
+    max += Resources::message(call.data().len() + 100, 0);
+
+    crate::testing::block_on(with_max_per_user(max, |bus| async move {
+        let caller = bus.connect().await?;
+        let reply = answer(&caller, &call).await;
+        ensure!(error_name(&reply).is_none(), "{call:?} got {reply:?}");
+
+        Ok(())
+    }));
+}
+
 /// A call that expects no reply gets none, even when the bus has an error for it. The bus still
 /// does what the call asks for, and sends the signals that the call makes it send.
 #[test]
@@ -597,6 +710,20 @@ where
     B: Serialize + DynamicType,
 {
     answer(conn, &call_to(path, interface, member).build(body).unwrap()).await
+}
+
+/// A call of `Ping` with a long argument.
+///
+/// The message is no longer than 4 KiB, so the bus doesn't count it while it reads it.
+fn long_ping() -> Message {
+    ping(3000)
+}
+
+/// A call of `Ping` with an argument of `len` bytes, which the bus doesn't look at.
+fn ping(len: usize) -> Message {
+    let argument = "a".repeat(len);
+
+    call_to(PATH, PEER, "Ping").build(&argument).unwrap()
 }
 
 /// The builder of a call to the bus of `member` of `interface` on `path`.

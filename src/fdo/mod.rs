@@ -7,9 +7,10 @@
 //! before it takes the client's next message. So the bus handles the messages of a client in the
 //! order that the client sent them. A client that adds a match rule and then calls a service, for
 //! example, gets the signals that its call causes. While [`QUEUED`] calls wait in the queue, a
-//! client that calls the bus waits for room there first. The bus's replies, errors and signals go
-//! through forwarding, as a client's messages do, so that the policy has its say on them and the
-//! monitors see them.
+//! client that calls the bus waits for room there first. A call counts for the user of the client
+//! while it waits, in the queue or for room there. The bus's replies, errors and signals go through
+//! forwarding, as a client's messages do, so that the policy has its say on them and the monitors
+//! see them.
 //!
 //! So a method must never wait for the task of a client. Such a task can itself wait for the bus to
 //! answer a call, and then the bus would wait for ever. `every_call_to_the_bus_among_calls` of the
@@ -38,6 +39,7 @@ use zruntime::{mpmc, spawn_local};
 use crate::{
     debug,
     peers::{Peers, WeakPeers},
+    user::Charge,
     warn,
 };
 
@@ -97,12 +99,14 @@ impl Calls {
     /// Have the bus answer `msg`, a method call. This waits until the bus has sent the reply and
     /// the signals that follow the reply.
     ///
-    /// The call goes into the queue once there is room for it.
-    pub(crate) async fn answer(&self, msg: Message) {
+    /// The call goes into the queue once there is room for it. It comes with `charge`, its charge
+    /// to the user of its caller.
+    pub(crate) async fn answer(&self, msg: Message, charge: Charge) {
         let (answered, answer) = mpmc::bounded(NonZeroUsize::MIN);
         let call = Call {
             msg,
-            _answered: answered,
+            _charge: charge,
+            answered,
         };
         if let Err(mpmc::SendError(call)) = self.queue.send(call).await {
             debug!("Dropping {:?}, as the bus takes no more calls", call.msg);
@@ -130,9 +134,22 @@ impl Calls {
 #[derive(Debug)]
 pub(crate) struct Call {
     msg: Message,
+    /// What the call takes up, charged to the user of its caller.
+    _charge: Charge,
     /// The channel that closes once the bus lets go of the call. The task of the caller waits for
     /// that. Nothing goes through the channel.
-    _answered: mpmc::Sender<()>,
+    answered: mpmc::Sender<()>,
+}
+
+impl Call {
+    /// The message of the call, for the bus to answer it, and the channel to let go of once the bus
+    /// has.
+    ///
+    /// The call no longer counts for the user of its caller. So its answer has the room that the
+    /// call took up.
+    fn take_up(self) -> (Message, mpmc::Sender<()>) {
+        (self.msg, self.answered)
+    }
 }
 
 /// The task that answers the calls to the bus, one at a time, in the order that they come out of
@@ -164,7 +181,7 @@ impl Driver {
     ///
     /// The task of the caller goes on once the bus has sent them.
     async fn answer(&mut self, peers: &Peers, call: Call) {
-        let Call { msg, _answered } = call;
+        let (msg, _answered) = call.take_up();
         let Some(msgs) = self.messages(peers, &msg).await else {
             return;
         };

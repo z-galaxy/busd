@@ -26,7 +26,7 @@ use crate::{
     peer::{Client, Monitor, Peer, BUS_ID},
     policy::{self, PeerPolicy},
     trace,
-    user::{QuotaExceeded, Resources, User},
+    user::{Charge, QuotaExceeded, Resources, User},
     warn,
 };
 
@@ -36,8 +36,8 @@ impl Peers {
     ///
     /// The bus takes each message out of `msgs` only once it has queued the one before. So `msgs`
     /// can end the batch early if its messages take the bus long. A call to the bus itself ends the
-    /// batch too, unless the bus refuses it. This returns that call. The bus has to answer it
-    /// before it takes the peer's next message.
+    /// batch too, unless the bus refuses it. This returns that call, with its charge to the user of
+    /// the peer. The bus has to answer the call before it takes the peer's next message.
     ///
     /// The bus queues each message for each of its recipients, and then writes to them. It waits
     /// for none of them to read: see [`Connection`].
@@ -64,13 +64,15 @@ impl Peers {
     ///   would wait for a reply that can't come otherwise.
     /// - No peer has the name that the call goes to, or that peer has yet to call `Hello`.
     ///
+    /// A call to the bus itself counts for the user of `sender` until the bus takes it up. The bus
+    /// refuses it with an error if it may keep no more for that user. As in dbus-broker, the bus
+    /// doesn't record it as a call that waits for a reply.
+    ///
     /// Whenever the bus refuses a call, it queues the error for the caller before it takes the next
     /// message out of `msgs`.
     ///
     /// A reply or an error from `sender` goes on to its destination only if it answers one of the
-    /// calls that wait on `sender`. As in dbus-broker, the bus doesn't record the calls to the bus
-    /// itself: it answers them itself, so it refuses none of them, and its own replies go on
-    /// whatever they answer.
+    /// calls that wait on `sender`. The bus's own replies go on whatever they answer.
     ///
     /// The policy of the bus has its say on each method call and signal, for each peer that would
     /// get it, and for the bus itself, which may send and receive everything: first the part of the
@@ -88,7 +90,7 @@ impl Peers {
     ///
     /// [`Connection`]: crate::connection::Connection
     /// [`User::charge`]: crate::user::User::charge
-    pub(super) fn forward<M>(&self, sender: &Served, msgs: M) -> Option<Message>
+    pub(super) fn forward<M>(&self, sender: &Served, msgs: M) -> Option<(Message, Charge)>
     where
         M: IntoIterator,
         M::Item: Borrow<Message>,
@@ -119,7 +121,8 @@ enum Rejection {
     /// A call of the same caller with the same serial waits on the callee already.
     SerialPending,
     /// The user of the caller already has as much of a resource of the user of the callee as it
-    /// may: see [`User::charge`].
+    /// may: see [`User::charge`]. For a call to the bus itself, the bus already keeps as much for
+    /// the user of the caller as it may.
     ///
     /// [`User::charge`]: crate::user::User::charge
     QuotaExceeded(QuotaExceeded),
@@ -202,8 +205,9 @@ struct Router<'r> {
     /// The uids of the users that the bus made room for already, for the message at hand, by
     /// writing to all clients of each: see [`Router::queue_own`].
     flushed_for: BTreeSet<u32>,
-    /// The call to the bus itself that ended the batch, if there was one.
-    to_bus: Option<Message>,
+    /// The call to the bus itself that ended the batch, if there was one, with its charge to the
+    /// user of the sender.
+    to_bus: Option<(Message, Charge)>,
 }
 
 impl<'r> Router<'r> {
@@ -347,7 +351,20 @@ impl<'r> Router<'r> {
         }
 
         match (sender, receiver) {
-            (_, Party::Bus(_)) => self.to_bus = Some(msg.clone()),
+            (Party::Peer(sender), Party::Bus(_)) => {
+                // The call counts for the user of the sender while it waits for the bus. If the bus
+                // has to make room for it, it writes to the sender too.
+                self.outbox.add(sender.client());
+                let data = msg.data();
+                let amounts = Resources::message(data.len(), data.fds().len());
+                let user = sender.user();
+                let charge = user
+                    .charge(user, amounts)
+                    .map_err(Rejection::QuotaExceeded)?;
+                self.to_bus = Some((msg.clone(), charge));
+            }
+            // The bus doesn't call itself.
+            (Party::Bus(_), Party::Bus(_)) => (),
             (Party::Bus(_), Party::Peer(receiver)) => self.queue_own(receiver.client(), msg),
             (Party::Peer(sender), Party::Peer(receiver)) => {
                 // The record of a call counts for the user of the receiver. If the bus has to make
@@ -617,7 +634,7 @@ mod tests {
     use super::*;
     use crate::{
         connection::Connection,
-        testing::{path_of, with_max_per_user, RawClient},
+        testing::{call_bus, path_of, with_max_per_user, RawClient},
         user::Resources,
     };
 
@@ -634,6 +651,20 @@ mod tests {
             // The client calls itself.
             peers.forward(served, slice::from_ref(&call));
             assert!(client.read_available()?.ends_with(call.data()));
+
+            Ok(())
+        });
+    }
+
+    /// The same goes for a call to the bus itself, which counts for the user of the caller: before
+    /// the bus refuses it, it writes what is left for the caller from before.
+    #[test]
+    #[timeout(30000)]
+    fn call_to_the_bus_of_a_client_that_just_read() {
+        let call = call_bus("GetId", &()).unwrap();
+
+        with_client_that_just_read(|peers, (_, served), _| {
+            assert!(peers.forward(served, slice::from_ref(&call)).is_some());
 
             Ok(())
         });
