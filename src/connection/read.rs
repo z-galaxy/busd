@@ -34,13 +34,16 @@ use crate::{
 /// The reader of a client's messages.
 ///
 /// It yields the messages that the client sends, in order, as the bus takes them. It reads only
-/// when the bus takes messages, and only once no whole message is left in its buffer. The buffer
-/// holds up to 4 KiB. The reader takes each whole message out of it without reading again. What the
-/// client sent and the bus didn't read waits in the socket.
+/// when the bus takes messages, and only once no whole message is left in its buffer. The reader
+/// takes each whole message out of the buffer without reading again. What the client sent and the
+/// bus didn't read waits in the socket.
 ///
-/// A message longer than 4 KiB gets its own allocation, and the rest of the message is read
-/// straight into it. The allocation has room for the whole message from the start. But it takes up
-/// physical memory only as the message comes in.
+/// The buffer holds up to 4 KiB at first, and after each message longer than that. After each
+/// shorter message, it holds up to 16 KiB. So one read can bring many short messages.
+///
+/// If a message longer than 4 KiB isn't whole yet, it gets its own allocation, and the rest of the
+/// message is read straight into that. The allocation has room for the whole message from the
+/// start. But it takes up physical memory only as the message comes in.
 ///
 /// # Clients that write as fast as the bus reads
 ///
@@ -56,7 +59,8 @@ use crate::{
 /// Like dbus-broker, the reader charges the client's user for what it keeps until it has whole
 /// messages. That is each file descriptor that no message took, and each message longer than 4 KiB,
 /// by its whole length from its start on. If the bus keeps as much for the user as it may already,
-/// that is an error.
+/// that is an error. The buffer is a part of what each connection counts for: see
+/// [`Connection::RESOURCES`].
 ///
 /// What is left to write to the client counts for the user too. The client may have read since the
 /// bus last wrote to it. So before the reader charges anything, it writes to the client what the
@@ -116,6 +120,8 @@ use crate::{
 /// - a read that fails.
 ///
 /// The error comes once, and nothing after it.
+///
+/// [`Connection::RESOURCES`]: super::Connection::RESOURCES
 pub struct Reader {
     pub(super) socket: Rc<UnixStream<Local>>,
     /// What is left to write to the client. The client's [`Connection`] shares it.
@@ -130,11 +136,12 @@ pub struct Reader {
     buffer: Vec<u8>,
     start: usize,
     end: usize,
-    /// How many bytes the buffer may hold.
+    /// How many bytes the next read may fill the buffer up to.
     ///
-    /// That is [`BUFFER_SIZE`], or the length of the message that the reader is in the middle of
-    /// if the message is longer than that. The buffer holds nothing else then, and the message
-    /// takes its allocation.
+    /// If the reader is in the middle of a message longer than [`BUFFER_SIZE`], that is the length
+    /// of the message. The buffer holds nothing else then, and the message takes its allocation.
+    /// Otherwise, that is [`LARGE_BUFFER_SIZE`] after a message of at most [`BUFFER_SIZE`], and
+    /// [`BUFFER_SIZE`] at first and after a longer message.
     size: usize,
     /// The charge for the message that the reader is in the middle of, if the message is longer
     /// than [`BUFFER_SIZE`].
@@ -449,7 +456,8 @@ impl Reader {
 
     /// Take the next message out of the buffer, if the buffer holds it whole.
     ///
-    /// If the buffer is too small for the message, this makes room for it, and charges its length.
+    /// If the message is longer than [`BUFFER_SIZE`] and not whole yet, this gives it its own
+    /// allocation, and charges its length.
     fn take_message(&mut self) -> zbus::Result<Option<Message>> {
         let buffered = &self.buffer[self.start..self.end];
         if buffered.len() < MIN_MESSAGE_SIZE {
@@ -457,7 +465,7 @@ impl Reader {
         }
         let (_, len) = PrimaryHeader::parse_with_len(buffered)?;
         if buffered.len() < len {
-            if len > self.size {
+            if len > BUFFER_SIZE && self.long_message.is_none() {
                 let start = self.add_sender(buffered).unwrap_or_else(|| {
                     let mut start = Vec::with_capacity(len);
                     start.extend_from_slice(buffered);
@@ -476,7 +484,11 @@ impl Reader {
             return Ok(None);
         }
 
-        self.size = BUFFER_SIZE;
+        self.size = if len > BUFFER_SIZE {
+            BUFFER_SIZE
+        } else {
+            LARGE_BUFFER_SIZE
+        };
         self.long_message = None;
         let message = if len > BUFFER_SIZE && len == self.buffer.len() {
             // The message has the buffer to itself, and takes its allocation.
@@ -518,8 +530,9 @@ impl Reader {
     /// the client's user. If [`MAX_FD_SETS`] sets wait already, that is an error. Once the kernel
     /// dropped some that came in, those that come close instead: see [`Reader`].
     ///
-    /// A read is made only once the buffer holds no whole message or line. So the buffer isn't full
-    /// then.
+    /// A read is made only once the buffer holds no whole message or line. What it holds then is
+    /// shorter than [`BUFFER_SIZE`], or the start of a message with its own allocation. So the
+    /// buffer isn't full.
     fn fill(&mut self) -> io::Result<usize> {
         self.compact();
         let short = self.queued == Some(0);
@@ -532,6 +545,8 @@ impl Reader {
         let room = if short { SHORT_READ } else { queued }.clamp(1, self.size - self.end);
         let filled = self.end + room;
         if self.buffer.len() < filled {
+            // `resize` alone can allocate twice as much as the buffer needs.
+            self.buffer.reserve_exact(filled - self.buffer.len());
             self.buffer.resize(filled, 0);
         }
         let received = match Socket::new(&self.socket).recv(&mut self.buffer[self.end..filled]) {
@@ -582,15 +597,9 @@ impl Reader {
     fn charge(&self, amounts: Resources) -> io::Result<Charge> {
         self.write_outgoing();
 
-        self.user.charge(&self.user, amounts).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::QuotaExceeded,
-                format!(
-                    "the bus keeps as much for the user {} as it may",
-                    self.user.uid()
-                ),
-            )
-        })
+        self.user
+            .charge(&self.user, amounts)
+            .map_err(|e| io::Error::new(io::ErrorKind::QuotaExceeded, e))
     }
 
     /// Write what is left to write to the client, as far as the client's socket takes it at once.
@@ -703,13 +712,18 @@ const MIN_MESSAGE_SIZE: usize = 16;
 /// Where the flags of a message lie in its bytes.
 const FLAGS: usize = 2;
 
-/// How many bytes the buffer of a [`Reader`] holds, unless a message is longer.
+/// How many bytes the buffer of a [`Reader`] holds at first, and after a message longer than this.
 ///
-/// Most messages are much smaller than this, so one read takes in several messages that come in
-/// quick succession. A longer message costs a copy of no more than this out of the buffer, before
-/// the rest of it is read straight into its own allocation. The sender field can cost a copy of the
-/// whole message: see [`Reader`].
-const BUFFER_SIZE: usize = 4 * 1024;
+/// A client that sent a long message often sends another one next. Such a message costs a copy of
+/// no more than this out of the buffer, before the rest of it is read straight into its own
+/// allocation. The sender field can cost a copy of the whole message: see [`Reader`].
+pub(super) const BUFFER_SIZE: usize = 4 * 1024;
+
+/// How many bytes the buffer of a [`Reader`] holds after a message of at most [`BUFFER_SIZE`].
+///
+/// Most messages are much shorter than this. So one read brings many of those that come in quick
+/// succession, about as many as the bus forwards in one batch.
+pub(super) const LARGE_BUFFER_SIZE: usize = 16 * 1024;
 
 /// How many bytes a [`Reader`] reads at most without asking the socket how many it holds.
 ///

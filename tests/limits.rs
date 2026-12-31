@@ -377,7 +377,7 @@ async fn batch_beyond_the_maximum_(bus: TestBus) -> anyhow::Result<()> {
         let signal = Message::signal(PATH, INTERFACE, "Signal").build(&())?;
         // The client gets a message for each of these: the signal, or the reply to the call.
         for msg in [signal, call_bus("GetId", &())?] {
-            // The bus reads all of them in one batch.
+            // The bus reads all of the signals in one batch. A call is the last of its batch.
             client.send_with_fds(&msg.data().repeat(MAX_BATCH), &[])?;
             for i in 0..MAX_BATCH {
                 client

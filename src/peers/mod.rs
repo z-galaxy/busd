@@ -4,8 +4,8 @@ use std::{
     rc::{self, Rc},
 };
 
-use anyhow::{anyhow, Result};
-use zbus::{fdo::ConnectionCredentials, names::UniqueName, Message, OwnedGuid};
+use anyhow::Result;
+use zbus::{fdo::ConnectionCredentials, message::Type, names::UniqueName, Message, OwnedGuid};
 #[cfg(target_os = "linux")]
 use zruntime::Event;
 use zruntime::{spawn_local, unblock};
@@ -19,22 +19,24 @@ use crate::{
     match_rules::MatchRules,
     peer::{Peer, Stream},
     policy::{Ids, PeerPolicy, Policy},
+    process::max_open_fds,
     user::{Resources, Users},
 };
 
 mod chores;
+mod eviction;
 mod forward;
 #[cfg(target_os = "linux")]
 pub(crate) mod handover;
 mod outbox;
 mod pending_calls;
+mod refused_fds;
 mod routing;
 mod serve;
 mod stats;
 mod turns;
 
-pub(crate) use chores::{Chore, Chores};
-use forward::Unforwarded;
+use chores::Chores;
 use outbox::Outbox;
 pub use routing::Routing;
 use serve::Served;
@@ -46,19 +48,22 @@ use turns::Turns;
 ///
 /// The bus forwards the messages of each peer from the task that serves the peer, a batch after the
 /// other: each batch is the messages that the peer sent by the time the bus gets to them, up to
-/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`]. The bus queues the messages of a batch for their
-/// recipients, monitors included, in one borrow of its [`Routing`], and then writes to each
-/// recipient. So the socket of a recipient takes its messages of the batch with as few writes as it
-/// can, in the order that the peer sent them. The bus writes earlier if it can't keep more for a
-/// user otherwise ([`User::charge`]). It never waits for a recipient to read, so a slow reader
-/// never delays other recipients. The connection of each recipient keeps what its socket doesn't
-/// take ([`Connection`]).
+/// [`MAX_BATCH`] of them and [`MAX_BATCH_BYTES`], and fewer if they take the bus long. A call to
+/// the bus ends the batch, unless the bus refuses it. The bus answers the call before it takes the
+/// peer's next message. The bus queues the messages of a batch for their recipients, monitors
+/// included, in one borrow of its [`Routing`], and then writes to each recipient. So the socket of
+/// a recipient takes its messages of the batch with as few writes as it can, in the order that the
+/// peer sent them. The bus writes earlier if it can't keep more for a user otherwise
+/// ([`User::charge`]). It never waits for a recipient to read, so a slow reader never delays other
+/// recipients. The connection of each recipient keeps what its socket doesn't take
+/// ([`Connection`]).
 ///
 /// The bus isn't among its peers, but it forwards its own messages, its replies, errors and
-/// signals, in the same way, in batches of the same bounds. It forwards each of them from the task
-/// that makes it send the message. One such task answers the calls to the bus ([`fdo`]), and sends
-/// its answer to each call in order. Another cleans up after a peer that goes, and there are
-/// others. The calls to the bus go to the queue of the task that answers them.
+/// signals, in the same way, in batches of up to [`MAX_BATCH`] messages and [`MAX_BATCH_BYTES`]. It
+/// forwards each of them from the task that makes it send the message. One such task answers the
+/// calls to the bus ([`fdo`]), and sends its answer to each call in order. Another cleans up after
+/// a peer that goes, and there are others. The calls to the bus go to the queue of the task that
+/// answers them.
 ///
 /// A handle: cheap to clone, and all clones refer to the same peers. It stays on the thread that
 /// runs the bus, whose `LocalRuntime` runs every task of the bus.
@@ -93,8 +98,7 @@ impl Peers {
             move || outbox.flush()
         });
         let uid = crate::process::getuid();
-        let chores = Chores::default();
-        let (calls, queue) = fdo::Calls::new(chores.clone());
+        let (calls, queue) = fdo::Calls::new();
         let itself = Itself {
             calls,
             served: Served::bus(),
@@ -107,7 +111,7 @@ impl Peers {
                 outbox,
                 users,
                 uid,
-                chores,
+                chores: Chores::default(),
                 turns: Turns::default(),
                 #[cfg(target_os = "linux")]
                 sealed: Event::new(),
@@ -186,7 +190,8 @@ impl Peers {
         };
         let policy = Policy::new(&config, &ids, self.inner.uid);
         self.set_policy(Rc::new(policy));
-        self.users().set_max(config.limits.max_per_user());
+        self.users()
+            .set_max(config.limits.max_per_user(max_open_fds()));
 
         Some(Ok(()))
     }
@@ -218,14 +223,13 @@ impl Peers {
         uid: u32,
     ) -> Result<()> {
         let user = self.users().user(uid);
-        let charge = user
-            .charge(&user, Connection::RESOURCES)
-            .ok_or_else(|| anyhow!("the bus keeps as much for the user {uid} as it may"))?;
+        let charge = user.charge(&user, Connection::RESOURCES)?;
         let _connecting = self.inner.chores.connecting();
         // The handshake goes without a borrow of the routing, since it waits for the client.
         // Otherwise, every other borrow of the routing meanwhile would panic, such as the borrow
         // that the answer to `Hello` takes.
-        let handshake = Peer::new(guid, id, socket, credentials, charge);
+        let on_fds_refused = self.on_fds_refused(id);
+        let handshake = Peer::new(guid, id, socket, credentials, charge, on_fds_refused);
         // Dropping the handshake closes the connection, and lets go of the charge.
         #[cfg(target_os = "linux")]
         let Some(handshake) = self.unless_sealed(handshake).await
@@ -311,19 +315,22 @@ impl Peers {
     ///
     /// The bus sends them in batches, one after the other. Each batch holds up to [`MAX_BATCH`]
     /// messages, and ends with the message that brings it to [`MAX_BATCH_BYTES`] or more, if any.
-    /// The policy has its say on each message, and the monitors get each of them.
+    /// Unlike a batch of a peer's messages, it doesn't end early if it takes the bus long. The
+    /// policy has its say on each message, and the monitors get each of them.
     ///
     /// The bus tries to write each batch before it queues the next. So a burst of messages, such as
     /// the signals of the names of a peer that goes, mostly takes up no more than a batch for a
     /// client that reads. What the client's socket doesn't take at once still counts for the
     /// client's user.
     pub(crate) fn send_from_bus(&self, msgs: &[Message]) {
+        debug_assert!(
+            msgs.iter()
+                .all(|msg| msg.message_type() != Type::MethodCall),
+            "a call of the bus"
+        );
         for batch in batches(msgs) {
-            let Unforwarded { to_bus, rejected } = self.route(&self.inner.itself.served, batch);
-            debug_assert!(
-                to_bus.is_empty() && rejected.is_empty(),
-                "a call of the bus"
-            );
+            // This returns no call to answer, because the bus makes none.
+            let _ = self.forward(&self.inner.itself.served, batch);
         }
     }
 
@@ -422,7 +429,7 @@ impl fmt::Debug for Reload {
     }
 }
 
-/// `msgs`, in order, in batches, as the bus forwards the messages of a peer.
+/// `msgs`, messages of the bus itself, in order, in the batches that the bus sends them in.
 ///
 /// Each batch holds up to [`MAX_BATCH`] messages, and ends with the message that brings it to
 /// [`MAX_BATCH_BYTES`] or more, if any.
@@ -454,11 +461,11 @@ fn batches(msgs: &[Message]) -> impl Iterator<Item = &[Message]> {
 mod tests {
     use super::*;
 
-    /// The bus sends its own messages in batches of the same bounds as those of a peer, one after
-    /// the other, in order. A batch holds [`MAX_BATCH`] messages at most, and ends with the message
-    /// that brings it to [`MAX_BATCH_BYTES`] or more, if any.
+    /// The bus sends its own messages in batches, one after the other, in order. A batch holds
+    /// [`MAX_BATCH`] messages at most, and ends with the message that brings it to
+    /// [`MAX_BATCH_BYTES`] or more, if any.
     #[test]
-    fn bus_sends_its_messages_in_batches_of_a_peer() {
+    fn bus_sends_its_messages_in_batches() {
         let signal = |n: u32, len: usize| {
             Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
                 .sender(fdo::BUS_NAME)

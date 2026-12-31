@@ -6,7 +6,10 @@ use anyhow::{anyhow, ensure};
 use busd::{
     fdo::{BUS_NAME, MONITORING, PATH},
     peers::MAX_BATCH,
-    testing::{call_bus, init_tracing, path_of, unread, with_bus, RawClient},
+    testing::{
+        call_bus, init_tracing, path_of, unread, with_bus, with_max_per_user, RawClient, TestBus,
+    },
+    user::Resources,
 };
 use ntest::timeout;
 use tracing::instrument;
@@ -23,6 +26,21 @@ fn message_while_others_keep_the_bus_busy() {
     init_tracing();
 
     busd::testing::block_on(with_bus(message_while_others_keep_the_bus_busy_));
+}
+
+/// The batch of a client ends early if its messages take the bus long, such as those that the bus
+/// matches against many rules.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn batch_of_costly_messages() {
+    init_tracing();
+
+    let max = Resources {
+        num_match_rules: NUM_RULES,
+        ..Resources::MAX_PER_USER
+    };
+    busd::testing::block_on(with_max_per_user(max, batch_of_costly_messages_));
 }
 
 /// When a client goes, the bus releases its names in batches, and lets the others have their turn
@@ -78,10 +96,32 @@ async fn message_while_others_keep_the_bus_busy_(address: String) -> anyhow::Res
     let ((client, name), others) = client_and_others(&address).await?;
     let others = others
         .into_iter()
-        .map(|(other, name)| Ok(keep_busy(other, &signal_to_itself(&name)?)))
+        .map(|(other, name)| Ok(keep_busy(other, &signal_to(&name)?)))
         .collect::<anyhow::Result<_>>()?;
 
-    expect_soon(client, signal_to_itself(&name)?, others).await
+    expect_soon(client, signal_to(&name)?, others).await
+}
+
+async fn batch_of_costly_messages_(bus: TestBus) -> anyhow::Result<()> {
+    let path = path_of(bus.address());
+    let (_monitor, (sender, _), (receiver, name)) = unblock(move || {
+        // The bus matches each message against the rules of the monitor. None of them matches.
+        let (monitor, _) = connect(&path)?;
+        let rules: Vec<_> = (0..NUM_RULES)
+            .map(|i| format!("member='Other{i}'"))
+            .collect();
+        let become_monitor = become_monitor(&rules)?;
+        monitor.send(&become_monitor)?;
+        monitor.ensure_replied(&become_monitor)?;
+
+        anyhow::Ok((monitor, connect(&path)?, connect(&path)?))
+    })
+    .await?;
+    let signals = signal_to(&name)?.data().repeat(NUM_EXPECTED);
+    // This may block, as not every platform has a socket take them all at once.
+    thread::spawn(move || sender.send_with_fds(&signals, &[]));
+
+    expect_batches(receiver, MAX_BATCH - 1).await
 }
 
 async fn others_have_their_turn_as_a_client_with_many_names_goes_(
@@ -90,7 +130,7 @@ async fn others_have_their_turn_as_a_client_with_many_names_goes_(
     let ((owner, _), observer) = unblock(move || owner_and_observer(&path_of(&address))).await?;
     drop(owner);
 
-    expect_batches(observer).await
+    expect_batches(observer, MAX_BATCH).await
 }
 
 async fn client_that_goes_has_the_names_that_are_left_(address: String) -> anyhow::Result<()> {
@@ -195,7 +235,7 @@ async fn others_have_their_turn_as_a_client_with_many_calls_goes_(
     let (caller, callee) = unblock(move || caller_and_callee(&path)).await?;
     drop(callee);
 
-    expect_batches(caller).await
+    expect_batches(caller, MAX_BATCH).await
 }
 
 async fn others_have_their_turn_as_a_client_with_many_calls_becomes_a_monitor_(
@@ -203,14 +243,11 @@ async fn others_have_their_turn_as_a_client_with_many_calls_becomes_a_monitor_(
 ) -> anyhow::Result<()> {
     let path = path_of(&address);
     let (caller, callee) = unblock(move || caller_and_callee(&path)).await?;
-    let become_monitor = Message::method_call(PATH, "BecomeMonitor")
-        .destination(BUS_NAME)
-        .interface(MONITORING)
-        // The monitor gets no copies of the errors that the bus sends to the caller.
-        .build(&(["type='signal'"].as_slice(), 0u32))?;
+    // The monitor gets no copies of the errors that the bus sends to the caller.
+    let become_monitor = become_monitor(&["type='signal'".to_owned()])?;
     callee.send(&become_monitor)?;
 
-    expect_batches(caller).await?;
+    expect_batches(caller, MAX_BATCH).await?;
     // The caller gets the same errors if the bus disconnects the callee. So check that the callee
     // became a monitor.
     unblock(move || callee.ensure_replied(&become_monitor)).await
@@ -312,12 +349,12 @@ async fn expect_soon(
     Ok(())
 }
 
-/// Check that `client` never gets more than [`MAX_BATCH`] messages between two turns of a task that
-/// is always ready. The bus sends it [`NUM_EXPECTED`] in all.
+/// Check that `client` never gets more than `max_len` messages between two turns of a task that is
+/// always ready. The bus sends it [`NUM_EXPECTED`] in all.
 ///
 /// The caller must not await anything after what has the bus send the messages. Otherwise, the bus
 /// could send several batches before the task starts.
-async fn expect_batches(client: RawClient) -> anyhow::Result<()> {
+async fn expect_batches(client: RawClient, max_len: usize) -> anyhow::Result<()> {
     let mut num_received = 0;
     spawn_local(poll_fn(move |cx| {
         let mut num_in_turn = 0;
@@ -325,7 +362,7 @@ async fn expect_batches(client: RawClient) -> anyhow::Result<()> {
             client.read_message()?;
             num_in_turn += 1;
         }
-        if num_in_turn > MAX_BATCH {
+        if num_in_turn > max_len {
             return Poll::Ready(Err(anyhow!("{num_in_turn} messages in one turn")));
         }
         num_received += num_in_turn;
@@ -350,10 +387,13 @@ const NUM_OTHERS: usize = 4;
 /// the socket of the client.
 const NUM_EXPECTED: usize = 5 * MAX_BATCH;
 
-/// A signal of the client `name` to itself.
-fn signal_to_itself(name: &OwnedUniqueName) -> zbus::Result<Message> {
+/// How many match rules the monitor of `batch_of_costly_messages` has. The bus takes far longer to
+/// match [`MAX_BATCH`] messages against all of them than a batch may take.
+const NUM_RULES: usize = 32 * 1024;
+
+/// A signal to the client `name`.
+fn signal_to(name: &OwnedUniqueName) -> zbus::Result<Message> {
     Message::signal("/org/zbus/Busy", "org.zbus.Busy", "Signal")
-        .sender(name)
         .destination(name)
         .build(&())
 }
@@ -384,6 +424,15 @@ fn subscribe(client: &RawClient, names: &str) -> anyhow::Result<()> {
     client.send(&call)?;
 
     client.ensure_replied(&call)
+}
+
+/// The call that makes its sender a monitor of the messages that `rules` match, or of all messages
+/// if there are none.
+fn become_monitor(rules: &[String]) -> zbus::Result<Message> {
+    Message::method_call(PATH, "BecomeMonitor")
+        .destination(BUS_NAME)
+        .interface(MONITORING)
+        .build(&(rules, 0u32))
 }
 
 /// A client, and its unique name.

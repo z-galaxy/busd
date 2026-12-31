@@ -24,8 +24,7 @@ use zocket::Socket;
 use {
     futures_util::FutureExt,
     std::{
-        env, fs,
-        process::Command,
+        fs,
         sync::{
             atomic::{AtomicBool, Ordering},
             mpsc, Arc,
@@ -34,9 +33,11 @@ use {
 };
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::testing::{drop_privileges, in_own_process, FdsRefused};
 use crate::{
     testing::{unread, within},
-    user::Users,
+    user::{Resource, Users},
 };
 
 // The reads.
@@ -86,31 +87,65 @@ fn message_across_reads() {
 #[test]
 #[timeout(30000)]
 fn messages_longer_than_the_buffer() {
+    let lens: [&[usize]; 2] = [
+        &[10, 10_000, 10, 100_000, 5_000],
+        // On Linux, the second read brings two of the long messages whole, and more than 4 KiB of
+        // the last one.
+        &[600, 600, 5_000, 600, 5_000, 5_000],
+    ];
     crate::testing::block_on(async {
-        let (bus, client) = pair();
-        let mut reader = reader_of(bus);
-        let msgs = [
-            signal(10, 1),
-            signal(10_000, 2),
-            signal(10, 3),
-            signal(100_000, 4),
-            signal(5_000, 5),
-        ];
-        let bytes = concat(&msgs);
+        for lens in lens {
+            let (bus, client) = pair();
+            let mut reader = reader_of(bus);
+            let msgs: Vec<_> = (1..).zip(lens).map(|(n, &len)| signal(len, n)).collect();
+            let bytes = concat(&msgs);
 
-        let reading = async {
-            let mut read = Vec::new();
-            for _ in &msgs {
-                read.push(next(&mut reader).await);
+            let reading = async {
+                let mut read = Vec::new();
+                for _ in &msgs {
+                    read.push(next(&mut reader).await);
+                }
+
+                read
+            };
+            let ((), read) = join(write_all(&client, &bytes, &[]), reading).await;
+            for (read, msg) in read.iter().zip(&msgs) {
+                assert_eq!(read.data().bytes(), msg.data().bytes());
             }
-
-            read
-        };
-        let ((), read) = join(write_all(&client, &bytes, &[]), reading).await;
-        for (read, msg) in read.iter().zip(&msgs) {
-            assert_eq!(read.data().bytes(), msg.data().bytes());
         }
     });
+}
+
+/// A read fills the buffer up to 4 KiB after a message longer than that, and up to 16 KiB after a
+/// shorter one.
+///
+/// This needs Linux, as a socket holds less than that on macOS.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn reads_after_long_and_short_messages() {
+    let (long, short) = (signal(5_000, 1), signal(1_000, 2));
+    let len = short.data().len();
+    // The read after the long message brings this many short messages whole. The next short message
+    // takes another read.
+    let num_whole = read::BUFFER_SIZE / len;
+    for (num_short, size) in [
+        (1, read::BUFFER_SIZE),
+        (num_whole + 1, read::LARGE_BUFFER_SIZE),
+    ] {
+        crate::testing::block_on(async {
+            let (bus, client) = pair();
+            let mut reader = reader_of(bus);
+            send_raw(&client, long.data(), &[]);
+            send_raw(&client, &concat(&vec![short.clone(); 30]), &[]);
+
+            for _ in 0..1 + num_short {
+                next(&mut reader).await;
+            }
+            // The last of these messages took a read, which filled the buffer from its start on.
+            assert_eq!(reader.into_unread().bytes.len(), size - len);
+        });
+    }
 }
 
 /// The reader of a peer adds a sender field to each message without one, however long the message
@@ -692,13 +727,20 @@ fn long_messages_count_for_their_user() {
         let (bus, client) = pair();
         let mut reader = Reader::new(bus, user.clone()).with_sender(name());
 
-        for _ in 0..2 {
-            send_raw(&client, &bytes[..5_000], &[]);
-            assert!(poll_once(&mut reader).await.is_pending());
-            assert!(user.charge(&user, Resources::bytes(1)).is_none());
-            send_raw(&client, &bytes[5_000..], &[]);
+        for after_short in [false, true] {
+            if after_short {
+                // The buffer then has room for the whole message.
+                send_raw(&client, signal(10, 2).data(), &[]);
+                next(&mut reader).await;
+            }
+            for piece in [&bytes[..5_000], &bytes[5_000..6_000]] {
+                send_raw(&client, piece, &[]);
+                assert!(poll_once(&mut reader).await.is_pending());
+                assert!(user.charge(&user, Resources::bytes(1)).is_err());
+            }
+            send_raw(&client, &bytes[6_000..], &[]);
             assert_eq!(next(&mut reader).await.data().bytes(), with_sender);
-            assert!(user.charge(&user, Resources::bytes(1)).is_some());
+            assert!(user.charge(&user, Resources::bytes(1)).is_ok());
         }
 
         let _byte = user.charge(&user, Resources::bytes(1)).unwrap();
@@ -725,10 +767,10 @@ fn waiting_fds_count_for_their_user() {
         for _ in 0..2 {
             send_raw(&client, start, &[theirs.as_fd(); 2]);
             assert!(poll_once(&mut reader).await.is_pending());
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, Resources::fds(1)).is_err());
             send_raw(&client, rest, &[]);
             assert_eq!(next(&mut reader).await.data().fds().len(), 2);
-            assert!(user.charge(&user, Resources::fds(1)).is_some());
+            assert!(user.charge(&user, Resources::fds(1)).is_ok());
         }
 
         // One read brings a message with a file descriptor, and the start of another one along with
@@ -740,11 +782,11 @@ fn waiting_fds_count_for_their_user() {
         assert_eq!(next(&mut reader).await.data().fds().len(), 1);
         {
             let _fd = user.charge(&user, Resources::fds(1)).unwrap();
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, Resources::fds(1)).is_err());
         }
         send_raw(&client, last, &[]);
         assert_eq!(next(&mut reader).await.data().fds().len(), 1);
-        assert!(user.charge(&user, Resources::fds(2)).is_some());
+        assert!(user.charge(&user, Resources::fds(2)).is_ok());
 
         let _fd = user.charge(&user, Resources::fds(1)).unwrap();
         send_raw(&client, start, &[theirs.as_fd(); 2]);
@@ -914,8 +956,9 @@ fn messages_are_written_with_their_fds() {
     });
 }
 
-/// A message whose file descriptors Linux refuses to pass is dropped. The client gets the messages
-/// around it, and those that come later, with their FDs.
+/// A message whose file descriptors Linux refuses to pass is dropped, and the connection tells the
+/// bus of it, unless the client gets it as a monitor. The bus can send another message in its
+/// place. The client gets the messages around it, and those that come later, with their FDs.
 #[cfg(target_os = "linux")]
 #[test]
 #[timeout(30000)]
@@ -926,21 +969,60 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
     ) {
         return;
     }
+    drop_privileges();
     crate::testing::block_on(async {
         let (bus, client) = pair();
-        let connection = connection(bus);
+        let all_dropped = Rc::new(RefCell::new(Vec::new()));
+        let instead = Rc::new(RefCell::new(None));
+        let on_fds_refused = {
+            let (all_dropped, instead) = (all_dropped.clone(), instead.clone());
+
+            move |dropped: Dropped<'_>| {
+                let bytes = dropped.message().data().bytes().to_vec();
+                all_dropped.borrow_mut().push(bytes);
+                if let Some(msg) = instead.take() {
+                    dropped.replace(msg);
+                }
+            }
+        };
+        let connection =
+            Connection::new(&reader_of(bus), name(), true, charge()).on_fds_refused(on_fds_refused);
+        let connection = Rc::new(connection);
         let mut client = reader_of(Rc::new(client));
         let (_ours, theirs) = fd_pair();
         let with_fds = signal_with_fds(&[&theirs]);
         let msgs = [signal(10, 1), with_fds.clone(), signal(10, 2)];
 
-        with_fds_refused(|| send(&connection, &msgs));
-        for msg in [&msgs[0], &msgs[2]] {
-            assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
+        let bytes = with_fds.data().bytes().to_vec();
+        for (monitored, replacement, told) in [
+            (false, None, vec![bytes.clone()]),
+            (false, Some(signal(10, 3)), vec![bytes]),
+            (true, None, vec![]),
+        ] {
+            instead.replace(replacement.clone());
+            {
+                let _refused = FdsRefused::new();
+                for msg in &msgs {
+                    let queued = if monitored {
+                        connection.queue_monitored(msg, connection.user())
+                    } else {
+                        connection.queue(msg, connection.user())
+                    };
+                    queued.unwrap();
+                }
+                connection.flush();
+                let received = [Some(&msgs[0]), replacement.as_ref(), Some(&msgs[2])];
+                for msg in received.into_iter().flatten() {
+                    assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
+                }
+            }
+            assert_eq!(all_dropped.take(), told);
+            assert_eq!(connection.queued(), Resources::NONE);
         }
 
         send(&connection, &[with_fds]);
         assert_eq!(next(&mut client).await.data().fds().len(), 1);
+        assert!(all_dropped.take().is_empty());
     });
 }
 
@@ -1150,10 +1232,13 @@ fn messages_count_for_the_user_of_the_client() {
         let connection = connection_of(bus, &user);
 
         send(&connection, slice::from_ref(&msg));
-        assert_eq!(connection.queue(&msg, &user), Err(Refusal::QuotaExceeded));
+        assert_eq!(connection.queued(), Resources::message(msg.data().len(), 0));
+        let refusal = out_of(&user, Resource::Bytes);
+        assert_eq!(connection.queue(&msg, &user), Err(refusal));
         read_fill(&client, filled).await;
         let read = read_exact(&client, msg.data().len()).await;
         assert_eq!(read, msg.data().bytes());
+        assert_eq!(connection.queued(), Resources::NONE);
         // Any number of them go through a socket that has room.
         for _ in 0..10 {
             send(&connection, slice::from_ref(&msg));
@@ -1173,7 +1258,8 @@ fn read_messages_make_room_at_once() {
         let user = user_with_room_for(1, &msg);
         let (mut reader, connection) = halves_of(bus, &user);
         send(&connection, slice::from_ref(&msg));
-        assert_eq!(connection.queue(&msg, &user), Err(Refusal::QuotaExceeded));
+        let refusal = out_of(&user, Resource::Bytes);
+        assert_eq!(connection.queue(&msg, &user), Err(refusal));
 
         // The task has no turn, as nothing awaits here.
         read_fill_now(&client, filled);
@@ -1211,12 +1297,13 @@ fn fds_count_until_the_client_reads_them() {
             }
             assert_eq!(connection.unwritten_len(), after.data().len());
             let bytes = Resources::bytes(resources(&with_fds).num_bytes);
-            assert!(user.charge(&user, bytes).is_some());
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, bytes).is_ok());
+            let refusal = out_of(&user, Resource::Fds);
+            assert_eq!(connection.queue(&with_fds, &user), Err(refusal));
 
             assert_eq!(next(&mut client).await.data().fds().len(), 2);
             assert_eq!(next(&mut client).await.data().bytes(), after.data().bytes());
-            assert!(user.charge(&user, Resources::fds(2)).is_some());
+            assert!(user.charge(&user, Resources::fds(2)).is_ok());
         }
     });
 }
@@ -1293,7 +1380,8 @@ fn closed_connection_with_unread_fds() {
     let (_ours, theirs) = fd_pair();
     let whole = signal_with_fds(&[&theirs, &theirs]);
     let long = long_signal_with_fds(&[&theirs, &theirs]);
-    for msg in [whole, long] {
+    let num_bytes = Chunk::Message(long.clone()).resources().num_bytes;
+    for (msg, num_queued_bytes) in [(whole, 0), (long, num_bytes)] {
         for reads in [true, false] {
             crate::testing::block_on(async {
                 let (bus, client) = pair();
@@ -1301,6 +1389,9 @@ fn closed_connection_with_unread_fds() {
                 let connection = {
                     let connection = connection_of(bus, &user);
                     send(&connection, slice::from_ref(&msg));
+                    // The file descriptors are on their way to the client. Closing the connection
+                    // doesn't free them, so they don't count as queued.
+                    assert_eq!(connection.queued(), Resources::bytes(num_queued_bytes));
                     connection.close();
                     assert_disconnecting(&connection);
 
@@ -1310,7 +1401,7 @@ fn closed_connection_with_unread_fds() {
                     yield_now().await;
                 }
                 assert_eq!(connection.strong_count(), 1);
-                assert!(user.charge(&user, Resources::fds(1)).is_none());
+                assert!(user.charge(&user, Resources::fds(1)).is_err());
 
                 if reads {
                     let read = within(read_to_end(&client)).await;
@@ -1326,10 +1417,32 @@ fn closed_connection_with_unread_fds() {
                 .await;
                 // Nothing counts for the user any more.
                 let all = Resources::fds(Connection::RESOURCES.num_fds + 2);
-                assert!(user.charge(&user, all).is_some());
+                assert!(user.charge(&user, all).is_ok());
             });
         }
     }
+}
+
+/// On other platforms than Linux, nothing tells when a client has read its file descriptors. There,
+/// closing a connection frees those of a message that the bus only wrote a part of. So they count
+/// as queued.
+#[cfg(not(target_os = "linux"))]
+#[test]
+#[timeout(30000)]
+fn closed_connection_frees_fds_of_a_partly_written_message() {
+    crate::testing::block_on(async {
+        let (_ours, theirs) = fd_pair();
+        let long = long_signal_with_fds(&[&theirs, &theirs]);
+        let (bus, _client) = pair();
+        let user = user_with_room_for_fds(2);
+        let connection = connection_of(bus, &user);
+        send(&connection, slice::from_ref(&long));
+
+        assert!(connection.outgoing().front_written > 0);
+        assert_eq!(connection.queued(), Chunk::Message(long).resources());
+        connection.close();
+        let _ = user.charge(&user, Resources::fds(2)).unwrap();
+    });
 }
 
 /// The bus keeps a message on behalf of the user that sent it. A user other than the client's gets
@@ -1346,7 +1459,8 @@ fn messages_count_on_behalf_of_their_sender() {
         let connection = connection_of(bus, &user);
 
         assert_eq!(connection.queue(&msg, &sender), Ok(()));
-        assert_eq!(connection.queue(&msg, &sender), Err(Refusal::QuotaExceeded));
+        let refusal = out_of(&user, Resource::Bytes);
+        assert_eq!(connection.queue(&msg, &sender), Err(refusal));
         assert_eq!(connection.queue(&msg, &user), Ok(()));
     });
 }
@@ -1482,7 +1596,7 @@ fn client_that_goes_with_messages_left() {
             }
         })
         .await;
-        assert!(user.charge(&user, Resources::MAX_PER_USER).is_some());
+        assert!(user.charge(&user, Resources::MAX_PER_USER).is_ok());
     });
 }
 
@@ -2191,8 +2305,8 @@ mod linux {
                 }
 
                 for _ in 0..3 {
-                    assert!(user.charge(&user, Resources::bytes(1)).is_some());
-                    assert!(user.charge(&user, Resources::bytes(2)).is_none());
+                    assert!(user.charge(&user, Resources::bytes(1)).is_ok());
+                    assert!(user.charge(&user, Resources::bytes(2)).is_err());
                     let unread = reader.into_unread();
                     assert_eq!(unread.bytes, bytes[..num_read]);
                     reader = Reader::taken_over(bus.clone(), Outgoing::new(), user.clone(), unread)
@@ -2203,7 +2317,7 @@ mod linux {
                 send_raw(&client, &bytes[num_read..], &[]);
                 let expected = sender::add_sender(bytes, &name()).unwrap();
                 assert_eq!(next(&mut reader).await.data().bytes(), expected);
-                assert!(user.charge(&user, Resources::bytes(2)).is_some());
+                assert!(user.charge(&user, Resources::bytes(2)).is_ok());
             }
         });
     }
@@ -2225,10 +2339,10 @@ mod linux {
             };
             let mut reader = Reader::taken_over(bus, Outgoing::new(), user.clone(), start);
 
-            assert!(user.charge(&user, Resources::fds(1)).is_none());
+            assert!(user.charge(&user, Resources::fds(1)).is_err());
             send_raw(&client, rest, &[]);
             assert_eq!(next(&mut reader).await.data().fds().len(), 2);
-            assert!(user.charge(&user, Resources::fds(1)).is_some());
+            assert!(user.charge(&user, Resources::fds(1)).is_ok());
         });
     }
 
@@ -2432,7 +2546,7 @@ where
     for msg in msgs {
         let chunk = Chunk::Message(msg);
         let charge = user.charge(&user, chunk.resources()).unwrap();
-        outgoing.chunks.push_back((chunk, charge));
+        outgoing.push(chunk, charge);
     }
 
     outgoing
@@ -2458,6 +2572,15 @@ fn user_with_room_for(num_msgs: usize, msg: &Message) -> User {
     }
 
     Users::new(max).user(uid())
+}
+
+/// The refusal to keep a message for a client of `user` because the bus keeps as many `resource`
+/// for the user as it may.
+fn out_of(user: &User, resource: Resource) -> Refusal {
+    Refusal::QuotaExceeded(QuotaExceeded {
+        uid: user.uid(),
+        resource,
+    })
 }
 
 /// The charge of a connection of [`user`].
@@ -2509,7 +2632,6 @@ pub(super) fn signal_with_fds(fds: &[&net::UnixStream]) -> Message {
 }
 
 /// A signal that carries duplicates of `fds`, longer than what a socket holds.
-#[cfg(target_os = "linux")]
 pub(super) fn long_signal_with_fds(fds: &[&net::UnixStream]) -> Message {
     let fds: Vec<_> = fds.iter().map(|&fd| Fd::from(fd)).collect();
 
@@ -2573,6 +2695,7 @@ fn assert_disconnecting(connection: &Connection) {
     let outgoing = connection.outgoing();
     assert!(outgoing.disconnecting);
     assert_eq!(outgoing.chunks.capacity(), 0);
+    assert_eq!(outgoing.queued(), Resources::NONE);
 }
 
 /// Fill the socket of `bus` with [`FILL`] until a write would block, and return how many bytes
@@ -2746,32 +2869,6 @@ pub(super) fn assert_read_end_closed(write_end: &io::PipeWriter) {
     );
 }
 
-/// Whether `test`, a test of `module`, runs in this process on its own.
-///
-/// A test that changes what the whole process may do, such as how many file descriptors it may
-/// have open, can't run among the threads of the other tests. In the test's own process, which
-/// runs that test alone, this is true, and the test goes on. Anywhere else, this runs the test in
-/// its own process and checks that it passed, and the test is done.
-#[cfg(target_os = "linux")]
-pub(super) fn in_own_process(module: &str, test: &str) -> bool {
-    if env::var_os(OWN_PROCESS).is_some() {
-        return true;
-    }
-    // A test goes by its path in the crate, which leaves the name of the crate out.
-    let (_, module) = module.split_once("::").expect("the module is in the crate");
-    let test = format!("{module}::{test}");
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", &test])
-        .env(OWN_PROCESS, "1")
-        .output()
-        .unwrap();
-    // A process that finds no test of that name succeeds all the same.
-    let passed = String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok"));
-    assert!(output.status.success() && passed, "{output:?}");
-
-    false
-}
-
 /// What `f` gives, called while the process has as many file descriptors open as it may, so that
 /// opening or duplicating an FD in `f` fails.
 #[cfg(target_os = "linux")]
@@ -2797,43 +2894,3 @@ where
 
     given
 }
-
-/// What `f` gives, called while Linux refuses to pass any more file descriptors for the process.
-///
-/// Linux limits how many file descriptors a user may have on their way, but for a process with
-/// certain capabilities. So this process goes on without the privileges of root, if it has them.
-#[cfg(target_os = "linux")]
-fn with_fds_refused<F, T>(f: F) -> T
-where
-    F: FnOnce() -> T,
-{
-    if crate::process::geteuid() == 0 {
-        // SAFETY: The call has no preconditions.
-        let ret = unsafe { libc::setuid(NOBODY) };
-        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
-    }
-    // These FDs are on their way for as long as nobody reads them.
-    let (sender, _receiver) = net::UnixStream::pair().unwrap();
-    let stderr = io::stderr();
-    send_raw(&sender, b"!", &[stderr.as_fd(); 200]);
-
-    // The limit is that of the files that the process may have open.
-    let limit = crate::process::fd_limit().unwrap();
-    let below = libc::rlimit {
-        rlim_cur: 100,
-        ..limit
-    };
-    crate::process::set_fd_limit(&below).unwrap();
-    let given = f();
-    crate::process::set_fd_limit(&limit).unwrap();
-
-    given
-}
-
-/// The uid of a user without privileges on Linux.
-#[cfg(target_os = "linux")]
-const NOBODY: u32 = 65534;
-
-/// The environment variable that tells a test that it runs in its own process.
-#[cfg(target_os = "linux")]
-const OWN_PROCESS: &str = "BUSD_TEST_OWN_PROCESS";

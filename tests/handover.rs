@@ -423,8 +423,8 @@ fn calls_to_the_bus_get_their_replies() {
         let answers = zruntime::spawn(collect_answers(messages, serials.clone(), replied.clone()));
         let sending = zruntime::spawn(send_all(caller.clone(), calls));
 
-        // The bus reads the calls faster than it answers them, so it has a good many to answer
-        // once it gets the first replies out.
+        // The caller sends the calls faster than the bus answers them. So a good many are still on
+        // their way once the first replies are out.
         wait_until(|| replied.load(Ordering::Relaxed) >= CALLS / 50).await;
         let bus = bus.restart().await;
 

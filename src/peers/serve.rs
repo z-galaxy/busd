@@ -2,9 +2,9 @@ use std::{
     future::{poll_fn, Future},
     pin::pin,
     task::Poll,
+    time::{Duration, Instant},
 };
 
-use anyhow::Result;
 use futures_util::future::{select, Either};
 use zbus::{
     names::{OwnedUniqueName, UniqueName},
@@ -29,8 +29,7 @@ impl Peers {
         mut peer_stream: Stream,
         mut cancellation_listener: EventListener,
         served: Served,
-    ) -> Result<()> {
-        let mut batch = Vec::new();
+    ) {
         let mut turn = self.inner.turns.start();
         // Whether the peer became a monitor, or the bus pauses to hand over, rather than the peer
         // went.
@@ -63,38 +62,16 @@ impl Peers {
             if waited {
                 turn = self.inner.turns.start();
             }
-            // The messages that the peer sent after this one go along with it, as far as they are
-            // here already.
-            let mut next = Some(msg);
-            let (mut num_msgs, mut num_bytes) = (0, 0);
-            let mut violation = None;
-            let mut ended = false;
-            while let Some(msg) = next.take() {
-                num_msgs += 1;
-                match msg {
-                    Ok(msg) => {
-                        num_bytes += msg.data().len();
-                        batch.push(msg);
-                    }
-                    Err(Invalid::Dropped(e)) => debug!("{e}"),
-                    Err(invalid) => {
-                        violation = Some(invalid);
-
-                        break;
-                    }
-                }
-                if num_msgs == MAX_BATCH || num_bytes >= MAX_BATCH_BYTES {
-                    break;
-                }
-                match peer_stream.try_next() {
-                    Poll::Ready(Some(msg)) => next = Some(msg),
-                    Poll::Ready(None) => ended = true,
-                    Poll::Pending => (),
-                }
+            let mut batch = Batch::new(msg, &mut peer_stream);
+            let to_bus = self.forward(&served, &mut batch);
+            let Batch {
+                violation, ended, ..
+            } = batch;
+            if let Some((call, charge)) = to_bus {
+                self.inner.itself.calls.answer(call, charge).await;
+                // The other clients had their turns meanwhile.
+                turn = self.inner.turns.start();
             }
-
-            self.forward(&served, &batch).await?;
-            batch.clear();
             if let Some(violation) = violation {
                 warn!("Disconnecting `{}`, as {violation}", served.unique_name);
                 self.disconnect(&served.unique_name);
@@ -111,7 +88,7 @@ impl Peers {
         if let Some(reader) = reader {
             self.serve_on(reader, served.unique_name).await;
 
-            return Ok(());
+            return;
         }
         trace!("Peer `{}` disconnected", served.unique_name);
 
@@ -122,7 +99,7 @@ impl Peers {
         // it.
         let names_changes = {
             let mut routing = self.routing_mut();
-            if routing.remove_peer(served.unique_name.as_str()).is_some() {
+            if routing.remove_client(&served.unique_name) {
                 let names = &mut routing.name_registry;
                 let mut names_changes = names.release_all(served.unique_name.inner().clone());
                 names_changes.push(NameOwnerChanged::vanished(served.unique_name));
@@ -131,8 +108,6 @@ impl Peers {
             } else {
                 // The bus cleaned up after the peer as it turned it into a monitor, and sent the
                 // signals then.
-                routing.monitors.remove(&served.unique_name);
-
                 None
             }
         };
@@ -141,14 +116,12 @@ impl Peers {
         self.inner.paused_changed.notify(usize::MAX);
 
         let Some(names_changes) = names_changes else {
-            return Ok(());
+            return;
         };
         // A hand-over waits for the rest of the clean-up.
         let _chore = self.inner.chores.start();
         self.signal_name_changes(&names_changes);
         self.end_calls_of(served.id).await;
-
-        Ok(())
     }
 
     /// Release the names of the peer `unique_name` that goes, a few at a time, but for the last
@@ -248,7 +221,7 @@ impl Peers {
         }
         // Removing the monitor, and letting go of its reader, close its connection, once the
         // monitor took what is left to write to it.
-        self.routing_mut().monitors.remove(&unique_name);
+        self.routing_mut().remove_client(&unique_name);
         // A pause waits for the monitor no more.
         #[cfg(target_os = "linux")]
         self.inner.paused_changed.notify(usize::MAX);
@@ -344,6 +317,85 @@ impl Served {
     }
 }
 
+/// A batch of the messages of a peer: the first, and those that the peer sent after it, as far as
+/// they are here already.
+///
+/// The batch takes each message from the peer only as the bus asks for it. It ends once it has
+/// reached [`MAX_BATCH`], [`MAX_BATCH_BYTES`] or [`MAX_BATCH_TIME`].
+struct Batch<'s> {
+    stream: &'s mut Stream,
+    /// The first message, until the batch yields it.
+    first: Option<Result<Message, Invalid>>,
+    start: Instant,
+    num_msgs: usize,
+    num_bytes: usize,
+    /// What is wrong with the message that ended the batch, if the bus has to disconnect the peer
+    /// for it.
+    violation: Option<Invalid>,
+    /// Whether the peer went, so that nothing comes after the batch.
+    ended: bool,
+}
+
+impl<'s> Batch<'s> {
+    /// The batch that starts with `first`, the last message that `stream` yielded.
+    fn new(first: Result<Message, Invalid>, stream: &'s mut Stream) -> Self {
+        Self {
+            stream,
+            first: Some(first),
+            start: Instant::now(),
+            num_msgs: 0,
+            num_bytes: 0,
+            violation: None,
+            ended: false,
+        }
+    }
+
+    /// The next message, valid or not, if the batch goes on.
+    fn next_message(&mut self) -> Option<Result<Message, Invalid>> {
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        if self.num_msgs == MAX_BATCH
+            || self.num_bytes >= MAX_BATCH_BYTES
+            || self.start.elapsed() >= MAX_BATCH_TIME
+        {
+            return None;
+        }
+        match self.stream.try_next() {
+            Poll::Ready(msg) => {
+                self.ended = msg.is_none();
+
+                msg
+            }
+            Poll::Pending => None,
+        }
+    }
+}
+
+impl Iterator for Batch<'_> {
+    type Item = Message;
+
+    fn next(&mut self) -> Option<Message> {
+        loop {
+            let msg = self.next_message()?;
+            self.num_msgs += 1;
+            match msg {
+                Ok(msg) => {
+                    self.num_bytes += msg.data().len();
+
+                    return Some(msg);
+                }
+                Err(Invalid::Dropped(e)) => debug!("{e}"),
+                Err(invalid) => {
+                    self.violation = Some(invalid);
+
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// How many messages of a peer the bus forwards in one batch, at most.
 pub const MAX_BATCH: usize = 16;
 
@@ -354,6 +406,13 @@ pub const MAX_BATCH: usize = 16;
 /// that sends large messages from holding the others up for long. Messages of up to 1 KiB still go
 /// up to [`MAX_BATCH`] in a batch.
 pub const MAX_BATCH_BYTES: usize = 16 * 1024;
+
+/// How long a batch of a peer's messages takes before it ends.
+///
+/// A batch ends with the message that the bus is at by then. Some messages take the bus long, such
+/// as a signal that it matches against many rules. Most batches take less than this, so they stay
+/// whole.
+const MAX_BATCH_TIME: Duration = Duration::from_micros(250);
 
 impl PendingCall {
     /// The `NoReply` error, from the bus, to the call, as dbus-broker sends to each call that waits

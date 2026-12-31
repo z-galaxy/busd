@@ -587,9 +587,9 @@ async fn forwards_during_a_reload_(bus: TestBus) -> anyhow::Result<()> {
 
         Ok(Config::default())
     });
-    let reloading = zruntime::spawn({
-        let conn = sender.clone();
-        async move { call(&conn, BUS_NAME, BUS_PATH, BUS_NAME, "ReloadConfig").await }
+    let reloader = bus.connect().await?;
+    let reloading = zruntime::spawn(async move {
+        call(&reloader, BUS_NAME, BUS_PATH, BUS_NAME, "ReloadConfig").await
     });
     zruntime::unblock(move || starts.recv()).await?;
 

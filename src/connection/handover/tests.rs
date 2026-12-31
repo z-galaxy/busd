@@ -19,15 +19,15 @@ use crate::{
         read::{fds_dropped_error, Unread},
         tests::{
             assert_read_end_closed, at_the_fd_limit, concat, fd_pair, fill, halves, halves_of,
-            in_own_process, is_io_error, long_signal_with_fds, name, next, pair, poll_once,
-            read_exact, read_fill, read_to_end, reader_of, recv_exact, send, send_raw, signal,
-            signal_with_fds, uid, user, write_all,
+            is_io_error, long_signal_with_fds, name, next, pair, poll_once, read_exact, read_fill,
+            read_to_end, reader_of, recv_exact, send, send_raw, signal, signal_with_fds, uid, user,
+            write_all,
         },
         write::Chunk,
         Connection,
     },
     runtime,
-    testing::{within, WAIT},
+    testing::{in_own_process, within, WAIT},
     user::{Resources, User, Users},
 };
 
@@ -70,9 +70,12 @@ fn records_go_through_whole() {
             false,
             Some((long.data().bytes()[3..].to_vec(), 1000)),
             vec![
-                (signal_with_fds(&[theirs(1)]), 0),
-                (signal(10, 4), 1001),
-                (signal_with_fds(&[theirs(2), theirs(3)]), u32::MAX),
+                (Chunk::Message(signal_with_fds(&[theirs(1)])), 0),
+                (Chunk::Message(signal(10, 4)), 1001),
+                (
+                    Chunk::Monitored(signal_with_fds(&[theirs(2), theirs(3)])),
+                    u32::MAX,
+                ),
             ],
         ),
         // A message alone, whose length is a multiple of 8, so that no zeros follow it.
@@ -83,7 +86,7 @@ fn records_go_through_whole() {
             false,
             false,
             None,
-            vec![(signal(4, 5), 1000)],
+            vec![(Chunk::Message(signal(4, 5)), 1000)],
         ),
         // All of those.
         (
@@ -94,8 +97,11 @@ fn records_go_through_whole() {
             true,
             Some((long.data().bytes()[5000..].to_vec(), 0)),
             vec![
-                (signal(20, 6), 1000),
-                (signal_with_fds(&[theirs(1), theirs(3)]), 1001),
+                (Chunk::Monitored(signal(20, 6)), 1000),
+                (
+                    Chunk::Message(signal_with_fds(&[theirs(1), theirs(3)])),
+                    1001,
+                ),
             ],
         ),
     ];
@@ -142,7 +148,7 @@ fn records_are_saved_into_their_length_alone() {
         },
         undelivered: Undelivered {
             rest: None,
-            kept: vec![(signal(10, 1), 1000)],
+            kept: vec![(Chunk::Message(signal(10, 1)), 1000)],
             fds_in_flight: None,
         },
     };
@@ -177,7 +183,10 @@ fn malformed_records_are_refused() {
         },
         undelivered: Undelivered {
             rest: Some((vec![7; 13], 1000)),
-            kept: kept.iter().map(|msg| (msg.clone(), 1001)).collect(),
+            kept: kept
+                .iter()
+                .map(|msg| (Chunk::Message(msg.clone()), 1001))
+                .collect(),
             fds_in_flight: None,
         },
     };
@@ -213,15 +222,20 @@ fn malformed_records_are_refused() {
             invalid,
         ),
         ("version 0", Box::new(|r| u16_at(r, 8, 0)), 4, invalid),
-        ("version 4", Box::new(|r| u16_at(r, 8, 4)), 4, invalid),
+        ("version 5", Box::new(|r| u16_at(r, 8, 5)), 4, invalid),
         (
-            "version 6",
-            Box::new(|r| u16_at(r, 8, 6)),
+            "version 7",
+            Box::new(|r| u16_at(r, 8, 7)),
             4,
             io::ErrorKind::Unsupported,
         ),
         ("unknown flag", Box::new(|r| u16_at(r, 10, 15)), 4, invalid),
-        ("not 0", Box::new(|r| r[HEADER + 14] = 1), 4, invalid),
+        (
+            "invalid monitor flag (2)",
+            Box::new(|r| u32_at(r, HEADER + 12, 2)),
+            4,
+            invalid,
+        ),
         (
             "one message more",
             Box::new(|r| u32_at(r, 12, 3)),
@@ -392,10 +406,7 @@ fn hand_overs_take_what_is_left_to_write() {
         let handover = alone(connection).hand_over(reader).unwrap();
         assert_eq!(handover.undelivered.rest, None);
         assert_eq!(handover.undelivered.kept.len(), 1);
-        assert_eq!(
-            handover.undelivered.kept[0].0.data().bytes(),
-            msg.data().bytes()
-        );
+        assert_eq!(handover.undelivered.kept[0].0.bytes(), msg.data().bytes());
     });
 }
 
@@ -427,8 +438,8 @@ fn unwritten_messages_count_for_their_sender_in_the_next_instance() {
                 ..Resources::MAX_PER_USER
             });
             let _taken_over = Connection::taken_over(handover, name(), &user).unwrap();
-            assert!(user.charge(&sender, Resources::bytes(1)).is_none());
-            assert!(user.charge(&user, Resources::bytes(1)).is_some());
+            assert!(user.charge(&sender, Resources::bytes(1)).is_err());
+            assert!(user.charge(&user, Resources::bytes(1)).is_ok());
         }
     });
 }
@@ -522,11 +533,11 @@ fn partly_read_messages_count_in_the_next_instance() {
         };
         let user = Users::new(max).user(uid());
         let (mut reader, _connection) = Connection::taken_over(handover, name(), &user).unwrap();
-        assert!(user.charge(&user, Resources::bytes(1)).is_none());
+        assert!(user.charge(&user, Resources::bytes(1)).is_err());
 
         send_raw(&client, rest, &[]);
         assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
-        assert!(user.charge(&user, Resources::bytes(1)).is_some());
+        assert!(user.charge(&user, Resources::bytes(1)).is_ok());
     });
 }
 
@@ -537,25 +548,38 @@ fn partly_read_messages_count_in_the_next_instance() {
 #[timeout(30000)]
 fn long_messages_that_the_bus_did_not_get_to_count_in_the_next_instance() {
     crate::testing::block_on(async {
-        let (bus, client) = pair();
-        let (mut reader, connection) = halves(bus);
-        let (msg, long) = (signal(10, 1), signal(10_000, 2));
-        let mut bytes = msg.data().to_vec();
-        bytes.extend_from_slice(&long.data()[..500]);
-        send_raw(&client, &bytes, &[]);
-        assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+        for lacking in [0, 1] {
+            let (bus, client) = pair();
+            let (mut reader, connection) = halves(bus);
+            let (short, long) = (signal(600, 1), signal(10_000, 2));
+            // The second read brings the rest of the short messages, and more of the long one than
+            // the next instance reads at a time at first.
+            let msgs = [short.clone(), short.clone()];
+            let (start, rest) = long.data().bytes().split_at(5_000);
+            send_raw(&client, &[&concat(&msgs), start].concat(), &[]);
+            for msg in &msgs {
+                assert_eq!(next(&mut reader).await.data().bytes(), msg.data().bytes());
+            }
 
-        let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
-        assert_eq!(handover.unread.bytes, long.data()[..500]);
-        let max = Resources {
-            num_bytes: Connection::RESOURCES.num_bytes + long.data().len() - 1,
-            ..Resources::MAX_PER_USER
-        };
-        let user = Users::new(max).user(uid());
-        let (mut reader, _connection) = Connection::taken_over(handover, name(), &user).unwrap();
+            let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
+            assert_eq!(handover.unread.bytes, start);
+            let max = Resources {
+                num_bytes: Connection::RESOURCES.num_bytes + long.data().len() - lacking,
+                ..Resources::MAX_PER_USER
+            };
+            let user = Users::new(max).user(uid());
+            let (mut reader, _connection) =
+                Connection::taken_over(handover, name(), &user).unwrap();
 
-        let error = reader.next().await.unwrap().unwrap_err();
-        assert!(is_io_error(&error, io::ErrorKind::QuotaExceeded), "{error}");
+            send_raw(&client, rest, &[]);
+            let next = reader.next().await.unwrap();
+            if lacking == 0 {
+                assert_eq!(next.unwrap().data().bytes(), long.data().bytes());
+            } else {
+                let error = next.unwrap_err();
+                assert!(is_io_error(&error, io::ErrorKind::QuotaExceeded), "{error}");
+            }
+        }
     });
 }
 
@@ -731,7 +755,7 @@ fn fds_in_flight_are_handed_over() {
             connection.queue(&first, &sender).unwrap();
             connection.queue(&last, &user).unwrap();
             connection.flush();
-            assert_eq!(user.charge(&sender, first_bytes).is_none(), partly);
+            assert_eq!(user.charge(&sender, first_bytes).is_err(), partly);
 
             let handover = carried(alone(connection).hand_over(reader).unwrap(), true);
             let undelivered = &handover.undelivered;
@@ -743,15 +767,15 @@ fn fds_in_flight_are_handed_over() {
             let connection = Rc::new(connection);
             connection.flush();
             assert_eq!(connection.unwritten_len(), unwritten);
-            assert!(user.charge(&user, Resources::fds(7)).is_none());
-            assert!(user.charge(&sender, Resources::fds(1)).is_none());
-            assert_eq!(user.charge(&sender, first_bytes).is_none(), partly);
+            assert!(user.charge(&user, Resources::fds(7)).is_err());
+            assert!(user.charge(&sender, Resources::fds(1)).is_err());
+            assert_eq!(user.charge(&sender, first_bytes).is_err(), partly);
 
             let mut client = reader_of(Rc::new(client));
             for msg in [&first, &last] {
                 assert_eq!(next(&mut client).await.data().bytes(), msg.data().bytes());
             }
-            assert!(user.charge(&user, Resources::fds(8)).is_some());
+            assert!(user.charge(&user, Resources::fds(8)).is_ok());
         }
     });
 }
@@ -801,15 +825,10 @@ fn assert_same(restored: &Handover, handover: &Handover) {
     assert_eq!(undelivered.rest, expected.rest);
     assert_eq!(undelivered.kept.len(), expected.kept.len());
     for ((restored, restored_actor), (kept, actor)) in undelivered.kept.iter().zip(&expected.kept) {
-        assert_eq!(restored.data().bytes(), kept.data().bytes());
+        assert_eq!(mem::discriminant(restored), mem::discriminant(kept));
+        assert_eq!(restored.bytes(), kept.bytes());
         assert_eq!(restored_actor, actor);
-        let fds = |msg: &Message| {
-            msg.data()
-                .fds()
-                .iter()
-                .map(|fd| identity(fd.as_fd()))
-                .collect::<Vec<_>>()
-        };
+        let fds = |chunk: &Chunk| chunk.fds().map(identity).collect::<Vec<_>>();
         assert_eq!(fds(restored), fds(kept));
     }
     assert_eq!(

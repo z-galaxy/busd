@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use busd::testing::{address_of, call_bus, socket_path, within, WAIT};
+use busd::testing::{address_of, call_bus, limit_spare_fds, socket_path, within, WAIT};
 use futures_util::StreamExt;
 use ntest::timeout;
 use rand::{
@@ -352,11 +352,10 @@ fn no_take_over_under_too_low_an_fd_limit() {
     assert_eq!(owner(&late, "org.freedesktop.DBus"), "org.freedesktop.DBus");
 }
 
-/// A bus that has no FD to spare, as it has as many open as its hard limit takes, still hands
-/// over: it keeps some free from the start for the state memfd, the queue socket and the pipe of
-/// the barrier, so it stores the state memfd, and the connection FDs of the clients whose client
-/// sockets it could duplicate. The next instance, with a limit that they fit under, serves every
-/// client that was stored.
+/// A bus that can open only one more FD under its hard limit still hands over: it keeps some free
+/// from the start for the state memfd, the queue socket and the pipe of the barrier, so it stores
+/// the state memfd, and the connection FDs of the clients whose client sockets it could duplicate.
+/// The next instance, with a limit that they fit under, serves every client that was stored.
 #[test]
 #[timeout(60000)]
 fn hand_over_at_the_hard_fd_limit() {
@@ -365,21 +364,17 @@ fn hand_over_at_the_hard_fd_limit() {
     let address = socket.address();
     let mut systemd = Systemd::activating(&socket.0);
 
-    let mut first = Busd::spawn_limited(&mut systemd, &address, FDSTORE_MAX, Some(HARD_NOFILE));
+    let mut first = Busd::spawn(&mut systemd, &address, FDSTORE_MAX);
     systemd.until_ready();
-    // Clients connect until busd has hardly a file descriptor left. They stop once one more client
-    // could take the last FD, which busd needs to duplicate the client sockets as it hands over.
-    let mut clients = Vec::new();
-    let mut open = first.open_fds();
-    // The most file descriptors that busd opened for a client.
-    let mut per_client = 0;
-    while HARD_NOFILE - open > per_client {
-        let name = format!("{NAME}{}", clients.len());
-        clients.push((Client::connect(&address, Some(&name)), name));
-        let before = open;
-        open = first.open_fds();
-        per_client = per_client.max(open.saturating_sub(before));
-    }
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|i| {
+            let name = format!("{NAME}{i}");
+
+            (Client::connect(&address, Some(&name)), name)
+        })
+        .collect();
+    // busd needs one to duplicate the client sockets as it hands over.
+    limit_spare_fds(&first.child, 1).unwrap();
     hand_over(&mut first, &mut systemd, &socket);
     let stored = systemd.check_stored();
     assert!(
@@ -389,7 +384,7 @@ fn hand_over_at_the_hard_fd_limit() {
     );
 
     let removed = systemd.names();
-    let _second = Busd::spawn_limited(&mut systemd, &address, FDSTORE_MAX, Some(HIGH_NOFILE));
+    let _second = Busd::spawn(&mut systemd, &address, FDSTORE_MAX);
     systemd.until_ready();
     assert_eq!(systemd.take_removed(), removed);
     let late = Client::connect(&address, None);
@@ -837,13 +832,6 @@ impl Busd {
         command
     }
 
-    /// How many file descriptors busd has open.
-    fn open_fds(&self) -> libc::rlim_t {
-        let fds = fs::read_dir(format!("/proc/{}/fd", self.child.id())).unwrap();
-
-        fds.count() as libc::rlim_t
-    }
-
     /// Sends `signal` to busd.
     fn signal(&self, signal: c_int) {
         busd::testing::kill(&self.child, signal).unwrap();
@@ -1010,10 +998,6 @@ const LOW_NOFILE: libc::rlim_t = 64;
 /// How many clients the test hands over to a next instance under `LOW_NOFILE`: one client socket
 /// each, as many as that limit takes, so that they can't all fit, while many of them would.
 const CLIENTS: usize = LOW_NOFILE as usize;
-const HARD_NOFILE: libc::rlim_t = 64;
-/// A limit of open FDs that what a bus under `HARD_NOFILE` hands over fits under, with the process
-/// FD of each client.
-const HIGH_NOFILE: libc::rlim_t = 4 * HARD_NOFILE;
 /// How many calls a client makes to a bus that is told to stop while it answers them.
 const CALLS_ON_THEIR_WAY: u32 = 5000;
 /// The name of the unit of socket activation, which starts like the names of the stored FDs.

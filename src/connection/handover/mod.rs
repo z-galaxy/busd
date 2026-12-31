@@ -14,7 +14,7 @@
 //! ```text
 //! offset  size            field
 //!      0  8               b"busd-cnx"
-//!      8  2               format version, 5
+//!      8  2               format version, 6
 //!     10  2               flags: bit 0 if the client passes file descriptors, bit 1 if the
 //!                         kernel dropped file descriptors that came in over the socket, bit 2 if
 //!                         the bus charged the client's user for the message that the unread
@@ -30,7 +30,8 @@
 //!     44  4               the uid of the user that the bus keeps those on behalf of, 0 if there
 //!                         are none
 //!     48  16 × W          for each whole message: its length, its number of file descriptors, the
-//!                         uid of the user that the bus keeps it on behalf of, and 0, 4 bytes each
+//!                         uid of the user that the bus keeps it on behalf of, and 1 if the client
+//!                         gets it as a monitor, or 0 if not, 4 bytes each
 //!         U               the unread bytes, then zeros up to a multiple of 8
 //!         C + the W       the rest, then the whole messages, then zeros up to a multiple of 8,
 //!                         to the end of the record
@@ -47,7 +48,10 @@ use std::{
 use zbus::Message;
 use zoter::{Restore, Save};
 
-use super::{read::Unread, write::Undelivered};
+use super::{
+    read::Unread,
+    write::{Chunk, Undelivered},
+};
 
 /// The hand-over of a client's connection: its socket, its unread bytes, and what is left to write
 /// to it, with the file descriptors of both.
@@ -143,10 +147,15 @@ impl Save for Handover {
         let num_fds_in_flight = count(num_fds_in_flight)?;
         let table = kept
             .iter()
-            .map(|(msg, actor)| {
-                let data = msg.data();
+            .map(|(chunk, actor)| {
+                let monitored = matches!(chunk, Chunk::Monitored(_));
 
-                Ok([count(data.len())?, count(data.fds().len())?, *actor, 0])
+                Ok([
+                    count(chunk.bytes().len())?,
+                    count(chunk.fds().len())?,
+                    *actor,
+                    monitored.into(),
+                ])
             })
             .collect::<io::Result<Vec<_>>>()?;
         let (rest, rest_actor) = self.undelivered.rest();
@@ -179,8 +188,8 @@ impl Save for Handover {
         record.put(&self.unread.bytes);
         record.zeros(padding(self.unread_len()));
         record.put(rest);
-        for (msg, _) in kept {
-            record.put(msg.data().bytes());
+        for (chunk, _) in kept {
+            record.put(chunk.bytes());
         }
         record.zeros(padding(self.unwritten_len()));
         debug_assert!(
@@ -258,7 +267,7 @@ impl Restore for Handover {
             .len()
             .checked_sub(1)
             .and_then(|n| n.checked_sub(unread_fds));
-        for (_, count, _) in &table {
+        for (_, count, ..) in &table {
             left = left.and_then(|left| left.checked_sub(*count));
         }
         if end != record.len() || left != Some(0) {
@@ -271,7 +280,7 @@ impl Restore for Handover {
         let (rest, mut whole) = unwritten.split_at(rest);
         let kept = table
             .iter()
-            .map(|(len, count, actor)| {
+            .map(|(len, count, actor, monitored)| {
                 let (bytes, after) = whole.split_at(*len);
                 whole = after;
                 let mut fds: Vec<_> = fds.by_ref().take(*count).collect();
@@ -281,7 +290,13 @@ impl Restore for Handover {
                     return Err(malformed());
                 }
 
-                Ok((msg, *actor))
+                let chunk = if *monitored {
+                    Chunk::Monitored(msg)
+                } else {
+                    Chunk::Message(msg)
+                };
+
+                Ok((chunk, *actor))
             })
             .collect::<io::Result<_>>()?;
 
@@ -323,14 +338,22 @@ impl Record<'_> {
     }
 }
 
-/// The length and the number of file descriptors of a message, and the uid of the user that the bus
-/// keeps it on behalf of, from `entry`, its entry in a record's table.
-fn entry(entry: &[u8; ENTRY]) -> io::Result<(usize, usize, u32)> {
-    if field::<4>(entry, 12)? != [0; 4] {
-        return Err(malformed());
-    }
+/// The length and the number of file descriptors of a message, the uid of the user that the bus
+/// keeps it on behalf of, and whether the client gets it as a monitor, from `entry`, its entry in a
+/// record's table.
+fn entry(entry: &[u8; ENTRY]) -> io::Result<(usize, usize, u32, bool)> {
+    let monitored = match u32::from_le_bytes(field(entry, 12)?) {
+        0 => false,
+        1 => true,
+        _ => return Err(malformed()),
+    };
 
-    Ok((count_at(entry, 0)?, count_at(entry, 4)?, uid_at(entry, 8)?))
+    Ok((
+        count_at(entry, 0)?,
+        count_at(entry, 4)?,
+        uid_at(entry, 8)?,
+        monitored,
+    ))
 }
 
 /// The count of 4 bytes of `record` at `at`.
@@ -404,7 +427,7 @@ fn invalid_input(reason: &'static str) -> io::Error {
 /// The bytes that start a record.
 const MAGIC: &[u8] = b"busd-cnx";
 /// Record format version. Readers reject records with a newer version.
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 /// The flag of a record of a client that passes file descriptors.
 const FD_PASSING: u16 = 1;
 /// The flag of a record of a connection whose kernel dropped file descriptors that came in over its

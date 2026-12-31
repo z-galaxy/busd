@@ -15,7 +15,7 @@ use zbus::{fdo::ConnectionCredentials, OwnedGuid};
 #[cfg(target_os = "linux")]
 use crate::{connection, user::Users};
 use crate::{
-    connection::{Connection, Reader},
+    connection::{Connection, Dropped, Reader},
     match_rules::MatchRules,
     policy::PeerPolicy,
     user::{Charge, User},
@@ -40,17 +40,22 @@ impl Peer {
     /// `socket` has authenticated to the bus of `guid`.
     ///
     /// The client has `credentials`, as its socket reports them. The peer is of the user that
-    /// `charge` charges its connection to.
+    /// `charge` charges its connection to. The connection calls `on_fds_refused` as
+    /// [`Connection::on_fds_refused`] has it.
     ///
     /// It fails if `credentials` tell no user, if the socket can't go on the `LocalRuntime` that
     /// the calling thread runs, or if the handshake does.
-    pub async fn new(
+    pub async fn new<F>(
         guid: &OwnedGuid,
         id: usize,
         socket: std::os::unix::net::UnixStream,
         credentials: ConnectionCredentials,
         charge: Charge,
-    ) -> Result<(Self, Stream)> {
+        on_fds_refused: F,
+    ) -> Result<(Self, Stream)>
+    where
+        F: Fn(Dropped<'_>) + 'static,
+    {
         debug_assert_ne!(id, BUS_ID, "a client numbered as the bus");
         // A client authenticates with the EXTERNAL mechanism, the only one that dbus-broker takes
         // too: as the uid that its socket tells, which `credentials` tell too.
@@ -59,6 +64,7 @@ impl Peer {
             .context("The client has no user")?;
         let (reader, connection) =
             Connection::accept(socket, guid, socket_uid, unique_name(id), charge).await?;
+        let connection = connection.on_fds_refused(on_fds_refused);
         trace!("created: {:?}", connection);
         let client = Client::new(Rc::new(connection), id, MatchRules::default());
 
@@ -172,10 +178,19 @@ impl Peer {
     /// The peer that another instance of the bus handed over, `client`.
     ///
     /// Its connection and its match rules are charged to its user among `users`, whatever the quota
-    /// of the user. It fails if its credentials can't be looked up, which tell its user, or if its
-    /// socket can't go on the `LocalRuntime` that the calling thread runs.
+    /// of the user. The connection calls `on_fds_refused` as [`Connection::on_fds_refused`] has it.
+    ///
+    /// It fails if its credentials can't be looked up, which tell its user, or if its socket can't
+    /// go on the `LocalRuntime` that the calling thread runs.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn handed_over(client: HandedOver, users: &Users) -> Result<(Self, Stream)> {
+    pub(crate) async fn handed_over<F>(
+        client: HandedOver,
+        users: &Users,
+        on_fds_refused: F,
+    ) -> Result<(Self, Stream)>
+    where
+        F: Fn(Dropped<'_>) + 'static,
+    {
         let HandedOver {
             id,
             handover,
@@ -197,6 +212,7 @@ impl Peer {
         // write to the client before anything else.
         let user = users.user(uid);
         let (reader, connection) = Connection::taken_over(handover, unique_name(id), &user)?;
+        let connection = connection.on_fds_refused(on_fds_refused);
         trace!("handed over: {:?}", connection);
         let match_rules = MatchRules::taken_over(match_rules, &user);
         let client = Client::new(Rc::new(connection), id, match_rules);

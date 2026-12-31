@@ -113,10 +113,13 @@ messages for the clients that don't read them. These `<limit>` elements of the c
 limits: `max_outgoing_bytes`, `max_outgoing_unix_fds` and `max_match_rules_per_connection`. busd
 multiplies each of them by `max_connections_per_user`. It ignores the other limits.
 
+Whatever the limits, busd caps the quota of file descriptors of each user at a quarter of those that
+it can have open. On Linux, it charges two file descriptors for each connection.
+
 busd logs its errors, warnings and notable events, such as where it listens, to stderr. `RUST_LOG`
 asks for more, or less, with comma-separated `target=level` directives, and a bare level for the
 other targets: `RUST_LOG=busd=debug` adds the debugging logs of busd, and `RUST_LOG=warn` leaves the
-events out.
+events out. If whatever reads the log can't keep up, busd drops lines, and says in the log how many.
 
 Since auto-starting of services is not yet implemented, you'll have to start services manually:
 

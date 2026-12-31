@@ -1,10 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    fmt, mem,
+    error, fmt, mem,
     ops::{AddAssign, Index, SubAssign},
     rc::{Rc, Weak},
 };
+
+use zbus::fdo;
 
 use crate::warn;
 
@@ -20,7 +22,8 @@ use crate::warn;
 /// - each match rule of the client, to the same user: see [`MatchRules`];
 /// - each name that the client owns or queues for, to the same user: see [`NameOwner`];
 /// - each call that waits for its reply, to the user of the callee, on behalf of that of the
-///   caller.
+///   caller;
+/// - each call to the bus itself that the bus has yet to take up, to the user of the caller.
 ///
 /// [`Connection::RESOURCES`]: crate::connection::Connection::RESOURCES
 /// [`Reader`]: crate::connection::Reader
@@ -109,7 +112,11 @@ impl User {
     /// example because one of the messages is larger than what a socket takes at once.
     ///
     /// The first refusal is logged, for as long as the bus keeps anything on behalf of `actor`.
-    pub fn charge(&self, actor: &User, amounts: Resources) -> Option<Charge> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if `actor` would have more of a resource than it may.
+    pub fn charge(&self, actor: &User, amounts: Resources) -> Result<Charge, QuotaExceeded> {
         let (user, actor) = (self.uid(), actor.uid());
         let exceeded = self.exceeded_by(actor, amounts).and_then(|_| {
             (self.0.accounts.make_room.0)();
@@ -117,7 +124,7 @@ impl User {
             self.exceeded_by(actor, amounts)
         });
         let Some(resource) = exceeded else {
-            return Some(self.count(actor, amounts));
+            return Ok(self.count(actor, amounts));
         };
         if self.0.balance.borrow_mut().is_first_refusal(actor) {
             if actor == user {
@@ -130,7 +137,10 @@ impl User {
             }
         }
 
-        None
+        Err(QuotaExceeded {
+            uid: user,
+            resource,
+        })
     }
 
     /// Charge `amounts` to the user, on behalf of the user of the uid `actor`, for what another
@@ -144,21 +154,9 @@ impl User {
         self.count(actor, amounts)
     }
 
-    /// The resource that the user of the uid `actor` would have more of than it may, if the bus
-    /// charged `amounts` to the user on its behalf.
-    fn exceeded_by(&self, actor: u32, amounts: Resources) -> Option<Resource> {
-        let max = self.0.accounts.max.get();
-        let balance = self.0.balance.borrow();
-
-        Resource::ALL.into_iter().find(|&resource| {
-            let amount = amounts[resource];
-
-            amount > 0 && balance.exceeds(resource, self.uid(), actor, amount, max[resource])
-        })
-    }
-
-    /// Charge `amounts` to the user, on behalf of the user of the uid `actor`.
-    fn count(&self, actor: u32, amounts: Resources) -> Charge {
+    /// Charge `amounts` to the user, on behalf of the user of the uid `actor`, whatever `actor` has
+    /// of the resources of the user already.
+    pub(crate) fn count(&self, actor: u32, amounts: Resources) -> Charge {
         self.0.balance.borrow_mut().add(actor, amounts);
 
         Charge {
@@ -166,6 +164,52 @@ impl User {
             actor,
             amounts,
         }
+    }
+
+    /// How much less the bus would have to keep for the user, to have room for `amounts` on behalf
+    /// of the user itself.
+    ///
+    /// This is nothing of a resource that `amounts` has nothing of.
+    pub(crate) fn shortage(&self, amounts: Resources) -> Resources {
+        let max = self.max();
+        let used = self.0.balance.borrow().used;
+        let shortage = |resource| match amounts[resource] {
+            0 => 0,
+            // The sum of `used` and `amount` can be more than a `usize` holds: see
+            // `Balance::exceeds`.
+            amount => {
+                let left = max[resource].saturating_sub(used[resource]);
+                // A reload can lower the maximum to less than the bus already keeps.
+                let excess = used[resource].saturating_sub(max[resource]);
+
+                excess.saturating_add(amount.saturating_sub(left))
+            }
+        };
+
+        Resources {
+            num_bytes: shortage(Resource::Bytes),
+            num_fds: shortage(Resource::Fds),
+            num_match_rules: shortage(Resource::MatchRules),
+            num_objects: shortage(Resource::Objects),
+        }
+    }
+
+    /// How much the bus keeps for the user at most.
+    pub(crate) fn max(&self) -> Resources {
+        self.0.accounts.max.get()
+    }
+
+    /// The resource that the user of the uid `actor` would have more of than it may, if the bus
+    /// charged `amounts` to the user on its behalf.
+    fn exceeded_by(&self, actor: u32, amounts: Resources) -> Option<Resource> {
+        let max = self.max();
+        let balance = self.0.balance.borrow();
+
+        Resource::ALL.into_iter().find(|&resource| {
+            let amount = amounts[resource];
+
+            amount > 0 && balance.exceeds(resource, self.uid(), actor, amount, max[resource])
+        })
     }
 }
 
@@ -207,6 +251,36 @@ impl Drop for Charge {
     fn drop(&mut self) {
         let mut balance = self.user.0.balance.borrow_mut();
         balance.remove(self.actor, self.amounts);
+    }
+}
+
+/// The error of a charge that would have the bus keep more for a user than it may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaExceeded {
+    /// The uid of the user.
+    pub uid: u32,
+    /// What the bus would keep too much of.
+    pub resource: Resource,
+}
+
+impl fmt::Display for QuotaExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { uid, resource } = self;
+
+        write!(
+            f,
+            "the bus keeps as many {resource} for the user {uid} as it may"
+        )
+    }
+}
+
+impl error::Error for QuotaExceeded {}
+
+/// The error of the bus for a call that would have it keep too much. dbus-broker gives it the same
+/// name and text, whether the sender exceeds its own quota or its share of another user's quota.
+impl From<QuotaExceeded> for fdo::Error {
+    fn from(_: QuotaExceeded) -> Self {
+        Self::LimitsExceeded("Sending user's quota exceeded".to_string())
     }
 }
 
@@ -260,6 +334,13 @@ impl Resources {
             ..Self::NONE
         }
     }
+
+    /// Whether this is as much of each resource as `other`, or more.
+    pub(crate) fn covers(self, other: Self) -> bool {
+        Resource::ALL
+            .into_iter()
+            .all(|resource| self[resource] >= other[resource])
+    }
 }
 
 impl Index<Resource> for Resources {
@@ -280,11 +361,12 @@ impl Index<Resource> for Resources {
 }
 
 impl AddAssign for Resources {
+    /// If a sum is more than a `usize` holds, it is `usize::MAX`.
     fn add_assign(&mut self, other: Self) {
-        self.num_bytes += other.num_bytes;
-        self.num_fds += other.num_fds;
-        self.num_match_rules += other.num_match_rules;
-        self.num_objects += other.num_objects;
+        self.num_bytes = self.num_bytes.saturating_add(other.num_bytes);
+        self.num_fds = self.num_fds.saturating_add(other.num_fds);
+        self.num_match_rules = self.num_match_rules.saturating_add(other.num_match_rules);
+        self.num_objects = self.num_objects.saturating_add(other.num_objects);
     }
 }
 
@@ -313,7 +395,7 @@ pub enum Resource {
 
 impl Resource {
     /// Every resource.
-    const ALL: [Self; 4] = [Self::Bytes, Self::Fds, Self::MatchRules, Self::Objects];
+    pub(crate) const ALL: [Self; 4] = [Self::Bytes, Self::Fds, Self::MatchRules, Self::Objects];
 }
 
 impl fmt::Display for Resource {
@@ -453,7 +535,7 @@ mod tests {
         let mut charges = charge_all(&user, &user);
         assert_eq!(charges.len(), 3);
         charges.pop();
-        assert!(charge(&user, &user).is_some());
+        assert!(charge(&user, &user).is_ok());
     }
 
     #[test]
@@ -476,7 +558,7 @@ mod tests {
         // The user itself takes all of those that are left.
         let owns = charge_all(&user, &user);
         assert_eq!(owns.len(), 6);
-        assert!(charge(&user, &first).is_none());
+        assert!(charge(&user, &first).is_err());
 
         // The objects of the first that go are left for the others, and it no longer counts.
         drop(firsts);
@@ -494,7 +576,7 @@ mod tests {
 
         // The first object of the other user needs `1 * 2` objects left, as the other one counts in
         // with the user itself, but only one would be.
-        assert!(charge(&user, &other).is_none());
+        assert!(charge(&user, &other).is_err());
         assert_eq!(shares(&user), [(1, 1)]);
     }
 
@@ -504,7 +586,7 @@ mod tests {
         let users = users(3);
         let [user, other] = [1, 2].map(|uid| users.user(uid));
         let _own = charge(&user, &user).unwrap();
-        assert!(charge(&user, &other).is_none());
+        assert!(charge(&user, &other).is_err());
 
         // An object that another instance of the bus handed over counts, as any other, beyond the
         // share of `other`.
@@ -562,17 +644,13 @@ mod tests {
     /// A charge takes all of its amounts, or none of them.
     #[test]
     fn all_amounts_or_none() {
-        let amounts = |num_bytes, num_fds| Resources {
-            num_bytes,
-            num_fds,
-            ..Resources::NONE
-        };
         let user = Users::new(amounts(100, 1)).user(1);
         let used = || user.0.balance.borrow().used;
         let _first = user.charge(&user, amounts(40, 1)).unwrap();
 
         // There are bytes left, but no file descriptors.
-        assert!(user.charge(&user, amounts(40, 1)).is_none());
+        let error = user.charge(&user, amounts(40, 1)).unwrap_err();
+        assert_eq!(error.resource, Resource::Fds);
         assert_eq!(used(), amounts(40, 1));
         // File descriptors don't matter to a charge that has none.
         {
@@ -582,14 +660,43 @@ mod tests {
         assert_eq!(used(), amounts(40, 1));
     }
 
-    /// The bus refuses a charge, too, if the user would then have more than a `usize` holds.
+    /// The bus refuses a charge, too, if the user would then have more than a `usize` holds. It
+    /// still tells how much less it would have to keep.
     #[test]
     fn more_than_a_usize_holds() {
         let user = users(usize::MAX).user(1);
         let _most = user.charge(&user, objects(usize::MAX)).unwrap();
 
-        assert!(charge(&user, &user).is_none());
+        assert!(charge(&user, &user).is_err());
         assert_eq!(shares(&user), [(1, usize::MAX)]);
+        assert_eq!(user.shortage(objects(1)), objects(1));
+
+        let mut sum = objects(usize::MAX);
+        sum += objects(1);
+        assert_eq!(sum, objects(usize::MAX));
+    }
+
+    /// The shortage is how much less the bus has to keep before a charge fits. No resource matters
+    /// that the charge has nothing of.
+    #[test]
+    fn shortage_of_room() {
+        for last in [amounts(1, 0), amounts(0, 1)] {
+            let users = Users::new(amounts(100, 5));
+            let user = users.user(1);
+            let mut kept = user.charge(&user, amounts(90, 4)).unwrap();
+            assert_eq!(user.shortage(amounts(10, 1)), Resources::NONE);
+
+            users.set_max(amounts(100, 2));
+            assert_eq!(user.shortage(amounts(10, 0)), Resources::NONE);
+            let more = amounts(40, 1);
+            let mut shortage = user.shortage(more);
+            assert_eq!(shortage, amounts(30, 3));
+            shortage -= last;
+            kept.release(shortage);
+            assert!(user.charge(&user, more).is_err());
+            kept.release(last);
+            assert!(user.charge(&user, more).is_ok());
+        }
     }
 
     /// What is released of a charge doesn't count any more. A charge that is released as a whole
@@ -624,12 +731,12 @@ mod tests {
         let [user, first, second] = [1, 2, 3].map(|uid| users.user(uid));
 
         // The first user alone gets half of the bytes.
-        assert!(user.charge(&first, Resources::bytes(51)).is_none());
-        assert!(user.charge(&first, Resources::bytes(50)).is_some());
+        assert!(user.charge(&first, Resources::bytes(51)).is_err());
+        assert!(user.charge(&first, Resources::bytes(50)).is_ok());
         // With another user that has only an object, it gets a third.
         let _object = charge(&user, &second).unwrap();
-        assert!(user.charge(&first, Resources::bytes(34)).is_none());
-        assert!(user.charge(&first, Resources::bytes(33)).is_some());
+        assert!(user.charge(&first, Resources::bytes(34)).is_err());
+        assert!(user.charge(&first, Resources::bytes(33)).is_ok());
     }
 
     /// Only the first refusal counts as such, until the bus keeps nothing on behalf of the user any
@@ -641,7 +748,7 @@ mod tests {
         for _ in 0..2 {
             let _own = charge(&user, &user).unwrap();
             assert!(!user.0.balance.borrow().shares[&1].refused);
-            assert!(charge(&user, &user).is_none());
+            assert!(charge(&user, &user).is_err());
             assert!(!user.0.balance.borrow_mut().is_first_refusal(1));
             assert!(user.0.balance.borrow_mut().is_first_refusal(2));
             assert!(user.0.balance.borrow_mut().is_first_refusal(2));
@@ -669,13 +776,22 @@ mod tests {
         assert_eq!(shares(&user), [(1, 2)]);
         assert!(!user.0.balance.borrow().shares[&1].refused);
 
-        assert!(charge(&user, &user).is_none());
+        assert!(charge(&user, &user).is_err());
         assert!(user.0.balance.borrow().shares[&1].refused);
     }
 
     /// The accounts of users that may each have `max` objects.
     fn users(max: usize) -> Users {
         Users::new(objects(max))
+    }
+
+    /// This many bytes and file descriptors.
+    fn amounts(num_bytes: usize, num_fds: usize) -> Resources {
+        Resources {
+            num_bytes,
+            num_fds,
+            ..Resources::NONE
+        }
     }
 
     /// This many objects.
@@ -688,11 +804,11 @@ mod tests {
 
     /// Charge objects to `user` on behalf of `actor` until it may have no more.
     fn charge_all(user: &User, actor: &User) -> Vec<Charge> {
-        std::iter::from_fn(|| charge(user, actor)).collect()
+        std::iter::from_fn(|| charge(user, actor).ok()).collect()
     }
 
     /// Charge an object to `user` on behalf of `actor`, if it may have one more.
-    fn charge(user: &User, actor: &User) -> Option<Charge> {
+    fn charge(user: &User, actor: &User) -> Result<Charge, QuotaExceeded> {
         user.charge(actor, objects(1))
     }
 

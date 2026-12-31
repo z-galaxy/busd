@@ -9,7 +9,7 @@ use std::{
     rc::Rc,
 };
 
-use busd::{bus, config::Config, error, info, policy::Policy, warn};
+use busd::{bus, config::Config, error, info, policy::Policy, process::max_open_fds, warn};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -70,8 +70,9 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let passed = unsafe { zoter::Passed::from_env() }?;
 
-    // Only now, as the subscriber may open file descriptors or start threads of its own.
-    busd::tracing_subscriber::init();
+    // Only now, as this opens file descriptors and starts a thread.
+    let _log = busd::tracing_subscriber::init()
+        .context("Failed to start the thread that writes the log")?;
     if let Err(e) = raised {
         warn!("Failed to raise the limit of open file descriptors: {e}");
     }
@@ -100,7 +101,7 @@ async fn run(
 
     // Before the bus serves anyone, as building the policy reads files.
     let policy = Rc::new(Policy::of(&config));
-    let max_per_user = config.limits.max_per_user();
+    let max_per_user = config.limits.max_per_user(max_open_fds());
 
     // SIGTERM is what service managers, such as systemd, and `kill` send to stop a service. Taking
     // the signals over before the bus listens, and so before anyone can tell that it's ready, has

@@ -12,7 +12,10 @@ use crate::{
     bus::Bus,
     config::Config,
     runtime,
-    testing::{call_bus, connect, unix_address, with, with_bus},
+    testing::{
+        call_bus, connect, path_of, unix_address, with, with_bus, with_max_per_user, RawClient,
+    },
+    user::Resources,
 };
 
 /// The introspection of each object of the bus lists the interfaces that the bus serves on it, and
@@ -286,9 +289,65 @@ fn order_of_the_replies_and_the_signals_of_names() {
     }));
 }
 
+/// Calls and directed signals to a client go nowhere until the client calls `Hello`, as if nobody
+/// had its name. dbus-broker does the same. So the reply to `Hello` comes before them.
+#[test]
+#[timeout(30000)]
+fn calls_and_directed_signals_before_hello() {
+    crate::testing::block_on(with_bus(|address| async move {
+        let other = connect(&address).await?;
+        // A connection that says `Hello` itself. The bus numbers its clients in the order that they
+        // connect.
+        let conn = connection::Builder::address(address.as_str())
+            .p2p()
+            .build()
+            .await?;
+        let mut messages = MessageStream::from(&conn);
+        let (_, number) = other.unique_name().unwrap().rsplit_once('.').unwrap();
+        let name = format!(":busd.{}", number.parse::<usize>()? + 1);
+
+        let signal = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+            .destination(name.as_str())
+            .build(&())?;
+        let call = Message::method_call("/org/busd/Test", "Call")
+            .destination(name.as_str())
+            .build(&())?;
+        other.send(&signal).await?;
+        let error = answer(&other, &call).await;
+        ensure!(
+            error_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+            "{call:?} got {error:?}"
+        );
+        let hello = call_bus("Hello", &())?;
+        conn.send(&hello).await?;
+        let reply = messages.next().await.context("the stream ended")??;
+        ensure!(
+            reply.header().reply_serial() == Some(hello.primary_header().serial_num()),
+            "the bus sent {reply:?} first"
+        );
+        ensure!(
+            reply.body().deserialize::<String>()? == name,
+            "the client is not `{name}`: {reply:?}"
+        );
+
+        // The signal reaches the client now.
+        other.send(&signal).await?;
+        loop {
+            let msg = messages.next().await.context("the stream ended")??;
+            if msg
+                .header()
+                .member()
+                .is_some_and(|member| *member == "Sent")
+            {
+                return Ok(());
+            }
+        }
+    }));
+}
+
 /// A reload of the configuration holds back the calls to the bus that come after it, since the bus
-/// answers its calls one at a time. While the bus reads the configuration on a separate thread, the
-/// later calls wait, and the bus answers them in order once the reload is done.
+/// answers its calls one at a time. While the bus reads the configuration on a separate thread, a
+/// call of another client waits, and the bus answers it once the reload is done.
 #[test]
 #[timeout(30000)]
 fn reload_holds_later_calls_back() {
@@ -298,38 +357,197 @@ fn reload_holds_later_calls_back() {
         bus.set_reload(reload);
 
         with(bus, |bus| async move {
+            let reloader = connect(bus.address()).await?;
             let conn = connect(bus.address()).await?;
             let mut messages = MessageStream::from(&conn);
-            let calls = [
-                call_of(BUS_NAME, "ReloadConfig"),
-                call_of(BUS_NAME, "GetId"),
-            ];
-            for call in &calls {
-                conn.send(call).await?;
-            }
+            let call = call_of(BUS_NAME, "GetId");
+            reloader.send(&call_of(BUS_NAME, "ReloadConfig")).await?;
+            let reload = blocked.started().await;
+            conn.send(&call).await?;
             let runtime = runtime::local()?;
             let early = runtime
-                .timeout(QUIET, next_reply(&mut messages, &calls[0]))
+                .timeout(QUIET, next_reply(&mut messages, &call))
                 .await;
             ensure!(
                 early.is_err(),
                 "the bus answered during the reload: {early:?}"
             );
 
-            blocked.started().await.let_go().await;
-            for call in &calls {
-                let reply = next_reply(&mut messages, &calls[0]).await?;
-                ensure!(
-                    reply.header().reply_serial() == Some(call.primary_header().serial_num()),
-                    "the bus sent {reply:?} instead of the reply to {call:?}"
-                );
-                ensure!(error_name(&reply).is_none(), "{call:?} got {reply:?}");
-            }
+            reload.let_go().await;
+            let reply = next_reply(&mut messages, &call).await?;
+            ensure!(error_name(&reply).is_none(), "{call:?} got {reply:?}");
 
             Ok(())
         })
         .await;
     });
+}
+
+/// The bus answers a client's call before it takes the client's next message, even if it is at the
+/// call of another client first. So a client that adds a match rule gets the signals that its next
+/// messages cause.
+#[test]
+#[timeout(30000)]
+fn call_and_then_a_message_that_builds_on_it() {
+    crate::testing::block_on(async {
+        let (reload, blocked) = BlockedReload::new();
+        let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
+        bus.set_reload(reload);
+
+        with(bus, |bus| async move {
+            let reloader = connect(bus.address()).await?;
+            let conn = connect(bus.address()).await?;
+            let mut messages = MessageStream::from(&conn);
+            let rule = "type='signal',interface='org.busd.Test'";
+            let add_match = call_to(PATH, BUS_NAME, "AddMatch").build(&rule)?;
+            let signal = Message::signal("/org/busd/Test", "org.busd.Test", "Sent").build(&())?;
+            let last = call_of(BUS_NAME, "GetId");
+            // The bus is at this call until the test lets the reload go.
+            reloader.send(&call_of(BUS_NAME, "ReloadConfig")).await?;
+            let reload = blocked.started().await;
+            for msg in [&add_match, &signal, &last] {
+                conn.send(msg).await?;
+            }
+            // The time for the bus to take the messages, if it does.
+            runtime::local()?.sleep(QUIET).await;
+            reload.let_go().await;
+
+            let first = add_match.primary_header().serial_num();
+            let last = last.primary_header().serial_num();
+            let mut got = Vec::new();
+            loop {
+                let msg = messages.next().await.context("the stream ended")??;
+                let header = msg.header();
+                match header.reply_serial() {
+                    // See `next_reply`.
+                    Some(replied) if replied < first => (),
+                    Some(replied) if replied == last => break,
+                    Some(_) => got.push("reply"),
+                    None if header.member().is_some_and(|member| *member == "Sent") => {
+                        got.push("signal")
+                    }
+                    None => (),
+                }
+            }
+            ensure!(
+                got == ["reply", "signal"],
+                "the client got {got:?} instead of the reply and then its signal"
+            );
+
+            Ok(())
+        })
+        .await;
+    });
+}
+
+/// A call that waits for the bus counts for the user of its caller. The bus refuses the calls of
+/// the user's other clients beyond the maximum, even while it is at another call. It takes calls of
+/// the user again once it took up those that waited.
+#[cfg(target_os = "linux")]
+#[test]
+#[timeout(30000)]
+fn waiting_calls_beyond_the_maximum() {
+    // The bus takes this call up, and none of the calls after it until the gate opens.
+    let gated = call_to(hook::GATED_PATH, hook::GATED_INTERFACE, "Pass")
+        .build(&0u32)
+        .unwrap();
+    let [waiting, refused, last] = [(); 3].map(|_| long_ping());
+    let room = Resources::message(waiting.data().len(), 0);
+    // The room for three connections and a call.
+    let mut max = room;
+    for _ in 0..3 {
+        max += crate::connection::Connection::RESOURCES;
+    }
+    // The room for an error, but not for another call.
+    max += Resources::message(1000, 0);
+
+    crate::testing::block_on(with_max_per_user(max, |bus| async move {
+        let [first, second, third] = [
+            bus.connect().await?,
+            bus.connect().await?,
+            bus.connect().await?,
+        ];
+        let mut messages = MessageStream::from(&second);
+        let name = second.unique_name().unwrap();
+        let user = bus.peers().routing().peer(name.as_str())?.user().clone();
+        let gate = &bus.peers().hook().gate;
+        first.send(&gated).await?;
+        gate.reached().await;
+
+        second.send(&waiting).await?;
+        while user.shortage(room) == Resources::default() {
+            zruntime::yield_now().await;
+        }
+        let error = answer(&third, &refused).await;
+        ensure!(
+            error_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.LimitsExceeded"),
+            "{refused:?} got {error:?}"
+        );
+        gate.open();
+        let reply = next_reply(&mut messages, &waiting).await?;
+        ensure!(error_name(&reply).is_none(), "{waiting:?} got {reply:?}");
+        let reply = answer(&third, &last).await;
+        ensure!(error_name(&reply).is_none(), "{last:?} got {reply:?}");
+
+        Ok(())
+    }));
+}
+
+/// If the bus refuses a call for want of room, the error still has the room that is left. The bus
+/// sends it before the caller's next call takes that room.
+#[test]
+#[timeout(30000)]
+fn refused_call_and_then_one_that_fits() {
+    const ROOM: usize = 2048;
+    // The first call doesn't fit in the room. The second one does, but it leaves no room for an
+    // error.
+    let calls = [ROOM, 1200].map(ping);
+    let mut max = crate::connection::Connection::RESOURCES;
+    max.num_bytes += ROOM;
+
+    crate::testing::block_on(with_max_per_user(max, |bus| async move {
+        let path = path_of(bus.address());
+        let (refused, answered) = unblock(move || {
+            let (client, _) = RawClient::connect(&path)?;
+            // The `NameAcquired` signal of its unique name.
+            client.read_message()?;
+            // The client sends both calls in one write, so the bus gets them at once.
+            let calls = calls.each_ref().map(|call| call.data().bytes());
+            client.send_with_fds(&calls.concat(), &[])?;
+            let next = || Message::from_parts(client.read_message()?, &mut vec![]);
+
+            anyhow::Ok((next()?, next()?))
+        })
+        .await?;
+        ensure!(
+            error_name(&refused).as_deref() == Some("org.freedesktop.DBus.Error.LimitsExceeded"),
+            "the first call got {refused:?}"
+        );
+        ensure!(
+            error_name(&answered).is_none(),
+            "the second call got {answered:?}"
+        );
+
+        Ok(())
+    }));
+}
+
+/// The answer to a call to the bus has the room that the call took up while it waited.
+#[test]
+#[timeout(30000)]
+fn answer_in_the_room_of_its_call() {
+    let call = long_ping();
+    let mut max = crate::connection::Connection::RESOURCES;
+    // The bus adds the sender to the call.
+    max += Resources::message(call.data().len() + 100, 0);
+
+    crate::testing::block_on(with_max_per_user(max, |bus| async move {
+        let caller = bus.connect().await?;
+        let reply = answer(&caller, &call).await;
+        ensure!(error_name(&reply).is_none(), "{call:?} got {reply:?}");
+
+        Ok(())
+    }));
 }
 
 /// A call that expects no reply gets none, even when the bus has an error for it. The bus still
@@ -412,6 +630,13 @@ fn calls_of_what_the_bus_has_not() {
             (PATH, Some(BUS_NAME), "NoSuchMethod", "UnknownMethod"),
             (PATH, None, "GetId", "Failed"),
             (PATH, Some(BUS_NAME), "RequestName", "InvalidArgs"),
+            (
+                PATH,
+                Some(BUS_NAME),
+                "UpdateActivationEnvironment",
+                "InvalidArgs",
+            ),
+            (PATH, Some(MONITORING), "BecomeMonitor", "InvalidArgs"),
         ] {
             let builder = Message::method_call(path, member).destination(BUS_NAME);
             let builder = match interface {
@@ -492,6 +717,20 @@ where
     B: Serialize + DynamicType,
 {
     answer(conn, &call_to(path, interface, member).build(body).unwrap()).await
+}
+
+/// A call of `Ping` with a long argument.
+///
+/// The message is no longer than 4 KiB, so the bus doesn't count it while it reads it.
+fn long_ping() -> Message {
+    ping(3000)
+}
+
+/// A call of `Ping` with an argument of `len` bytes, which the bus doesn't look at.
+fn ping(len: usize) -> Message {
+    let argument = "a".repeat(len);
+
+    call_to(PATH, PEER, "Ping").build(&argument).unwrap()
 }
 
 /// The builder of a call to the bus of `member` of `interface` on `path`.

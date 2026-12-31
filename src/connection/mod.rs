@@ -22,7 +22,7 @@ mod write;
 
 use std::{
     cell::{Cell, RefCell, RefMut},
-    io,
+    fmt, io,
     os::fd::AsFd,
     rc::Rc,
 };
@@ -32,7 +32,7 @@ use zruntime::{net::unix::UnixStream, spawn_local, yield_now, Local, Task};
 
 use crate::{
     debug, runtime,
-    user::{Charge, Resources, User},
+    user::{Charge, QuotaExceeded, Resources, User},
     warn,
 };
 use write::{refuses_fds, Chunk, Outgoing};
@@ -60,7 +60,8 @@ use write::{refuses_fds, Chunk, Outgoing};
 /// and doesn't close its end.
 ///
 /// If Linux refuses to pass the file descriptors of a message, the bus drops that message, and the
-/// client stays connected.
+/// client stays connected. [`Connection::on_fds_refused`] lets the bus act on it, and send another
+/// message in its place.
 #[derive(Debug)]
 pub struct Connection {
     socket: Rc<UnixStream<Local>>,
@@ -79,6 +80,8 @@ pub struct Connection {
     /// The task ends once nothing is left to write. On Linux, the client also has to have read the
     /// file descriptors that it got.
     writer: RefCell<Option<Task<(), Local>>>,
+    /// What the task calls with each message that it drops: see [`Connection::on_fds_refused`].
+    on_fds_refused: OnFdsRefused,
     /// Whether the bus pauses to hand over, so that no such task writes the rest.
     #[cfg(target_os = "linux")]
     paused: Cell<bool>,
@@ -87,6 +90,8 @@ pub struct Connection {
 impl Connection {
     /// What the bus keeps for each connection, whatever its client does: its file descriptors, and
     /// about as much memory as this.
+    ///
+    /// Most of the memory is the buffer of the [`Reader`].
     ///
     /// The file descriptors are the socket and, on Linux, one that refers to the client's process
     /// ([`ConnectionCredentials::process_fd`]). Linux before 6.5 gives the bus none of the latter,
@@ -97,7 +102,7 @@ impl Connection {
     ///
     /// [`ConnectionCredentials::process_fd`]: zbus::fdo::ConnectionCredentials::process_fd
     pub const RESOURCES: Resources = Resources {
-        num_bytes: 8 * 1024,
+        num_bytes: read::LARGE_BUFFER_SIZE + 4 * 1024,
         num_fds: if cfg!(target_os = "linux") { 2 } else { 1 },
         num_objects: 1,
         ..Resources::NONE
@@ -196,8 +201,25 @@ impl Connection {
             outgoing: reader.outgoing.clone(),
             flush_due: Cell::new(false),
             writer: RefCell::new(None),
+            on_fds_refused: OnFdsRefused(Box::new(|_| ())),
             #[cfg(target_os = "linux")]
             paused: Cell::new(false),
+        }
+    }
+
+    /// The same connection, which calls `f` with each message for the client that it drops because
+    /// Linux refuses to pass the file descriptors of the message. This leaves out what the client
+    /// gets as a monitor.
+    ///
+    /// The task that writes to the client as it reads calls `f`, so `f` can have the bus send
+    /// messages, even to this client.
+    pub fn on_fds_refused<F>(self, f: F) -> Self
+    where
+        F: Fn(Dropped<'_>) + 'static,
+    {
+        Self {
+            on_fds_refused: OnFdsRefused(Box::new(f)),
+            ..self
         }
     }
 
@@ -214,21 +236,17 @@ impl Connection {
     /// Fails if the message has file descriptors that the client can't take, or if the user
     /// `sender` has as much of what the bus may keep for the client's user as it may.
     pub fn queue(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
-        if !self.takes(msg) {
-            return Err(Refusal::UnexpectedFds);
-        }
-        let chunk = Chunk::Message(msg.clone());
-        // To make room for the message, this may write to the client. If that fails, the bus
-        // disconnects the client. So the look at the queue comes after this.
-        let charge = self.user().charge(sender, chunk.resources());
-        let mut outgoing = self.outgoing();
-        if outgoing.disconnecting {
-            return Ok(());
-        }
-        let charge = charge.ok_or(Refusal::QuotaExceeded)?;
-        outgoing.chunks.push_back((chunk, charge));
+        self.queue_chunk(Chunk::Message(msg.clone()), sender)
+    }
 
-        Ok(())
+    /// Queue `msg` for the client, which gets it as a monitor. Otherwise, this does the same as
+    /// [`queue`](Self::queue).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`queue`](Self::queue).
+    pub fn queue_monitored(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
+        self.queue_chunk(Chunk::Monitored(msg.clone()), sender)
     }
 
     /// Note that the bus is to flush the connection, and return whether this is new.
@@ -251,14 +269,16 @@ impl Connection {
     /// The task keeps the connection until it is done, even if the client goes meanwhile. While the
     /// connection is paused, there is no such task, and the rest stays for the hand-over.
     ///
-    /// If a write fails, the bus disconnects the client.
+    /// If Linux refuses to pass the file descriptors of a message, that message is a part of the
+    /// rest too. The task drops it if Linux refuses its file descriptors again.
+    ///
+    /// If a write fails in another way, the bus disconnects the client.
     pub fn flush(self: &Rc<Self>) {
         self.flush_due.set(false);
         let written = self.outgoing().write(self.socket.as_fd());
         match written {
             Ok(_) => (),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-            Err(e) if refuses_fds(&e) => self.drop_refused(&e),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || refuses_fds(&e) => (),
             Err(e) => self.write_failed(&e),
         }
         if self.outgoing().is_done() {
@@ -349,6 +369,21 @@ impl Connection {
         self.outgoing().disconnecting
     }
 
+    /// Whether nothing is left to write to the client. On Linux, the client also has to have read
+    /// the file descriptors that it got.
+    pub fn is_done_writing(&self) -> bool {
+        self.outgoing().is_done()
+    }
+
+    /// What the bus keeps for what is left to write to the client, as far as closing the connection
+    /// frees it.
+    ///
+    /// On Linux, the file descriptors of a partly written message don't count. The bus charges them
+    /// until the client reads them.
+    pub fn queued(&self) -> Resources {
+        self.outgoing().queued()
+    }
+
     /// How many bytes are left to write to the client.
     #[cfg(target_os = "linux")]
     pub fn unwritten_len(&self) -> usize {
@@ -365,13 +400,30 @@ impl Connection {
         self.charge.user()
     }
 
-    /// Whether the client can take the file descriptors of `msg`, if any. A client that didn't
+    /// Queue `chunk` for the client, on behalf of the user `sender`: see [`Connection::queue`].
+    fn queue_chunk(&self, chunk: Chunk, sender: &User) -> Result<(), Refusal> {
+        if !self.takes(&chunk) {
+            return Err(Refusal::UnexpectedFds);
+        }
+        // To make room for the message, this may write to the client. If that fails, the bus
+        // disconnects the client. So the look at the queue comes after this.
+        let charge = self.user().charge(sender, chunk.resources());
+        let mut outgoing = self.outgoing();
+        if outgoing.disconnecting {
+            return Ok(());
+        }
+        outgoing.push(chunk, charge?);
+
+        Ok(())
+    }
+
+    /// Whether the client can take the file descriptors of `chunk`, if any. A client that didn't
     /// negotiate passing them takes none.
-    fn takes(&self, msg: &Message) -> bool {
-        let takes = self.fd_passing || msg.data().fds().is_empty();
+    fn takes(&self, chunk: &Chunk) -> bool {
+        let takes = self.fd_passing || !chunk.carries_fds();
         if !takes {
             debug!(
-                "`{}` takes no file descriptors, so it doesn't get {msg:?}",
+                "`{}` takes no file descriptors, so it doesn't get {chunk:?}",
                 self.unique_name
             );
         }
@@ -408,17 +460,24 @@ impl Connection {
     }
 
     /// Drop the first message that is left to write, because Linux refused to pass its file
-    /// descriptors with `error`. Nobody tells the sender of the message. dbus-daemon does the same.
+    /// descriptors with `error`.
     fn drop_refused(&self, error: &io::Error) {
-        let refused = self.outgoing().pop();
-        let Some((Chunk::Message(msg), _)) = refused else {
+        // The bus lets go of the message and of its charge first, since `on_fds_refused` can have
+        // it queue another one for the client.
+        let Some(refused) = self.outgoing().pop().map(|(chunk, _)| chunk) else {
             return;
         };
         warn!(
             "Dropping a message for `{}`, as Linux refuses its {} file descriptors: {error}",
             self.unique_name,
-            msg.data().fds().len()
+            refused.fds().len()
         );
+        if let Chunk::Message(msg) = refused {
+            (self.on_fds_refused.0)(Dropped {
+                connection: self,
+                msg,
+            });
+        }
     }
 
     /// Disconnect the client because a write to it failed with `error`.
@@ -436,6 +495,45 @@ impl Connection {
     }
 }
 
+/// A message that the bus dropped because Linux refuses to pass its file descriptors: see
+/// [`Connection::on_fds_refused`].
+#[derive(Debug)]
+pub struct Dropped<'c> {
+    connection: &'c Connection,
+    msg: Message,
+}
+
+impl Dropped<'_> {
+    /// The message.
+    pub fn message(&self) -> &Message {
+        &self.msg
+    }
+
+    /// Queue `msg` for the client in the place of this message, before those that are queued
+    /// already.
+    ///
+    /// The bus must have written nothing to the client since it dropped this message. So call this
+    /// before you have the bus send anything.
+    ///
+    /// The bus keeps `msg` for the client's user, whatever the quota of that user.
+    pub fn replace(self, msg: Message) {
+        let user = self.connection.user();
+        let chunk = Chunk::Message(msg);
+        let charge = user.count(user.uid(), chunk.resources());
+        self.connection.outgoing().push_front(chunk, charge);
+    }
+}
+
+/// What a connection calls with the messages whose file descriptors Linux refuses to pass: see
+/// [`Connection::on_fds_refused`].
+struct OnFdsRefused(Box<dyn Fn(Dropped<'_>)>);
+
+impl fmt::Debug for OnFdsRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OnFdsRefused")
+    }
+}
+
 /// Why the bus can't queue a message for a client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -443,7 +541,13 @@ pub enum Refusal {
     UnexpectedFds,
     /// The bus keeps as much for the client's user, on behalf of the user of the sender, as it
     /// may.
-    QuotaExceeded,
+    QuotaExceeded(QuotaExceeded),
+}
+
+impl From<QuotaExceeded> for Refusal {
+    fn from(error: QuotaExceeded) -> Self {
+        Self::QuotaExceeded(error)
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,15 @@ pub fn getegid() -> u32 {
     unsafe { libc::getegid() }
 }
 
+/// How many file descriptors the process can have open.
+pub fn max_open_fds() -> usize {
+    // The call only fails for arguments that aren't valid.
+    fd_limit().map_or(usize::MAX, |limit| {
+        // `RLIM_INFINITY`, no limit, compares above any limit.
+        usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX)
+    })
+}
+
 /// The limits of the file descriptors that the process may have open: the soft one, which holds,
 /// and the hard one, up to which the process may raise the soft one.
 pub fn fd_limit() -> io::Result<libc::rlimit> {

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{ensure, Context};
 use busd::{
     bus::Bus,
-    testing::{connect, init_tracing, unix_address, with},
+    testing::{connect, init_tracing, path_of, unix_address, with, RawClient},
     user::Resources,
 };
 use futures_util::{future::join, TryStreamExt};
@@ -18,6 +18,7 @@ use zbus::{
     fdo::{self, DBusProxy, MonitoringProxy},
     message, Connection, MatchRule, Message, MessageStream,
 };
+use zruntime::unblock;
 
 const PATH: &str = "/org/zbus/Replies";
 const INTERFACE: &str = "org.zbus.Replies";
@@ -79,6 +80,17 @@ fn absent_destination() {
     init_tracing();
 
     busd::testing::block_on(with_bus(absent_destination_));
+}
+
+/// If the bus refuses a call, the caller gets the error before anything that its next message
+/// causes.
+#[test]
+#[instrument]
+#[timeout(30000)]
+fn refused_call_and_then_another_message() {
+    init_tracing();
+
+    busd::testing::block_on(with_bus(refused_call_and_then_another_message_));
 }
 
 /// The bus keeps no more than [`OBJECTS_PER_USER`] objects for a user: its clients, and the calls
@@ -359,6 +371,38 @@ async fn absent_destination_(address: String) -> anyhow::Result<()> {
             );
         }
     }
+
+    Ok(())
+}
+
+async fn refused_call_and_then_another_message_(address: String) -> anyhow::Result<()> {
+    let types = unblock(move || {
+        let (client, name) = RawClient::connect(&path_of(&address))?;
+        // The `NameAcquired` signal of its unique name.
+        client.read_message()?;
+        let call = Message::method_call(PATH, "Call")
+            .destination("org.zbus.Absent")
+            .build(&())?;
+        // The client sends this signal to itself.
+        let signal = Message::signal(PATH, INTERFACE, "Signal")
+            .destination(&name)
+            .build(&())?;
+        // The bus gets both messages at once.
+        client.send_with_fds(&[call.data().bytes(), signal.data().bytes()].concat(), &[])?;
+
+        let next_type = || {
+            let msg = Message::from_parts(client.read_message()?, &mut vec![])?;
+
+            anyhow::Ok(msg.message_type())
+        };
+
+        anyhow::Ok([next_type()?, next_type()?])
+    })
+    .await?;
+    ensure!(
+        types == [message::Type::Error, message::Type::Signal],
+        "the client got {types:?}"
+    );
 
     Ok(())
 }

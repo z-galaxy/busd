@@ -396,6 +396,9 @@ impl<'m> Facts<'m> {
 
 /// The message as a log line shows it: its type, path, interface and member, with `none` for each
 /// one that it lacks.
+///
+/// This shows up to 255 characters of the path. The specification limits the interface and the
+/// member to that many, but not the path.
 impl fmt::Display for Facts<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [path, interface, member] =
@@ -403,7 +406,7 @@ impl fmt::Display for Facts<'_> {
 
         write!(
             f,
-            "the {:?} (path {path}, interface {interface}, member {member})",
+            "the {:?} (path {path:.255}, interface {interface}, member {member})",
             self.msg_type
         )
     }

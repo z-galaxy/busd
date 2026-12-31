@@ -23,6 +23,8 @@ use crate::{
 pub(super) struct Outgoing {
     /// What is left to write, oldest first, with the charge of each chunk to the client's user.
     pub(super) chunks: VecDeque<(Chunk, Charge)>,
+    /// The sum of the charges of `chunks`.
+    queued: Resources,
     /// How much of the first chunk is written.
     pub(super) front_written: usize,
     /// The charge of the file descriptors of the last message with any that the bus wrote, for as
@@ -39,6 +41,7 @@ impl Outgoing {
     pub(super) fn new() -> Self {
         Self {
             chunks: VecDeque::new(),
+            queued: Resources::NONE,
             front_written: 0,
             fds_in_flight: None,
             disconnecting: false,
@@ -59,41 +62,26 @@ impl Outgoing {
             kept,
             fds_in_flight,
         } = undelivered;
+        let mut outgoing = Self::new();
         let rest = rest.map(|(rest, actor)| (Chunk::Rest(rest), actor));
-        let kept = kept
-            .into_iter()
-            .map(|(msg, actor)| (Chunk::Message(msg), actor));
-        let chunks = rest
-            .into_iter()
-            .chain(kept)
-            .map(|(chunk, actor)| {
-                let charge = user.charge_taken_over(actor, chunk.resources());
-
-                (chunk, charge)
-            })
-            .collect();
-
-        let fds_in_flight = fds_in_flight
+        for (chunk, actor) in rest.into_iter().chain(kept) {
+            let charge = user.charge_taken_over(actor, chunk.resources());
+            outgoing.push(chunk, charge);
+        }
+        outgoing.fds_in_flight = fds_in_flight
             .map(|(num_fds, actor)| user.charge_taken_over(actor, Resources::fds(num_fds)));
 
-        Self {
-            chunks,
-            fds_in_flight,
-            ..Self::new()
-        }
+        outgoing
     }
 
     /// What the client has yet to get, for the next instance to deliver.
     #[cfg(target_os = "linux")]
     pub(super) fn into_undelivered(self) -> Undelivered {
-        // The file descriptors of a partly written message went along with its first byte.
-        let front = self.chunks.front().filter(|_| self.front_written > 0);
         let fds_in_flight = self
             .fds_in_flight
             .as_ref()
-            .or(front.map(|(_, charge)| charge))
-            .map(|charge| (charge.amounts().num_fds, charge.actor()))
-            .filter(|(num_fds, _)| *num_fds > 0);
+            .or(self.front_in_flight())
+            .map(|charge| (charge.amounts().num_fds, charge.actor()));
         let Self {
             mut chunks,
             front_written: written,
@@ -105,7 +93,7 @@ impl Outgoing {
 
                 Some((rest, charge.actor()))
             }
-            Some((Chunk::Message(msg), charge)) if written > 0 => {
+            Some((Chunk::Message(msg) | Chunk::Monitored(msg), charge)) if written > 0 => {
                 Some((msg.data().bytes()[written..].to_vec(), charge.actor()))
             }
             Some(front) => {
@@ -115,13 +103,10 @@ impl Outgoing {
             }
             None => None,
         };
+        // Only the first chunk is ever the rest of a message.
         let kept = chunks
             .into_iter()
-            .filter_map(|(chunk, charge)| match chunk {
-                Chunk::Message(msg) => Some((msg, charge.actor())),
-                // Only the first chunk is ever the rest of a message.
-                Chunk::Rest(_) => None,
-            })
+            .map(|(chunk, charge)| (chunk, charge.actor()))
             .collect();
 
         Undelivered {
@@ -129,6 +114,21 @@ impl Outgoing {
             kept,
             fds_in_flight,
         }
+    }
+
+    /// Add `chunk` to the end of the queue. Its charge to the client's user is `charge`.
+    pub(super) fn push(&mut self, chunk: Chunk, charge: Charge) {
+        self.queued += charge.amounts();
+        self.chunks.push_back((chunk, charge));
+    }
+
+    /// Add `chunk` to the front of the queue. Its charge to the client's user is `charge`.
+    ///
+    /// The chunk that was the first until then has to be unwritten, or it would be cut in two.
+    pub(super) fn push_front(&mut self, chunk: Chunk, charge: Charge) {
+        debug_assert_eq!(self.front_written, 0, "the first chunk is partly written");
+        self.queued += charge.amounts();
+        self.chunks.push_front((chunk, charge));
     }
 
     /// Write to `socket`, that of the client, what it takes now, from the front of the queue, and
@@ -167,7 +167,11 @@ impl Outgoing {
                 let bytes = &chunk.bytes()[from..];
                 *buf = IoSlice::new(&bytes[..bytes.len().min(MESSAGE_BYTES_PER_WRITE)]);
             }
-            let fds = if with_fds { front.fds() } else { Vec::new() };
+            let fds: Vec<_> = if with_fds {
+                front.fds().collect()
+            } else {
+                Vec::new()
+            };
             let msg = zocket::Message::vectored(&bufs[..len]).with_fds(&fds);
             let sent = match socket.send(&msg) {
                 Ok(sent) => sent,
@@ -201,12 +205,26 @@ impl Outgoing {
             self.pop_written();
         }
         self.chunks = VecDeque::new();
+        self.queued = Resources::NONE;
         self.release_read_fds(socket.as_fd());
         if let Err(e) = socket.shutdown(Shutdown::Both) {
             debug!("Failed to shut the socket of a client down: {e}");
         }
 
         true
+    }
+
+    /// What the bus keeps for what is left to write, as far as [`Outgoing::disconnect`] frees it.
+    ///
+    /// On Linux, the file descriptors of a partly written message don't count. They stay charged
+    /// until the client reads them, even if the bus stops writing.
+    pub(super) fn queued(&self) -> Resources {
+        let mut queued = self.queued;
+        if let Some(charge) = self.front_in_flight() {
+            queued -= Resources::fds(charge.amounts().num_fds);
+        }
+
+        queued
     }
 
     /// How many bytes are left to write.
@@ -261,13 +279,14 @@ impl Outgoing {
 
     /// Take the first chunk off the queue, if there is one.
     pub(super) fn pop(&mut self) -> Option<(Chunk, Charge)> {
-        let front = self.chunks.pop_front()?;
+        let (chunk, charge) = self.chunks.pop_front()?;
+        self.queued -= charge.amounts();
         // A client that stops reading for a while can leave a lot of room behind.
         if let Some(capacity) = capacity::shrunk(self.chunks.capacity(), self.chunks.len()) {
             self.chunks.shrink_to(capacity);
         }
 
-        Some(front)
+        Some((chunk, charge))
     }
 
     /// Stop charging the file descriptors that the client at the other end of `socket` got, if it
@@ -290,6 +309,17 @@ impl Outgoing {
             sent -= left;
             self.pop_written();
         }
+    }
+
+    /// The charge of the first chunk, if its file descriptors are on their way to the client.
+    ///
+    /// They went along with its first byte. Only Linux tells when the client has read them. On
+    /// other platforms, there is never such a charge.
+    fn front_in_flight(&self) -> Option<&Charge> {
+        let (front, charge) = self.chunks.front()?;
+        let in_flight = cfg!(target_os = "linux") && self.front_written > 0 && front.carries_fds();
+
+        in_flight.then_some(charge)
     }
 
     /// Take the first chunk off the queue. It is written at least in part.
@@ -319,7 +349,7 @@ pub(super) struct Undelivered {
     pub(super) rest: Option<(Vec<u8>, u32)>,
     /// The whole messages, with their file descriptors, each with the uid of the user that the bus
     /// keeps it on behalf of.
-    pub(super) kept: Vec<(Message, u32)>,
+    pub(super) kept: Vec<(Chunk, u32)>,
     /// How many file descriptors the bus wrote that the client may have yet to read, if any, and
     /// the uid of the user that the bus keeps them on behalf of.
     pub(super) fds_in_flight: Option<(usize, u32)>,
@@ -329,7 +359,7 @@ pub(super) struct Undelivered {
 impl Undelivered {
     /// How many bytes are left to write.
     pub(super) fn num_bytes(&self) -> usize {
-        let kept: usize = self.kept.iter().map(|(msg, _)| msg.data().len()).sum();
+        let kept: usize = self.kept.iter().map(|(chunk, _)| chunk.bytes().len()).sum();
 
         self.rest().0.len() + kept
     }
@@ -344,18 +374,18 @@ impl Undelivered {
 
     /// The file descriptors of the whole messages, in their order.
     pub(super) fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
-        self.kept
-            .iter()
-            .flat_map(|(msg, _)| msg.data().fds())
-            .map(AsFd::as_fd)
+        self.kept.iter().flat_map(|(chunk, _)| chunk.fds())
     }
 }
 
 /// The part of one message that is left to write.
 #[derive(Debug)]
 pub(super) enum Chunk {
-    /// A whole message, with its file descriptors, which go along with its first byte.
+    /// A whole message for the client, with its file descriptors. They go along with its first
+    /// byte.
     Message(Message),
+    /// A whole message that the client gets as a monitor. The bus writes it in the same way.
+    Monitored(Message),
     /// The rest of a message that the previous instance partly wrote, without its file
     /// descriptors, which went along with its first byte.
     #[cfg(target_os = "linux")]
@@ -365,40 +395,32 @@ pub(super) enum Chunk {
 impl Chunk {
     /// What the bus keeps for the chunk until it is written.
     pub(super) fn resources(&self) -> Resources {
-        let num_fds = match self {
-            Self::Message(msg) => msg.data().fds().len(),
-            #[cfg(target_os = "linux")]
-            Self::Rest(_) => 0,
-        };
-
-        Resources::message(self.bytes().len(), num_fds)
+        Resources::message(self.bytes().len(), self.fds().len())
     }
 
     /// The bytes of the chunk.
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Message(msg) => msg.data().bytes(),
+            Self::Message(msg) | Self::Monitored(msg) => msg.data().bytes(),
             #[cfg(target_os = "linux")]
             Self::Rest(rest) => rest,
         }
     }
 
     /// Whether the chunk has file descriptors, which go along with its first byte.
-    fn carries_fds(&self) -> bool {
-        match self {
-            Self::Message(msg) => !msg.data().fds().is_empty(),
-            #[cfg(target_os = "linux")]
-            Self::Rest(_) => false,
-        }
+    pub(super) fn carries_fds(&self) -> bool {
+        self.fds().len() > 0
     }
 
     /// The file descriptors of the chunk.
-    fn fds(&self) -> Vec<BorrowedFd<'_>> {
-        match self {
-            Self::Message(msg) => msg.data().fds().iter().map(AsFd::as_fd).collect(),
+    pub(super) fn fds(&self) -> impl ExactSizeIterator<Item = BorrowedFd<'_>> {
+        let fds = match self {
+            Self::Message(msg) | Self::Monitored(msg) => msg.data().fds(),
             #[cfg(target_os = "linux")]
-            Self::Rest(_) => Vec::new(),
-        }
+            Self::Rest(_) => &[],
+        };
+
+        fds.iter().map(AsFd::as_fd)
     }
 }
 

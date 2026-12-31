@@ -7,7 +7,6 @@ use crate::{
     connection::{Connection, Refusal},
     peer::Client,
     user::User,
-    warn,
 };
 
 /// The connections of the recipients of a batch, for the bus to write to.
@@ -33,7 +32,7 @@ impl Outbox {
     ///
     /// # Errors
     ///
-    /// Same as [`Connection::queue`].
+    /// Same as [`Client::queue`].
     pub(super) fn queue(
         &self,
         client: &Client,
@@ -41,7 +40,7 @@ impl Outbox {
         sender: &User,
     ) -> Result<(), Refusal> {
         self.add(client);
-        client.connection().queue(msg, sender)?;
+        client.queue(msg, sender)?;
         // If the bus had to make room for `msg`, it emptied the outbox.
         self.add(client);
 
@@ -53,27 +52,6 @@ impl Outbox {
         let connection = client.connection();
         if connection.set_flush_due() {
             self.0.borrow_mut().push(connection.clone());
-        }
-    }
-
-    /// Queue `msg` for `client`, on behalf of the client's own user.
-    ///
-    /// The bus sends a client this way what the client asked for, such as the replies to its calls
-    /// and the signals that it subscribed to. As dbus-broker does, the bus disconnects the client
-    /// if it can't keep the message for the client's user, since the client would miss it
-    /// otherwise.
-    ///
-    /// A client that can't take the file descriptors of `msg` doesn't get it.
-    pub(super) fn queue_own(&self, client: &Client, msg: &Message) {
-        match self.queue(client, msg, client.user()) {
-            Ok(()) | Err(Refusal::UnexpectedFds) => (),
-            Err(Refusal::QuotaExceeded) => {
-                warn!(
-                    "Disconnecting `{}`, as the bus can't keep {msg:?} for it",
-                    client.unique_name()
-                );
-                client.connection().close();
-            }
         }
     }
 

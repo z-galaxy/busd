@@ -40,7 +40,9 @@ impl Monitor {
     }
 
     /// Turn `client`, a peer until then, into a monitor.
-    pub(super) fn new(client: Client) -> Self {
+    pub(super) fn new(mut client: Client) -> Self {
+        client.set_monitor();
+
         Self { client }
     }
 }
