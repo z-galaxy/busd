@@ -452,7 +452,7 @@ fn waiting_calls_beyond_the_maximum() {
         .build(&0u32)
         .unwrap();
     let [waiting, refused, last] = [(); 3].map(|_| long_ping());
-    let room = Resources::message(waiting.data().len(), 0);
+    let room = Resources::of(&waiting, &waiting.header());
     // The room for three connections and a call.
     let mut max = room;
     for _ in 0..3 {
@@ -538,8 +538,9 @@ fn refused_call_and_then_one_that_fits() {
 fn answer_in_the_room_of_its_call() {
     let call = long_ping();
     let mut max = crate::connection::Connection::RESOURCES;
+    max += Resources::of(&call, &call.header());
     // The bus adds the sender to the call.
-    max += Resources::message(call.data().len() + 100, 0);
+    max.num_bytes += 100;
 
     crate::testing::block_on(with_max_per_user(max, |bus| async move {
         let caller = bus.connect().await?;

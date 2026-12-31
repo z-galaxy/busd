@@ -308,7 +308,7 @@ impl<'r> Router<'r> {
         let header = error.header();
         let facts = match_rules::Facts::new(&error, &header);
         self.flushed_for.clear();
-        self.queue_own(caller.client(), &error, Resources::of(&error));
+        self.queue_own(caller.client(), &error, Resources::of(&error, &header));
         self.monitors(&error, &facts, None);
     }
 
@@ -316,7 +316,7 @@ impl<'r> Router<'r> {
     /// it and that the policy lets receive it. The facts of the signal are `facts`.
     fn broadcast(&mut self, msg: &Message, facts: &match_rules::Facts<'_>, sender: Party<'r>) {
         trace!("Broadcasting message: {:?}", msg);
-        let amounts = Resources::of(msg);
+        let amounts = Resources::of(msg, facts.header());
         for (name, peer) in self.peers {
             let match_rules = peer.client().match_rules();
             if !match_rules.matches(facts, self.name_registry) {
@@ -370,7 +370,7 @@ impl<'r> Router<'r> {
             return Err(denial);
         }
 
-        let amounts = Resources::of(msg);
+        let amounts = Resources::of(msg, header);
         match (sender, receiver) {
             (Party::Peer(sender), Party::Bus(_)) => {
                 // The call counts for the user of the sender while it waits for the bus. If the bus
@@ -439,7 +439,7 @@ impl<'r> Router<'r> {
             return;
         }
 
-        self.queue_own(caller.client(), msg, Resources::of(msg));
+        self.queue_own(caller.client(), msg, Resources::of(msg, header));
     }
 
     /// Queue `msg` for each monitor that watches it, but for the client numbered `except`, if there
@@ -453,7 +453,7 @@ impl<'r> Router<'r> {
             self.monitors.len(),
             msg
         );
-        let amounts = Resources::of(msg);
+        let amounts = Resources::of(msg, facts.header());
         for (name, monitor) in self.monitors {
             let client = monitor.client();
             if except == Some(client.id()) {
@@ -829,7 +829,9 @@ mod tests {
                 // If the bus may keep nothing, it is short of all that it keeps, and of what the
                 // last message takes.
                 peers.users().set_max(Resources::NONE);
-                let mut max = connections[0].user().shortage(Resources::of(&last));
+                let mut max = connections[0]
+                    .user()
+                    .shortage(Resources::of(&last, &last.header()));
                 max -= shortage;
                 peers.users().set_max(max);
 
@@ -875,7 +877,7 @@ mod tests {
             .unwrap();
         let mut room = Connection::RESOURCES;
         room += Connection::RESOURCES;
-        room += Resources::of(&msg);
+        room += Resources::of(&msg, &msg.header());
         let max = Resources {
             num_bytes: room.num_bytes,
             ..Resources::MAX_PER_USER

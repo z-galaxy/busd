@@ -395,7 +395,11 @@ pub(super) enum Chunk {
 impl Chunk {
     /// What the bus keeps for the chunk until it is written.
     pub(super) fn resources(&self) -> Resources {
-        Resources::message(self.bytes().len(), self.fds().len())
+        match self {
+            Self::Message(msg) | Self::Monitored(msg) => Resources::of(msg, &msg.header()),
+            #[cfg(target_os = "linux")]
+            Self::Rest(rest) => Resources::message(rest.len(), 0),
+        }
     }
 
     /// The bytes of the chunk.

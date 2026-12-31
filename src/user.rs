@@ -6,7 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use zbus::{fdo, Message};
+use zbus::{fdo, message::Header, Message};
 
 use crate::warn;
 
@@ -326,14 +326,17 @@ impl Resources {
         }
     }
 
-    /// What it takes to keep `msg`.
-    pub(crate) fn of(msg: &Message) -> Self {
+    /// What it takes to keep `msg`, whose header is `header`.
+    pub(crate) fn of(msg: &Message, header: &Header<'_>) -> Self {
         let data = msg.data();
+        let num_chars = header.signature().string_len();
+        let num_bytes = data.len() + num_chars * BYTES_PER_SIGNATURE_CHAR;
 
-        Self::message(data.len(), data.fds().len())
+        Self::message(num_bytes, data.fds().len())
     }
 
-    /// What it takes to keep a message of `num_bytes`, or the rest of one, with `num_fds`.
+    /// What it takes to keep a message of `num_bytes`, or the rest of one, with `num_fds`, if its
+    /// body has no signature.
     pub(crate) const fn message(num_bytes: usize, num_fds: usize) -> Self {
         Self {
             num_bytes: MESSAGE_OVERHEAD + num_bytes,
@@ -418,6 +421,14 @@ impl fmt::Display for Resource {
 
 /// How many bytes the bus needs to keep a message, besides those of the message itself.
 const MESSAGE_OVERHEAD: usize = 512;
+
+/// How many bytes more the bus counts for each character of the signature of the body.
+///
+/// zbus keeps the parsed signature for as long as the message. Each type in it takes 32 bytes, and
+/// a container can need an allocation for what it holds. This is an allowance for the signatures
+/// that take the most. The others take less: the parentheses of a structure count as characters
+/// too, for example.
+const BYTES_PER_SIGNATURE_CHAR: usize = 48;
 
 /// The accounts of the users.
 #[derive(Debug)]
@@ -533,6 +544,8 @@ struct Share {
 
 #[cfg(test)]
 mod tests {
+    use zbus::{Signature, Structure};
+
     use super::*;
 
     #[test]
@@ -785,6 +798,22 @@ mod tests {
 
         assert!(charge(&user, &user).is_err());
         assert!(user.0.balance.borrow().shares[&1].refused);
+    }
+
+    /// A message has the signature of its body in a parsed form as well, which takes much more
+    /// memory than the signature itself.
+    #[test]
+    fn message_with_a_long_signature() {
+        let body = (0..255)
+            .fold(Structure::builder(), |body, _| body.add_field(0u8))
+            .build()
+            .unwrap();
+        let msg = Message::signal("/", "org.busd.Test", "Sent")
+            .build(&body)
+            .unwrap();
+        let parsed = 255 * size_of::<Signature>();
+
+        assert!(Resources::of(&msg, &msg.header()).num_bytes > msg.data().len() + parsed);
     }
 
     /// The accounts of users that may each have `max` objects.

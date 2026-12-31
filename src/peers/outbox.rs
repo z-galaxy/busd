@@ -141,7 +141,7 @@ mod tests {
     where
         F: FnOnce(&dyn Fn(), &Client, &RawClient) -> Result<()>,
     {
-        let amounts = Resources::of(msg);
+        let amounts = Resources::of(msg, &msg.header());
         let mut max = Connection::RESOURCES;
         max += amounts;
 

@@ -1003,7 +1003,7 @@ fn message_whose_fds_the_kernel_refuses_is_dropped() {
             {
                 let _refused = FdsRefused::new();
                 for msg in &msgs {
-                    let amounts = Resources::of(msg);
+                    let amounts = Resources::of(msg, &msg.header());
                     let queued = if monitored {
                         connection.queue_monitored(msg, amounts, connection.user())
                     } else {
@@ -1233,7 +1233,7 @@ fn messages_count_for_the_user_of_the_client() {
         let connection = connection_of(bus, &user);
 
         send(&connection, slice::from_ref(&msg));
-        assert_eq!(connection.queued(), Resources::message(msg.data().len(), 0));
+        assert_eq!(connection.queued(), Resources::of(&msg, &msg.header()));
         let refusal = out_of(&user, Resource::Bytes);
         assert_eq!(queue(&connection, &msg, &user), Err(refusal));
         read_fill(&client, filled).await;
@@ -2692,7 +2692,7 @@ pub(super) fn send(connection: &Rc<Connection>, msgs: &[Message]) {
 
 /// Queue `msg` for the client of `connection`, on behalf of the user `sender`.
 pub(super) fn queue(connection: &Connection, msg: &Message, sender: &User) -> Result<(), Refusal> {
-    connection.queue(msg, Resources::of(msg), sender)
+    connection.queue(msg, Resources::of(msg, &msg.header()), sender)
 }
 
 /// Assert that the bus is disconnecting the client of `connection`, and that the queue of what is
