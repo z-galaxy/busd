@@ -8,7 +8,7 @@ use zruntime::{Event, EventListener};
 use crate::{
     connection::{Connection, Refusal},
     match_rules::MatchRules,
-    user::User,
+    user::{Resources, User},
 };
 #[cfg(target_os = "linux")]
 use crate::{
@@ -66,16 +66,22 @@ impl Client {
         self.canceled.0.listen()
     }
 
-    /// Queue `msg` for the client, on behalf of the user `sender`. A monitor gets it as a monitor.
+    /// Queue `msg`, which takes `amounts` to keep, for the client, on behalf of the user `sender`.
+    /// A monitor gets it as a monitor.
     ///
     /// # Errors
     ///
     /// Same as [`Connection::queue`].
-    pub(crate) fn queue(&self, msg: &Message, sender: &User) -> Result<(), Refusal> {
+    pub(crate) fn queue(
+        &self,
+        msg: &Message,
+        amounts: Resources,
+        sender: &User,
+    ) -> Result<(), Refusal> {
         if self.is_monitor {
-            self.connection.queue_monitored(msg, sender)
+            self.connection.queue_monitored(msg, amounts, sender)
         } else {
-            self.connection.queue(msg, sender)
+            self.connection.queue(msg, amounts, sender)
         }
     }
 
