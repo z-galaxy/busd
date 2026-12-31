@@ -34,20 +34,19 @@ impl Peers {
 ///
 /// A handle: cheap to clone, and the clones share the counts.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Chores {
+pub(super) struct Chores {
     inner: Rc<Inner>,
 }
 
 impl Chores {
     /// Note a chore of the bus, under way until the returned guard goes.
     ///
-    /// A chore is work that the bus does on its own, besides forwarding the messages of its peers,
-    /// and that sends messages. Each call to the bus is one, from the moment its caller's task
-    /// queues it for the bus until the bus has answered it. So is taking what a client sent before
-    /// it went, if it went while the bus paused to hand over. So is ending the calls of a client
-    /// that went or became a monitor: those that it made and those that it had yet to answer. A
-    /// hand-over waits for them.
-    pub(crate) fn start(&self) -> Chore {
+    /// A chore is work that the bus does on its own, besides forwarding the messages of its peers
+    /// and answering their calls to the bus, and that sends messages. Taking what a client sent
+    /// before it went is one, if the client went while the bus paused to hand over. So is ending
+    /// the calls of a client that went or became a monitor: those that it made and those that it
+    /// had yet to answer. A hand-over waits for them.
+    pub(super) fn start(&self) -> Chore {
         {
             let mut counts = self.inner.counts();
             counts.running += 1;
@@ -67,12 +66,6 @@ impl Chores {
     /// The number of clients whose connections the bus is setting up.
     pub(super) fn handshakes(&self) -> usize {
         self.inner.counts().connecting
-    }
-
-    /// The number of chores under way.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn running(&self) -> usize {
-        self.inner.counts().running
     }
 
     /// A listener that is notified when the next chore or handshake ends. A chore or a handshake
@@ -113,7 +106,7 @@ impl Chores {
 
 /// A chore of the bus, under way until this guard is dropped. See [`Chores::start`].
 #[derive(Debug)]
-pub(crate) struct Chore(Chores);
+pub(super) struct Chore(Chores);
 
 impl Drop for Chore {
     fn drop(&mut self) {

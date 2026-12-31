@@ -2,17 +2,18 @@
 //! `org.freedesktop.DBus`.
 //!
 //! One task answers the calls to the bus, one at a time, in the order that they come in, as the
-//! reference implementation of D-Bus and dbus-broker do. So the calls that a client makes one after
-//! the other get their replies, and make the bus send their signals, in that order. The task of
-//! each client queues the client's calls to the bus as it forwards the client's messages. While
-//! [`QUEUED`] calls wait in the queue, a client that calls the bus waits for room there. The bus's
-//! replies, errors and signals go through forwarding, as a client's messages do, so that the policy
-//! has its say on them and the monitors see them.
+//! reference implementation of D-Bus and dbus-broker do. The task of each client queues the
+//! client's calls to the bus as it forwards the client's messages. It waits for the answer to each
+//! before it takes the client's next message. So the bus handles the messages of a client in the
+//! order that the client sent them. A client that adds a match rule and then calls a service, for
+//! example, gets the signals that its call causes. While [`QUEUED`] calls wait in the queue, a
+//! client that calls the bus waits for room there first. The bus's replies, errors and signals go
+//! through forwarding, as a client's messages do, so that the policy has its say on them and the
+//! monitors see them.
 //!
-//! So a method must never wait for anything that waits for the bus to take the calls after the one
-//! that it answers, such as a client's task that waits for room in the queue, or the bus waits
-//! for ever. `every_call_to_the_bus_among_calls` of the tests calls each method among many other
-//! calls, to make sure.
+//! So a method must never wait for the task of a client. Such a task can itself wait for the bus to
+//! answer a call, and then the bus would wait for ever. `every_call_to_the_bus_among_calls` of the
+//! tests calls each method among many other calls, to make sure.
 //!
 //! The bus serves the `org.freedesktop.DBus` interface, the `org.freedesktop.DBus.Monitoring` and
 //! `org.freedesktop.DBus.Debug.Stats` interfaces, and the standard `Introspectable`, `Properties`
@@ -36,7 +37,7 @@ use zruntime::{mpmc, spawn_local};
 
 use crate::{
     debug,
-    peers::{Chore, Chores, Peers, WeakPeers},
+    peers::{Peers, WeakPeers},
     warn,
 };
 
@@ -82,42 +83,40 @@ impl Peers {
 #[derive(Clone, Debug)]
 pub(crate) struct Calls {
     queue: mpmc::Sender<Call>,
-    chores: Chores,
 }
 
 impl Calls {
-    /// A queue of the calls to the bus, whose calls are chores among `chores`: the sending end,
-    /// where the clients' tasks put the calls, and the receiving end, where the bus takes them out.
-    pub(crate) fn new(chores: Chores) -> (Self, mpmc::Receiver<Call>) {
+    /// A queue of the calls to the bus: the sending end, where the clients' tasks put the calls,
+    /// and the receiving end, where the bus takes them out.
+    pub(crate) fn new() -> (Self, mpmc::Receiver<Call>) {
         let (sender, receiver) = mpmc::bounded(QUEUED);
 
-        (
-            Self {
-                queue: sender,
-                chores,
-            },
-            receiver,
-        )
+        (Self { queue: sender }, receiver)
     }
 
-    /// Queue the method calls among `msgs` for the bus, in order, each once there is room for it.
-    /// The bus takes no other message, so the others go nowhere.
+    /// Have the bus answer `msg`, a method call. This waits until the bus has sent the reply and
+    /// the signals that follow the reply.
     ///
-    /// Each call is a chore of the bus from now on, including while it waits for room, until the
-    /// bus has answered it and sent the signals that follow its reply. A hand-over waits for that.
-    pub(crate) async fn queue(&self, msgs: &[Message]) {
-        let calls = msgs
-            .iter()
-            .filter(|msg| msg.message_type() == message::Type::MethodCall);
-        for msg in calls {
-            let call = Call {
-                msg: msg.clone(),
-                _chore: self.chores.start(),
-            };
-            if self.queue.send(call).await.is_err() {
-                debug!("Dropping {msg:?}, as the bus takes no more calls");
-            }
+    /// The call goes into the queue once there is room for it.
+    pub(crate) async fn answer(&self, msg: Message) {
+        let (answered, answer) = mpmc::bounded(NonZeroUsize::MIN);
+        let call = Call {
+            msg,
+            _answered: answered,
+        };
+        if let Err(mpmc::SendError(call)) = self.queue.send(call).await {
+            debug!("Dropping {:?}, as the bus takes no more calls", call.msg);
+
+            return;
         }
+        // This waits for the channel to close.
+        let _ = answer.recv().await;
+    }
+
+    /// The number of calls that wait in the queue.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn num_queued(&self) -> usize {
+        self.queue.len()
     }
 
     /// Take no more calls: the bus answers those that are in the queue already, and stops.
@@ -127,11 +126,13 @@ impl Calls {
     }
 }
 
-/// A call to the bus, in its queue, which is a chore of the bus until the bus has answered it.
+/// A call to the bus, in its queue.
 #[derive(Debug)]
 pub(crate) struct Call {
     msg: Message,
-    _chore: Chore,
+    /// The channel that closes once the bus lets go of the call. The task of the caller waits for
+    /// that. Nothing goes through the channel.
+    _answered: mpmc::Sender<()>,
 }
 
 /// The task that answers the calls to the bus, one at a time, in the order that they come out of
@@ -161,9 +162,9 @@ impl Driver {
 
     /// Answer `call`, and send its reply and signals, in the order that the call has them.
     ///
-    /// The call is a chore until the bus has sent them.
+    /// The task of the caller goes on once the bus has sent them.
     async fn answer(&mut self, peers: &Peers, call: Call) {
-        let Call { msg, _chore } = call;
+        let Call { msg, _answered } = call;
         let Some(msgs) = self.messages(peers, &msg).await else {
             return;
         };

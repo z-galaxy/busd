@@ -14,8 +14,11 @@ use rand::{
     rng,
 };
 use zbus::{
-    connection, fdo::ConnectionCredentials, message, Connection, MatchRule, Message, MessageStream,
-    OwnedGuid,
+    connection,
+    fdo::{ConnectionCredentials, RequestNameFlags},
+    message,
+    names::WellKnownName,
+    Connection, MatchRule, Message, MessageStream, OwnedGuid,
 };
 use zoter::{Restore, Save};
 use zruntime::unblock;
@@ -27,7 +30,6 @@ use crate::{
         self,
         hook::{FOLLOWING_INTERFACE, FOLLOWING_PATH, GATED_INTERFACE, GATED_PATH},
         tests::BlockedReload,
-        QUEUED,
     },
     match_rules::MatchRules,
     peers::MAX_BATCH_BYTES,
@@ -174,7 +176,7 @@ fn last_signal_of_a_client_that_a_write_fails_to_is_passed_on() {
     });
 }
 
-/// The bus doesn't settle, to hand over, while it has a call under way. It settles once it has
+/// The bus isn't done pausing, to hand over, while it has a call under way. It is once it has
 /// answered the call. The caller gets the reply once, whichever instance writes it to the caller,
 /// since the caller's connection keeps what the caller didn't take for the next instance.
 #[test]
@@ -193,15 +195,15 @@ fn bus_hands_over_once_the_calls_under_way_are_answered() {
 
         caller.send(&pass).await.unwrap();
         peers.hook().gate.reached().await;
-        peers.pause(STOP_TIMEOUT).await.unwrap();
         let runtime = runtime::local().unwrap();
-        let mut settling = pin!(peers.settle());
-        let settled = runtime
-            .timeout(Duration::from_millis(200), settling.as_mut())
+        let mut pausing = pin!(peers.pause(STOP_TIMEOUT));
+        let paused = runtime
+            .timeout(Duration::from_millis(200), pausing.as_mut())
             .await;
-        assert!(settled.is_err(), "the bus settled with a call under way");
+        assert!(paused.is_err(), "the bus paused with a call under way");
         peers.hook().gate.open();
-        settling.await;
+        pausing.await.unwrap();
+        peers.settle().await;
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
@@ -212,7 +214,7 @@ fn bus_hands_over_once_the_calls_under_way_are_answered() {
     });
 }
 
-/// The signal that follows the reply to a call is part of the call. The bus doesn't settle, to
+/// The signal that follows the reply to a call is part of the call. The bus isn't done pausing, to
 /// hand over, until it has sent the signal too. The caller gets the signal once, after the reply,
 /// and before the replies to the calls that it makes once the next instance has taken over.
 #[test]
@@ -233,18 +235,18 @@ fn signal_that_follows_a_reply_is_part_of_the_call() {
         caller.send(&follow).await.unwrap();
         // The bus sent the reply, and the signal waits at the gate.
         peers.hook().follow.reached().await;
-        peers.pause(STOP_TIMEOUT).await.unwrap();
         let runtime = runtime::local().unwrap();
-        let mut settling = pin!(peers.settle());
-        let settled = runtime
-            .timeout(Duration::from_millis(200), settling.as_mut())
+        let mut pausing = pin!(peers.pause(STOP_TIMEOUT));
+        let paused = runtime
+            .timeout(Duration::from_millis(200), pausing.as_mut())
             .await;
         assert!(
-            settled.is_err(),
-            "the bus settled with a signal yet to follow a reply"
+            paused.is_err(),
+            "the bus paused with a signal yet to follow a reply"
         );
         peers.hook().follow.open();
-        settling.await;
+        pausing.await.unwrap();
+        peers.settle().await;
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
@@ -283,10 +285,10 @@ fn signal_that_follows_a_reply_is_part_of_the_call() {
 
 /// Each call to the bus gets one reply, in the order of the calls, across a hand-over, and so do
 /// the signals that the calls make the bus send. The instance that hands over answers the calls
-/// that it took: the call under way, which waits at the gate, and the calls queued behind it. The
-/// next instance answers the calls that the previous instance didn't take. Those calls go to it
-/// with their caller's connection, as it is or through its record, which is how a bus that systemd
-/// restarts stores the connection.
+/// that it took: the call under way, which waits at the gate, and the call of another client that
+/// is queued behind it. The next instance answers the calls that the previous instance didn't take.
+/// Those calls go to it with their caller's connection, as it is or through its record, which is
+/// how a bus that systemd restarts stores the connection.
 #[test]
 #[timeout(30000)]
 fn calls_to_the_bus_get_one_reply_each_across_a_hand_over() {
@@ -300,14 +302,16 @@ fn calls_to_the_bus_get_one_reply_each_across_a_hand_over() {
 ///
 /// The next instance gets the caller's connection as `carry` says.
 async fn one_reply_each_across_a_hand_over(carry: Carry) {
-    // More than the queue holds, and than the task that serves the caller takes at once.
+    // More than a batch of messages has.
     const MANY: u32 = 150;
 
     let bus = Bus::for_address(Some(&address())).await.unwrap();
     let peers = bus.peers().clone();
     let (caller, _socket) = connect(&bus, 1).await;
+    let (other, _other_socket) = connect(&bus, 2).await;
     add_match(&caller, GATED_INTERFACE).await;
     let mut messages = MessageStream::from(&caller);
+    let mut other_messages = MessageStream::from(&other);
     let pass = Message::method_call(GATED_PATH, "Pass")
         .interface(GATED_INTERFACE)
         .destination(fdo::BUS_NAME)
@@ -317,20 +321,22 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
     peers.hook().gate.reached().await;
     let calls: Vec<_> = (0..MANY).map(|_| call_bus("GetId", &()).unwrap()).collect();
     caller.send_all(&calls).await.unwrap();
-    // The queue is full, and a call waits for room in it, besides the call under way. Each of
-    // these calls is a chore of the bus.
-    until(|| peers.inner.chores.running() >= QUEUED.get() + 2).await;
+    let queued = call_bus("GetId", &()).unwrap();
+    other.send(&queued).await.unwrap();
+    until(|| peers.inner.itself.calls.num_queued() == 1).await;
 
-    // The task that serves the caller waits for room in the queue, so the bus is only done pausing
-    // once the call under way is answered.
+    // The tasks that serve the two clients wait for the bus to answer their calls. So the bus is
+    // only done pausing once it has.
     let opening = async { peers.hook().gate.open() };
     let (paused, ()) = join(peers.pause(STOP_TIMEOUT), opening).await;
     paused.unwrap();
+    assert_eq!(peers.inner.itself.calls.num_queued(), 0, "{carry:?}");
     peers.settle().await;
     let handed_over = HandedOver::new(bus);
     // The calls that the bus didn't take are in the unread bytes of the caller's connection, or
     // still in the caller's socket, which goes to the next instance with the connection.
-    let connection = &handed_over.clients[0].connection;
+    let caller_handover = handed_over.clients.iter().find(|client| client.id == 1);
+    let connection = &caller_handover.unwrap().connection;
     let unread = crate::testing::unread(connection.socket()).unwrap();
     assert!(
         connection.unread_len() > 0 || unread > 0,
@@ -342,6 +348,7 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
     // the others.
     let ping = call_bus("GetId", &()).unwrap();
     caller.send(&ping).await.unwrap();
+    other.send(&ping).await.unwrap();
     caller
         .emit_signal(None::<()>, GATED_PATH, GATED_INTERFACE, "Passed", &MANY)
         .await
@@ -371,11 +378,13 @@ async fn one_reply_each_across_a_hand_over(carry: Carry) {
     }
     assert_eq!(replies, expected, "{carry:?}");
     assert_eq!(passed, (0..=MANY).collect::<Vec<_>>(), "{carry:?}");
+    let replies = replies_until(&mut other_messages, &queued, &ping).await;
+    assert_eq!(replies, [&queued, &ping].map(serial), "{carry:?}");
 }
 
 /// A reload of the configuration that is under way holds up a hand-over, as any call to the bus
-/// under way does. The bus settles once the reload is done and it has answered the calls after
-/// it, in order.
+/// under way does. The bus is done pausing once the reload is done. The next instance answers the
+/// call that the client sent after it.
 #[test]
 #[timeout(30000)]
 fn reload_under_way_holds_a_hand_over_up() {
@@ -392,15 +401,15 @@ fn reload_under_way_holds_a_hand_over_up() {
         caller.send(&reload).await.unwrap();
         caller.send(&get_id).await.unwrap();
         let reloading = blocked.started().await;
-        peers.pause(STOP_TIMEOUT).await.unwrap();
         let runtime = runtime::local().unwrap();
-        let mut settling = pin!(peers.settle());
-        let settled = runtime
-            .timeout(Duration::from_millis(200), settling.as_mut())
+        let mut pausing = pin!(peers.pause(STOP_TIMEOUT));
+        let paused = runtime
+            .timeout(Duration::from_millis(200), pausing.as_mut())
             .await;
-        assert!(settled.is_err(), "the bus settled with a reload under way");
+        assert!(paused.is_err(), "the bus paused with a reload under way");
         reloading.let_go().await;
-        settling.await;
+        pausing.await.unwrap();
+        peers.settle().await;
         let handed_over = HandedOver::new(bus);
 
         let _next = handed_over.take_over(Carry::AsItIs).await;
@@ -503,43 +512,35 @@ fn messages_of_a_client_that_waits_for_its_turn_are_handed_over() {
 /// A peer that goes while the bus pauses no longer holds up the pause once it is gone.
 ///
 /// The task that serves the peer removes it, instead of giving the reader of its messages back. The
-/// bus finds every other client paused first, and is done pausing as soon as the peer is gone.
-/// Before the bus pauses, the peer sends a call to the bus and then an invalid header. The peer's
-/// task takes both in one batch. It queues the call first, and then removes the peer for the
-/// header. But it has to wait for room to queue the call: a call waits at the gate, and the queue
-/// behind it is full. So once the gate opens, the task goes on to the end of the batch, instead of
-/// seeing the pause first.
+/// bus finds the other client paused first, and is done pausing as soon as the peer is gone. The
+/// peer goes just before the bus pauses, and has a lot of names. The bus releases them a few at a
+/// time. So the peer is still there as the bus starts to pause.
 #[test]
 #[timeout(30000)]
 fn peer_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
     crate::testing::block_on(async {
+        const NUM_NAMES: usize = 1000;
+
         let bus = Bus::for_address(Some(&address())).await.unwrap();
         let peers = bus.peers().clone();
-        let (caller, _caller_socket) = connect(&bus, 1).await;
-        let caller_name = caller.unique_name().unwrap().clone();
-        let (peer, mut socket) = connect(&bus, 2).await;
+        let (other, _other_socket) = connect(&bus, 1).await;
+        let other_name = other.unique_name().unwrap().clone();
+        let (peer, socket) = connect(&bus, 2).await;
         let name = peer.unique_name().unwrap().clone();
-        // The bus answers a call that waits at the gate, and the caller's calls fill the queue
-        // behind it, with none left to wait for room. So the task that serves the caller can pause.
-        let pass = Message::method_call(GATED_PATH, "Pass")
-            .interface(GATED_INTERFACE)
-            .destination(fdo::BUS_NAME)
-            .build(&0u32)
-            .unwrap();
-        caller.send(&pass).await.unwrap();
-        peers.hook().gate.reached().await;
-        let calls: Vec<_> = (0..QUEUED.get())
-            .map(|_| call_bus("GetId", &()).unwrap())
-            .collect();
-        caller.send_all(&calls).await.unwrap();
-        until(|| peers.inner.chores.running() == QUEUED.get() + 1).await;
-        // The peer calls the bus, and sends an invalid header after the call. The task that serves
-        // it takes both in one batch, and waits for room in the queue.
-        let get_id = call_bus("GetId", &()).unwrap();
-        let mut bytes = get_id.data().to_vec();
-        bytes.extend([b'x'; 16]);
-        socket.write_all(&bytes).unwrap();
-        until(|| peers.inner.chores.running() == QUEUED.get() + 2).await;
+        {
+            let mut routing = peers.routing_mut();
+            let user = routing.peer(name.as_str()).unwrap().user().clone();
+            for i in 0..NUM_NAMES {
+                let owned = WellKnownName::try_from(format!("org.zbus.Test.N{i}")).unwrap();
+                let flags = RequestNameFlags::empty();
+                let names = routing.names_mut();
+                names
+                    .request_name(owned, name.inner().clone(), flags, &user)
+                    .unwrap();
+            }
+        }
+        socket.shutdown(Shutdown::Both).unwrap();
+        until(|| peers.routing().names().names_of(name.as_str()).len() < NUM_NAMES).await;
 
         // The bus pauses its clients when it starts to pause. Each time that a client's task gives
         // the client's reader back, or removes the client, the bus looks again at whether all of
@@ -557,36 +558,18 @@ fn peer_that_goes_while_the_bus_pauses_holds_it_up_no_longer() {
                 .is_ok_and(|mut routing| {
                     routing
                         .peers
-                        .get_mut(caller_name.as_str())
-                        .is_some_and(|caller| caller.client_mut().paused().is_some())
+                        .get_mut(other_name.as_str())
+                        .is_some_and(|other| other.client_mut().paused().is_some())
                 })
         })
         .await;
-        // The look that follows the pause of the caller finds the peer still there, and unpaused.
+        // The look that follows the pause of the other client finds the peer still there, and
+        // unpaused.
         assert!(
             pausing.as_mut().now_or_never().is_none(),
             "the bus was done pausing with the peer yet to go"
         );
-        // Once the bus has answered the call at the gate and taken the next call out of the queue,
-        // the peer's task queues the peer's call, finishes the batch, and removes the peer.
-        peers.hook().gate.open();
-        until(|| {
-            peers
-                .inner
-                .routing
-                .try_borrow_mut()
-                .is_ok_and(|mut routing| {
-                    routing
-                        .peers
-                        .get_mut(name.as_str())
-                        .is_none_or(|peer| peer.client_mut().paused().is_some())
-                })
-        })
-        .await;
-        assert!(
-            !peers.routing().has_peer(name.as_str()),
-            "the task that served the peer gave the reader back, rather than remove the peer"
-        );
+        until(|| !peers.routing().has_peer(name.as_str())).await;
         assert!(
             matches!(pausing.now_or_never(), Some(Ok(()))),
             "the bus went on pausing once the peer went"

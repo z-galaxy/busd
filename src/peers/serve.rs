@@ -5,7 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
 use futures_util::future::{select, Either};
 use zbus::{
     names::{OwnedUniqueName, UniqueName},
@@ -30,7 +29,7 @@ impl Peers {
         mut peer_stream: Stream,
         mut cancellation_listener: EventListener,
         served: Served,
-    ) -> Result<()> {
+    ) {
         let mut turn = self.inner.turns.start();
         // Whether the peer became a monitor, or the bus pauses to hand over, rather than the peer
         // went.
@@ -64,10 +63,15 @@ impl Peers {
                 turn = self.inner.turns.start();
             }
             let mut batch = Batch::new(msg, &mut peer_stream);
-            self.forward(&served, &mut batch).await?;
+            let to_bus = self.forward(&served, &mut batch);
             let Batch {
                 violation, ended, ..
             } = batch;
+            if let Some(call) = to_bus {
+                self.inner.itself.calls.answer(call).await;
+                // The other clients had their turns meanwhile.
+                turn = self.inner.turns.start();
+            }
             if let Some(violation) = violation {
                 warn!("Disconnecting `{}`, as {violation}", served.unique_name);
                 self.disconnect(&served.unique_name);
@@ -84,7 +88,7 @@ impl Peers {
         if let Some(reader) = reader {
             self.serve_on(reader, served.unique_name).await;
 
-            return Ok(());
+            return;
         }
         trace!("Peer `{}` disconnected", served.unique_name);
 
@@ -112,14 +116,12 @@ impl Peers {
         self.inner.paused_changed.notify(usize::MAX);
 
         let Some(names_changes) = names_changes else {
-            return Ok(());
+            return;
         };
         // A hand-over waits for the rest of the clean-up.
         let _chore = self.inner.chores.start();
         self.signal_name_changes(&names_changes);
         self.end_calls_of(served.id).await;
-
-        Ok(())
     }
 
     /// Release the names of the peer `unique_name` that goes, a few at a time, but for the last

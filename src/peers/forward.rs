@@ -4,7 +4,6 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use anyhow::Result;
 use zbus::{
     fdo::Error,
     message::{Flags, Header, Type},
@@ -36,11 +35,12 @@ impl Peers {
     /// serves the peer keeps `sender`.
     ///
     /// The bus takes each message out of `msgs` only once it has queued the one before. So `msgs`
-    /// can end the batch early if its messages take the bus long.
+    /// can end the batch early if its messages take the bus long. A call to the bus itself ends the
+    /// batch too, unless the bus refuses it. This returns that call. The bus has to answer it
+    /// before it takes the peer's next message.
     ///
     /// The bus queues each message for each of its recipients, and then writes to them. It waits
-    /// for none of them to read: see [`Connection`]. It only waits for room in the queue of the
-    /// calls to the bus itself.
+    /// for none of them to read: see [`Connection`].
     ///
     /// The bus keeps what a recipient doesn't take for the user of the recipient, up to its maximum
     /// ([`User::charge`]). It does so in the same way as dbus-broker, but for which client it
@@ -64,6 +64,9 @@ impl Peers {
     ///   would wait for a reply that can't come otherwise.
     /// - No peer has the name that the call goes to.
     ///
+    /// Whenever the bus refuses a call, it queues the error for the caller before it takes the next
+    /// message out of `msgs`.
+    ///
     /// A reply or an error from `sender` goes on to its destination only if it answers one of the
     /// calls that wait on `sender`. As in dbus-broker, the bus doesn't record the calls to the bus
     /// itself: it answers them itself, so it refuses none of them, and its own replies go on
@@ -85,58 +88,34 @@ impl Peers {
     ///
     /// [`Connection`]: crate::connection::Connection
     /// [`User::charge`]: crate::user::User::charge
-    pub(super) async fn forward<M>(&self, sender: &Served, msgs: M) -> Result<()>
+    pub(super) fn forward<M>(&self, sender: &Served, msgs: M) -> Option<Message>
     where
         M: IntoIterator,
         M::Item: Borrow<Message>,
     {
-        let Unforwarded { to_bus, rejected } = self.route(sender, msgs);
-        self.inner.itself.calls.queue(&to_bus).await;
-        let errors = rejected
-            .into_iter()
-            .map(|(msg, rejection)| fdo::error(&msg.header(), &rejection.into()))
-            .collect::<zbus::Result<Vec<_>>>()?;
-        self.send_from_bus(&errors);
-
-        Ok(())
-    }
-
-    /// Send `msgs` from `sender` to their recipients, in the same way as [`Peers::forward`]. This
-    /// returns the calls that the bus answers itself.
-    pub(super) fn route<M>(&self, sender: &Served, msgs: M) -> Unforwarded
-    where
-        M: IntoIterator,
-        M::Item: Borrow<Message>,
-    {
-        let unforwarded = {
+        let to_bus = {
             let mut routing = self.routing_mut();
             let Inner { itself, outbox, .. } = &*self.inner;
             let mut router = Router::new(&mut routing, sender, itself, outbox);
             for msg in msgs {
                 router.route(msg.borrow());
+                if router.to_bus.is_some() {
+                    break;
+                }
             }
 
-            router.unforwarded
+            router.to_bus
         };
         self.inner.outbox.flush();
 
-        unforwarded
+        to_bus
     }
-}
-
-/// The calls of a batch that the bus answers itself, rather than pass them on.
-#[derive(Debug, Default)]
-pub(super) struct Unforwarded {
-    /// The calls to the bus, in order.
-    pub(super) to_bus: Vec<Message>,
-    /// The calls that the bus answers with an error, in order, each with the reason for its error.
-    pub(super) rejected: Vec<(Message, Rejection)>,
 }
 
 /// Why the bus answers a call with an error of its own, rather than pass the call on to its
 /// callee.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Rejection {
+enum Rejection {
     /// A call of the same caller with the same serial waits on the callee already.
     SerialPending,
     /// The user of the caller already has as much of a resource of the user of the callee as it
@@ -223,8 +202,8 @@ struct Router<'r> {
     /// The uids of the users that the bus made room for already, for the message at hand, by
     /// writing to all clients of each: see [`Router::queue_own`].
     flushed_for: BTreeSet<u32>,
-    /// The calls that the bus answers itself.
-    unforwarded: Unforwarded,
+    /// The call to the bus itself that ended the batch, if there was one.
+    to_bus: Option<Message>,
 }
 
 impl<'r> Router<'r> {
@@ -252,15 +231,17 @@ impl<'r> Router<'r> {
             itself,
             outbox,
             flushed_for: BTreeSet::new(),
-            unforwarded: Unforwarded::default(),
+            to_bus: None,
         }
     }
 
-    /// Queue `msg` for its recipients, and for the monitors that watch it.
+    /// Queue `msg` for its recipients, and for the monitors that watch it. If the bus rejects
+    /// `msg`, and `msg` expects a reply, this queues an error for the sender next.
     fn route(&mut self, msg: &Message) {
         self.flushed_for.clear();
         let header = msg.header();
         let facts = match_rules::Facts::new(msg, &header);
+        let mut rejected = None;
         match (msg.message_type(), header.destination(), self.sender_party) {
             (Type::MethodReturn | Type::Error, Some(destination), _) => {
                 self.reply(msg, &header, destination)
@@ -272,9 +253,7 @@ impl<'r> Router<'r> {
             (Type::Signal, None, Some(sender)) => self.broadcast(msg, &facts, sender),
             (Type::MethodCall | Type::Signal, Some(destination), Some(sender)) => {
                 match self.unicast(msg, &header, sender, destination) {
-                    Err(rejection) if expects_reply(msg) => {
-                        self.unforwarded.rejected.push((msg.clone(), rejection))
-                    }
+                    Err(rejection) if expects_reply(msg) => rejected = Some(rejection),
                     Err(rejection) => debug!("Dropping {msg:?}: {rejection:?}"),
                     Ok(()) => (),
                 }
@@ -283,6 +262,31 @@ impl<'r> Router<'r> {
             (_, None, _) => debug!("Dropping {msg:?}, as it has no destination"),
         }
         self.monitors(msg, &facts);
+        if let Some(rejection) = rejected {
+            self.reject(&header, rejection);
+        }
+    }
+
+    /// Queue the error for the sender's call with the header `call`, which the bus rejects because
+    /// of `rejection`. The monitors get the error too.
+    fn reject(&mut self, call: &Header<'_>, rejection: Rejection) {
+        // The bus itself makes no calls.
+        let Some(Party::Peer(caller)) = self.sender_party else {
+            return;
+        };
+        let error = match fdo::error(call, &rejection.into()) {
+            Ok(error) => error,
+            Err(e) => {
+                warn!("Failed to answer a call that the bus rejects: {e}");
+
+                return;
+            }
+        };
+        let header = error.header();
+        let facts = match_rules::Facts::new(&error, &header);
+        self.flushed_for.clear();
+        self.queue_own(caller.client(), &error);
+        self.monitors(&error, &facts);
     }
 
     /// Queue `msg`, a signal from `sender` without a destination, for each peer that subscribed to
@@ -339,7 +343,7 @@ impl<'r> Router<'r> {
         }
 
         match (sender, receiver) {
-            (_, Party::Bus(_)) => self.unforwarded.to_bus.push(msg.clone()),
+            (_, Party::Bus(_)) => self.to_bus = Some(msg.clone()),
             (Party::Bus(_), Party::Peer(receiver)) => self.queue_own(receiver.client(), msg),
             (Party::Peer(sender), Party::Peer(receiver)) => {
                 // The record of a call counts for the user of the receiver. If the bus has to make
@@ -624,7 +628,7 @@ mod tests {
 
         with_client_that_just_read(|peers, (client, served), _| {
             // The client calls itself.
-            peers.route(served, slice::from_ref(&call));
+            peers.forward(served, slice::from_ref(&call));
             assert!(client.read_available()?.ends_with(call.data()));
 
             Ok(())

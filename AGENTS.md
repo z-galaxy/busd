@@ -117,8 +117,8 @@ argument parsing via clap). Key modules:
   `serve.rs` is the task that reads a peer's messages, `turns.rs` has the peers that keep the bus
   busy take turns, `forward.rs` picks the recipients of each message, and `outbox.rs` writes what a
   batch queued for each recipient. `eviction.rs` picks the clients that the bus disconnects if it
-  has no room for a message. `chores.rs` counts the bus's own work, such as the calls to the bus
-  that it has yet to answer, which a hand-over waits for, `stats.rs` gathers the statistics, and
+  has no room for a message. `chores.rs` counts the bus's own work, such as its clean-up after the
+  clients that went, which a hand-over waits for, `stats.rs` gathers the statistics, and
   `handover/mod.rs` builds and restores the state that goes to the next instance.
 - **`user.rs`** — the accounts of the users: how many bytes, file descriptors, match rules and
   objects the bus keeps for the clients of each user, up to a maximum of each, and on behalf of
@@ -127,12 +127,12 @@ argument parsing via clap). Key modules:
 - **`match_rules/`** — the match rules of the clients (`mod.rs`), and what they look at in a message
   (`facts.rs`). The bus reads that once for all rules.
 - **`fdo/`** — the bus itself, as its clients see it. One task answers the calls to the bus, one
-  at a time, out of a queue that the peers' tasks fill (`mod.rs`). The bus forwards its replies
-  and signals as it forwards a peer's messages. It serves `org.freedesktop.DBus` (`dbus.rs`),
-  monitoring (`monitoring.rs`) and statistics (`stats.rs`) on `/org/freedesktop/DBus`, and the
-  standard `Introspectable` (`introspectable.rs`, with the XML), `Properties` (`properties.rs`)
-  and `Peer` (`peer.rs`) interfaces. `hook.rs` holds the bus's answers at gates, for the
-  hand-over tests.
+  at a time, out of a queue that the peers' tasks fill (`mod.rs`). The task of a peer waits for the
+  answer before it takes the peer's next message. The bus forwards its replies and signals as it
+  forwards a peer's messages. It serves `org.freedesktop.DBus` (`dbus.rs`), monitoring
+  (`monitoring.rs`) and statistics (`stats.rs`) on `/org/freedesktop/DBus`, and the standard
+  `Introspectable` (`introspectable.rs`, with the XML), `Properties` (`properties.rs`) and `Peer`
+  (`peer.rs`) interfaces. `hook.rs` holds the bus's answers at gates, for the hand-over tests.
 - **`config/`** — bus configuration file parsing: `xml/mod.rs` (the `.conf` format),
   `xml/parser.rs` (its parser), `policy.rs` and `rule.rs` (the access-control policy, as parsed),
   and `limits.rs` (the limits that the bus goes by).

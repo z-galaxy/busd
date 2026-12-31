@@ -32,14 +32,14 @@ impl Bus {
     /// Stop the bus where its next instance can take over from it, and hand it over.
     ///
     /// The bus pauses: it stops taking the messages of each client, once it is done with those that
-    /// it took, and forwards those. Then it finishes its own chores, such as its clean-up after the
-    /// clients that went meanwhile, and answers the calls to it that it took, sending the signals
-    /// that follow their replies, such as those of the names that change owners, without waiting
-    /// for its clients to take what it sends them. The calls to the bus that it didn't take are
-    /// still in the connections of their clients, with everything else that the bus didn't take of
-    /// those clients. The connections go to the next instance, so nothing is on its way to or from
-    /// the bus itself when it hands over. The next instance answers those calls, and each call gets
-    /// one answer, in the order of the calls.
+    /// it took. It forwards those, and answers the calls to it among them, sending the signals that
+    /// follow their replies, such as those of the names that change owners. Then it finishes its
+    /// own chores, such as its clean-up after the clients that went meanwhile. It doesn't wait for
+    /// its clients to take what it sends them. The calls to the bus that it didn't take are still
+    /// in the connections of their clients, with everything else that the bus didn't take of those
+    /// clients. The connections go to the next instance, so nothing is on its way to or from the
+    /// bus itself when it hands over. The next instance answers those calls, and each call gets one
+    /// answer, in the order of the calls.
     ///
     /// The connection of each client then goes to the next instance, for the next instance to go on
     /// from there. It goes with the bytes that the bus read from the client and didn't take, from

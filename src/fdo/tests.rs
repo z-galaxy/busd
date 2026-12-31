@@ -287,8 +287,8 @@ fn order_of_the_replies_and_the_signals_of_names() {
 }
 
 /// A reload of the configuration holds back the calls to the bus that come after it, since the bus
-/// answers its calls one at a time. While the bus reads the configuration on a separate thread, the
-/// later calls wait, and the bus answers them in order once the reload is done.
+/// answers its calls one at a time. While the bus reads the configuration on a separate thread, a
+/// call of another client waits, and the bus answers it once the reload is done.
 #[test]
 #[timeout(30000)]
 fn reload_holds_later_calls_back() {
@@ -298,33 +298,82 @@ fn reload_holds_later_calls_back() {
         bus.set_reload(reload);
 
         with(bus, |bus| async move {
+            let reloader = connect(bus.address()).await?;
             let conn = connect(bus.address()).await?;
             let mut messages = MessageStream::from(&conn);
-            let calls = [
-                call_of(BUS_NAME, "ReloadConfig"),
-                call_of(BUS_NAME, "GetId"),
-            ];
-            for call in &calls {
-                conn.send(call).await?;
-            }
+            let call = call_of(BUS_NAME, "GetId");
+            reloader.send(&call_of(BUS_NAME, "ReloadConfig")).await?;
+            let reload = blocked.started().await;
+            conn.send(&call).await?;
             let runtime = runtime::local()?;
             let early = runtime
-                .timeout(QUIET, next_reply(&mut messages, &calls[0]))
+                .timeout(QUIET, next_reply(&mut messages, &call))
                 .await;
             ensure!(
                 early.is_err(),
                 "the bus answered during the reload: {early:?}"
             );
 
-            blocked.started().await.let_go().await;
-            for call in &calls {
-                let reply = next_reply(&mut messages, &calls[0]).await?;
-                ensure!(
-                    reply.header().reply_serial() == Some(call.primary_header().serial_num()),
-                    "the bus sent {reply:?} instead of the reply to {call:?}"
-                );
-                ensure!(error_name(&reply).is_none(), "{call:?} got {reply:?}");
+            reload.let_go().await;
+            let reply = next_reply(&mut messages, &call).await?;
+            ensure!(error_name(&reply).is_none(), "{call:?} got {reply:?}");
+
+            Ok(())
+        })
+        .await;
+    });
+}
+
+/// The bus answers a client's call before it takes the client's next message, even if it is at the
+/// call of another client first. So a client that adds a match rule gets the signals that its next
+/// messages cause.
+#[test]
+#[timeout(30000)]
+fn call_and_then_a_message_that_builds_on_it() {
+    crate::testing::block_on(async {
+        let (reload, blocked) = BlockedReload::new();
+        let mut bus = Bus::for_address(Some(&unix_address())).await.unwrap();
+        bus.set_reload(reload);
+
+        with(bus, |bus| async move {
+            let reloader = connect(bus.address()).await?;
+            let conn = connect(bus.address()).await?;
+            let mut messages = MessageStream::from(&conn);
+            let rule = "type='signal',interface='org.busd.Test'";
+            let add_match = call_to(PATH, BUS_NAME, "AddMatch").build(&rule)?;
+            let signal = Message::signal("/org/busd/Test", "org.busd.Test", "Sent").build(&())?;
+            let last = call_of(BUS_NAME, "GetId");
+            // The bus is at this call until the test lets the reload go.
+            reloader.send(&call_of(BUS_NAME, "ReloadConfig")).await?;
+            let reload = blocked.started().await;
+            for msg in [&add_match, &signal, &last] {
+                conn.send(msg).await?;
             }
+            // The time for the bus to take the messages, if it does.
+            runtime::local()?.sleep(QUIET).await;
+            reload.let_go().await;
+
+            let first = add_match.primary_header().serial_num();
+            let last = last.primary_header().serial_num();
+            let mut got = Vec::new();
+            loop {
+                let msg = messages.next().await.context("the stream ended")??;
+                let header = msg.header();
+                match header.reply_serial() {
+                    // See `next_reply`.
+                    Some(replied) if replied < first => (),
+                    Some(replied) if replied == last => break,
+                    Some(_) => got.push("reply"),
+                    None if header.member().is_some_and(|member| *member == "Sent") => {
+                        got.push("signal")
+                    }
+                    None => (),
+                }
+            }
+            ensure!(
+                got == ["reply", "signal"],
+                "the client got {got:?} instead of the reply and then its signal"
+            );
 
             Ok(())
         })

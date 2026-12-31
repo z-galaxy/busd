@@ -35,13 +35,13 @@ impl Peers {
     /// pause as soon as they are connected, and those in the middle of their handshakes have
     /// `timeout` to be done with them.
     ///
-    /// The bus goes on answering the calls to it that its clients sent before they paused, while
-    /// the task of each client queues the calls to the bus that it took. [`Peers::settle`] waits
-    /// for the bus to have answered them. The calls that the tasks didn't take stay with the
-    /// connections of their clients, and go to the next instance with those connections.
+    /// The bus goes on answering the calls to it that the tasks took. A task that took one is only
+    /// done with it once the bus has sent the reply and the signals that follow the reply. So the
+    /// pause waits for the answers. The calls that the tasks didn't take stay with the connections
+    /// of their clients, and go to the next instance with those connections.
     ///
-    /// The pause also waits for the clients that go meanwhile, until the bus has released their
-    /// names.
+    /// The pause also waits for the clients that went before it or go meanwhile, until the bus has
+    /// answered their calls and released their names.
     ///
     /// From now on, the bus writes to a client only what its socket takes at once
     /// ([`Client::pause`]). What is left to write goes along with the hand-over of its connection,
@@ -114,17 +114,13 @@ impl Peers {
     }
 
     /// Wait for the bus to settle: to have no chores under way, such as its clean-up after a
-    /// client that went, or calls to the bus that it has yet to answer.
+    /// client that went.
     ///
     /// A hand-over waits for this once the bus is paused. So the bus mostly has its own work to
     /// finish. Once paused, the bus still drains messages from clients that closed their sockets,
-    /// shut down their writes or were disconnected by the bus. See [`Peers::serve_gone`].
-    ///
-    /// Each call to the bus is a chore from the moment its caller's task queues it until the bus
-    /// has sent the reply and the signals that follow the reply. So the bus answers every call that
-    /// it took before it settles. Those are the calls under way, the calls in the queue, and the
-    /// calls that clients' tasks wait to queue while the queue is full. It doesn't wait for the
-    /// clients to take what it sends them.
+    /// shut down their writes or were disconnected by the bus, and answers the calls to the bus
+    /// among them. See [`Peers::serve_gone`]. The bus doesn't wait for the clients to take what it
+    /// sends them.
     pub(crate) async fn settle(&self) {
         loop {
             let started = self.inner.chores.done().await;
