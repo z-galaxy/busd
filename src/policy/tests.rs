@@ -20,7 +20,7 @@ fn no_policy_is_open() {
         assert!(peer.sends_freely());
         assert!(peer.receives_freely());
         assert!(peer.may_own("org.example.Service"));
-        assert!(peer.may_send(&call(), &[]));
+        assert!(peer.may_send(&call(), &names(&[])));
         assert!(peer.may_receive(&signal(), &names(&["org.example.Service"])));
     }
 }
@@ -39,7 +39,7 @@ fn no_policy_of_a_system_bus_denies_everything() {
         assert!(!peer.receives_freely());
         assert!(!peer.may_own("org.example.Service"));
         assert!(!peer.may_send(&call(), &names(&["org.freedesktop.DBus"])));
-        assert!(!peer.may_receive(&signal(), &[]));
+        assert!(!peer.may_receive(&signal(), &names(&[])));
     }
 }
 
@@ -52,7 +52,7 @@ fn the_bus_is_unrestricted() {
     assert!(peer.receives_freely());
     assert!(peer.may_own("org.freedesktop.DBus"));
     assert!(peer.may_send(&call(), &names(&["org.example.Service"])));
-    assert!(peer.may_receive(&signal(), &[]));
+    assert!(peer.may_receive(&signal(), &names(&[])));
 }
 
 /// The default policy of a peer denies everything.
@@ -64,7 +64,7 @@ fn the_default_peer_policy_denies_everything() {
     assert!(!peer.receives_freely());
     assert!(!peer.may_own("org.example.Service"));
     assert!(!peer.may_send(&call(), &names(&["org.example.Service"])));
-    assert!(!peer.may_receive(&signal(), &[]));
+    assert!(!peer.may_receive(&signal(), &names(&[])));
 }
 
 /// Where no rule matches, the answer is deny.
@@ -370,7 +370,7 @@ fn send_rules_match_destinations() {
     assert!(!peer.sends_freely());
     assert!(peer.may_send(&call(), &names(&["a.b"])));
     assert!(!peer.may_send(&call(), &names(&["a.b.c"])));
-    assert!(!peer.may_send(&call(), &[]));
+    assert!(!peer.may_send(&call(), &names(&[])));
 
     let prefix = policy(
         r#"<policy context="default">
@@ -381,7 +381,7 @@ fn send_rules_match_destinations() {
     assert!(peer.may_send(&call(), &names(&["a.b"])));
     assert!(peer.may_send(&call(), &names(&["a.b.c"])));
     assert!(!peer.may_send(&call(), &names(&["a.bc"])));
-    assert!(!peer.may_send(&call(), &[]));
+    assert!(!peer.may_send(&call(), &names(&[])));
 
     let any = policy(
         r#"<policy context="default">
@@ -390,7 +390,7 @@ fn send_rules_match_destinations() {
     );
     let peer = any.for_peer(ALICE, &[]);
     assert!(peer.sends_freely());
-    assert!(peer.may_send(&call(), &[]));
+    assert!(peer.may_send(&call(), &names(&[])));
 }
 
 /// A rule matches where one of the names of the other party does, a name it queues for
@@ -421,8 +421,8 @@ fn unique_names_never_match() {
     );
 
     let peer = policy.for_peer(ALICE, &[]);
-    assert!(!peer.may_send(&call(), &[]));
-    assert!(!peer.may_receive(&call(), &[]));
+    assert!(!peer.may_send(&call(), &names(&[])));
+    assert!(!peer.may_receive(&call(), &names(&[])));
 }
 
 /// `send_path`, `send_interface` and `send_member` match the message's own, and a message
@@ -431,39 +431,39 @@ fn unique_names_never_match() {
 fn send_rules_match_paths_interfaces_and_members() {
     let path = policy(r#"<policy context="default"><allow send_path="/org/example"/></policy>"#);
     let peer = path.for_peer(ALICE, &[]);
-    assert!(peer.may_send(&call(), &[]));
+    assert!(peer.may_send(&call(), &names(&[])));
     assert!(!peer.may_send(
         &Facts {
             path: Some("/org"),
             ..call()
         },
-        &[]
+        &names(&[])
     ));
 
     let interface =
         policy(r#"<policy context="default"><allow send_interface="org.example.Iface"/></policy>"#);
     let peer = interface.for_peer(ALICE, &[]);
-    assert!(peer.may_send(&call(), &[]));
+    assert!(peer.may_send(&call(), &names(&[])));
     let other = Facts {
         interface: Some("org.example.Other"),
         ..call()
     };
-    assert!(!peer.may_send(&other, &[]));
+    assert!(!peer.may_send(&other, &names(&[])));
     let without = Facts {
         interface: None,
         ..call()
     };
-    assert!(!peer.may_send(&without, &[]));
+    assert!(!peer.may_send(&without, &names(&[])));
 
     let member = policy(r#"<policy context="default"><allow send_member="Do"/></policy>"#);
     let peer = member.for_peer(ALICE, &[]);
-    assert!(peer.may_send(&call(), &[]));
+    assert!(peer.may_send(&call(), &names(&[])));
     assert!(!peer.may_send(
         &Facts {
             member: Some("Undo"),
             ..call()
         },
-        &[]
+        &names(&[])
     ));
 }
 
@@ -484,8 +484,8 @@ fn wildcard_attributes_always_hold() {
         interface: None,
         ..signal()
     };
-    assert!(peer.may_send(&without, &[]));
-    assert!(peer.may_receive(&without, &[]));
+    assert!(peer.may_send(&without, &names(&[])));
+    assert!(peer.may_receive(&without, &names(&[])));
 }
 
 /// `send_type` matches the type of the message.
@@ -498,8 +498,8 @@ fn send_rules_match_types() {
     );
 
     let peer = policy.for_peer(ALICE, &[]);
-    assert!(peer.may_send(&signal(), &[]));
-    assert!(!peer.may_send(&call(), &[]));
+    assert!(peer.may_send(&signal(), &names(&[])));
+    assert!(!peer.may_send(&call(), &names(&[])));
 }
 
 /// `send_broadcast="true"` matches a signal without a destination, and
@@ -513,13 +513,13 @@ fn send_rules_match_broadcasts() {
 
     let only = policy(r#"<policy context="default"><allow send_broadcast="true"/></policy>"#);
     let peer = only.for_peer(ALICE, &[]);
-    assert!(peer.may_send(&broadcast, &[]));
+    assert!(peer.may_send(&broadcast, &names(&[])));
     assert!(!peer.may_send(&signal(), &names(&["org.example.Service"])));
     assert!(!peer.may_send(&call(), &names(&["org.example.Service"])));
 
     let not = policy(r#"<policy context="default"><allow send_broadcast="false"/></policy>"#);
     let peer = not.for_peer(ALICE, &[]);
-    assert!(!peer.may_send(&broadcast, &[]));
+    assert!(!peer.may_send(&broadcast, &names(&[])));
     assert!(peer.may_send(&signal(), &names(&["org.example.Service"])));
     assert!(peer.may_send(&call(), &names(&["org.example.Service"])));
 }
@@ -536,7 +536,7 @@ fn send_rules_match_numbers_of_fds() {
     let peer = policy.for_peer(ALICE, &[]);
     for (fds, allowed) in [(0, false), (1, true), (2, true), (3, false)] {
         assert_eq!(
-            peer.may_send(&Facts { fds, ..call() }, &[]),
+            peer.may_send(&Facts { fds, ..call() }, &names(&[])),
             allowed,
             "{fds} fds"
         );
@@ -560,7 +560,7 @@ fn receive_rules_match_senders_and_messages() {
     let service = names(&["org.example.Service"]);
     assert!(peer.may_receive(&call(), &service));
     assert!(!peer.may_receive(&call(), &names(&["org.example.Other"])));
-    assert!(!peer.may_receive(&call(), &[]));
+    assert!(!peer.may_receive(&call(), &names(&[])));
     assert!(!peer.may_receive(&signal(), &service));
     assert!(!peer.may_receive(
         &Facts {
@@ -712,7 +712,7 @@ fn the_highest_match_decides_across_lists_and_sets() {
     let bob = policy.for_peer(BOB, &[]);
     assert!(bob.may_send(&call(), &service));
     assert!(!bob.may_send(&undo, &service));
-    assert!(bob.may_send(&call(), &[]));
+    assert!(bob.may_send(&call(), &names(&[])));
     // The group's prefix outranks the default rules.
     let member = policy.for_peer(BOB, &[WHEEL]);
     assert!(member.may_send(&call(), &service));
@@ -772,8 +772,8 @@ fn an_unconditional_top_rule_decides_every_message() {
     // Alice's own rule outranks the unconditional one, and has a condition.
     let alice = policy.for_peer(ALICE, &[]);
     assert!(!alice.sends_freely());
-    assert!(!alice.may_send(&call(), &[]));
-    assert!(alice.may_send(&signal(), &[]));
+    assert!(!alice.may_send(&call(), &names(&[])));
+    assert!(alice.may_send(&signal(), &names(&[])));
 }
 
 /// The rules about replies and errors are left out, so they neither decide nor keep a peer
@@ -841,7 +841,7 @@ fn the_stock_system_conf_holds_back_ordinary_users() {
             broadcast: true,
             ..signal()
         },
-        &[]
+        &names(&[])
     ));
     assert!(alice.may_send(&hello, &bus));
     assert!(!alice.may_send(&stats, &bus));
@@ -927,7 +927,7 @@ fn signal() -> Facts<'static> {
 }
 
 /// The well-known names of `names`.
-fn names(names: &[&str]) -> Vec<OwnedWellKnownName> {
+fn names(names: &[&str]) -> BTreeSet<OwnedWellKnownName> {
     names
         .iter()
         .map(|name| OwnedWellKnownName::try_from(*name).expect("should be a well-known name"))

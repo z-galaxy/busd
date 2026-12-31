@@ -328,6 +328,9 @@ impl<'r> Router<'r> {
             (_, Party::Bus(_)) => self.unforwarded.to_bus.push(msg.clone()),
             (Party::Bus(_), Party::Peer(receiver)) => self.outbox.queue_own(receiver.client(), msg),
             (Party::Peer(sender), Party::Peer(receiver)) => {
+                // The record of a call counts for the user of the receiver. If the bus has to make
+                // room for it, it writes to the receiver too.
+                self.outbox.add(receiver.client());
                 let serial = msg.primary_header().serial_num();
                 let call = expects_reply(msg)
                     .then(|| self.pending_calls.add(sender, receiver, serial))
@@ -492,4 +495,73 @@ where
     }
 
     Some(rejection)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::slice;
+
+    use anyhow::Result;
+    use ntest::timeout;
+    use zruntime::unblock;
+
+    use super::*;
+    use crate::{
+        connection::Connection,
+        testing::{path_of, with_max_per_user, RawClient},
+        user::Resources,
+    };
+
+    /// Before the bus refuses to record a call, it writes what is left for the callee from before.
+    #[test]
+    #[timeout(30000)]
+    fn call_to_a_client_that_just_read() {
+        let call = Message::method_call("/org/busd/Test", "Call")
+            .destination(":busd.1")
+            .build(&())
+            .unwrap();
+
+        with_client_that_just_read(|peers, client, served| {
+            // The client calls itself.
+            peers.route(served, slice::from_ref(&call));
+            assert!(client.read_available()?.ends_with(call.data()));
+
+            Ok(())
+        });
+    }
+
+    /// Run `test` with a client that has just read all that its socket held. The bus has the rest
+    /// of a message for the client, and no room for anything else until it has written that.
+    ///
+    /// The task that writes to the client has no turn while `test` runs, as nothing awaits.
+    fn with_client_that_just_read<F>(test: F)
+    where
+        F: FnOnce(&Peers, &RawClient, &Served) -> Result<()>,
+    {
+        let msg = Message::signal("/org/busd/Test", "org.busd.Test", "Sent")
+            .destination(":busd.1")
+            .build(&"a".repeat(2000))
+            .unwrap();
+        let mut room = Connection::RESOURCES;
+        room += Resources::message(msg.data().len(), 0);
+        let max = Resources {
+            num_bytes: room.num_bytes,
+            ..Resources::MAX_PER_USER
+        };
+
+        crate::testing::block_on(with_max_per_user(max, |bus| async move {
+            let path = path_of(bus.address());
+            let (client, name) = unblock(move || RawClient::connect(&path)).await?;
+            let peers = bus.peers();
+            let served = Served::new(&peers.routing().peers[&name]);
+            let connection = peers.routing().peers[&name].client().connection().clone();
+
+            while connection.unwritten_len() == 0 {
+                peers.send_from_bus(slice::from_ref(&msg));
+            }
+            client.read_available()?;
+
+            test(peers, &client, &served)
+        }));
+    }
 }

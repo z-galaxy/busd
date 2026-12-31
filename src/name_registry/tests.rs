@@ -1,4 +1,7 @@
+use zbus::fdo::Error;
+
 use super::*;
+use crate::user::Users;
 
 /// The peaks follow the names that have an owner, and the names that one owner has, and only
 /// ever go up.
@@ -156,17 +159,13 @@ fn peaks_of_names_released_to_the_queue() {
 #[test]
 fn peaks_of_names_inserted() {
     let mut registry = NameRegistry::default();
-    let owner = |name: &str| NameOwner::new(name.try_into().unwrap(), false, false);
     for (name, owner_name) in [
         ("org.busd.One", ":busd.1"),
         ("org.busd.Two", ":busd.1"),
         ("org.busd.Three", ":busd.2"),
     ] {
-        registry.insert(
-            name.try_into().unwrap(),
-            owner(owner_name),
-            [owner(":busd.3")],
-        );
+        let owners = [owner_name, ":busd.3"].map(owner);
+        registry.insert(name.try_into().unwrap(), owners);
     }
 
     assert_eq!(
@@ -306,6 +305,50 @@ fn queueing_twice_is_queueing_once() {
     assert_eq!(registry.lookup(&name), None);
 }
 
+/// A peer in the queue of a name leaves it if it asks for the name again, but not to queue. It
+/// doesn't get the name later.
+#[test]
+fn asking_not_to_queue_leaves_the_queue() {
+    let mut registry = NameRegistry::default();
+    let flags = RequestNameFlags::empty();
+    for peer in [":busd.1", ":busd.2", ":busd.3"] {
+        request(&mut registry, "org.busd.One", peer, flags);
+    }
+    let unqueued = RequestNameFlags::DO_NOT_QUEUE;
+    let (reply, changed) = request(&mut registry, "org.busd.One", ":busd.2", unqueued);
+    assert_eq!(reply, RequestNameReply::Exists);
+    assert!(changed.is_none());
+    assert_eq!(queue(&registry, "org.busd.One"), [":busd.3"]);
+    assert_eq!(names_of(&registry, ":busd.2"), [""; 0]);
+
+    let owner = UniqueName::try_from(":busd.1").unwrap();
+    let (_, changed) = registry.release_name("org.busd.One".try_into().unwrap(), owner);
+    assert_eq!(changed.unwrap().new_owner.unwrap(), ":busd.3");
+}
+
+/// The clients that left the queue for a name take up no room any more, however many they were.
+#[test]
+fn queue_gives_its_room_back() {
+    let mut registry = NameRegistry::default();
+    let clients: Vec<_> = (0..1000).map(|i| format!(":busd.{i}")).collect();
+    for client in &clients {
+        let flags = RequestNameFlags::empty();
+        request(&mut registry, "org.busd.One", client, flags);
+    }
+
+    // The first half own the name, one after the other. Most of the others leave the queue.
+    for client in clients[..500].iter().chain(&clients[510..750]) {
+        release(&mut registry, "org.busd.One", client);
+    }
+    for client in &clients[750..] {
+        let unqueued = RequestNameFlags::DO_NOT_QUEUE;
+        request(&mut registry, "org.busd.One", client, unqueued);
+    }
+    assert_eq!(queue(&registry, "org.busd.One"), clients[501..510]);
+    let capacity = registry.names["org.busd.One"].waiting_list.capacity();
+    assert!(capacity < 100, "{capacity}");
+}
+
 /// The registry tells how many names an owner has and the most that it had. Releasing a name
 /// keeps the peak, and `release_all`, as for a peer that disconnects, resets both.
 #[test]
@@ -421,20 +464,33 @@ fn names_of_a_peer_that_took_over_a_name_it_queued_for() {
 #[test]
 fn names_of_peers_after_names_are_inserted() {
     let mut registry = NameRegistry::default();
-    let owner = |name: &str| NameOwner::new(name.try_into().unwrap(), false, false);
-    registry.insert(
-        "org.busd.One".try_into().unwrap(),
-        owner(":busd.1"),
-        [owner(":busd.2"), owner(":busd.3")],
-    );
-    registry.insert("org.busd.Two".try_into().unwrap(), owner(":busd.2"), []);
+    let owners = [":busd.1", ":busd.2", ":busd.3"].map(owner);
+    registry.insert("org.busd.One".try_into().unwrap(), owners);
+    registry.insert("org.busd.Two".try_into().unwrap(), [owner(":busd.2")]);
+    // Nobody is left to have this one.
+    let name = OwnedWellKnownName::try_from("org.busd.Three").unwrap();
+    registry.insert(name.clone(), []);
 
+    assert_eq!(registry.lookup(&name), None);
+    assert_eq!(registry.all_names().len(), 2);
     assert_eq!(names_of(&registry, ":busd.1"), ["org.busd.One"]);
     assert_eq!(
         names_of(&registry, ":busd.2"),
         ["org.busd.One", "org.busd.Two"]
     );
     assert_eq!(names_of(&registry, ":busd.3"), ["org.busd.One"]);
+}
+
+/// A name that another instance of the bus hands over takes up no room for a queue if nobody queues
+/// for it.
+#[test]
+fn inserted_name_without_a_queue() {
+    let mut registry = NameRegistry::default();
+    let owners = Vec::from([owner(":busd.1")]);
+    registry.insert("org.busd.One".try_into().unwrap(), owners);
+
+    let queue = &registry.names["org.busd.One"].waiting_list;
+    assert_eq!(queue.capacity(), 0);
 }
 
 /// The bus has its own name, which nothing that the registry is asked to do takes from it.
@@ -447,13 +503,68 @@ fn names_of_the_bus() {
     request(&mut registry, "org.busd.One", fdo::BUS_NAME, flags);
     assert_eq!(names_of(&registry, fdo::BUS_NAME), [fdo::BUS_NAME]);
     release(&mut registry, "org.busd.One", fdo::BUS_NAME);
-    registry.insert(
-        "org.busd.Two".try_into().unwrap(),
-        NameOwner::new(fdo::BUS_NAME.try_into().unwrap(), false, false),
-        [],
-    );
+    registry.insert("org.busd.Two".try_into().unwrap(), [owner(fdo::BUS_NAME)]);
     release(&mut registry, "org.busd.Two", fdo::BUS_NAME);
     assert_eq!(names_of(&registry, fdo::BUS_NAME), [fdo::BUS_NAME]);
+}
+
+/// The bus keeps each name that a client owns or queues for, for the user of the client. Beyond the
+/// maximum of the user, a request fails and changes nothing.
+#[test]
+fn names_of_a_user() {
+    let mut registry = NameRegistry::default();
+    let user = Users::new(Resources {
+        num_objects: 2,
+        ..Resources::MAX_PER_USER
+    })
+    .user(1);
+    let request = |registry: &mut NameRegistry, name, owner, flags| {
+        let result = request_for(&user, registry, name, owner, flags);
+
+        match result {
+            Ok((reply, _)) => Some(reply),
+            Err(Error::LimitsExceeded(_)) => None,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let flags = RequestNameFlags::empty();
+    let replaceable = RequestNameFlags::ALLOW_REPLACEMENT;
+    let replace = RequestNameFlags::REPLACE_EXISTING;
+
+    let reply = request(&mut registry, "org.busd.One", ":busd.1", replaceable);
+    assert_eq!(reply, Some(RequestNameReply::PrimaryOwner));
+    let reply = request(&mut registry, "org.busd.One", ":busd.2", flags);
+    assert_eq!(reply, Some(RequestNameReply::InQueue));
+    // A name without an owner, a queue, and a name to take over.
+    for (name, owner, flags) in [
+        ("org.busd.Two", ":busd.2", flags),
+        ("org.busd.One", ":busd.3", flags),
+        ("org.busd.One", ":busd.3", replace),
+    ] {
+        assert_eq!(request(&mut registry, name, owner, flags), None);
+    }
+
+    // Neither of these has the bus keep more: the two clients swap their places.
+    let reply = request(&mut registry, "org.busd.One", ":busd.1", replaceable);
+    assert_eq!(reply, Some(RequestNameReply::AlreadyOwner));
+    let reply = request(&mut registry, "org.busd.One", ":busd.2", replace);
+    assert_eq!(reply, Some(RequestNameReply::PrimaryOwner));
+    assert_eq!(queue(&registry, "org.busd.One"), [":busd.1"]);
+    assert_eq!(registry.all_names().len(), 1);
+
+    // A client that leaves a queue makes room for another name, and so does the release of a name.
+    let unqueued = RequestNameFlags::DO_NOT_QUEUE;
+    let reply = request(&mut registry, "org.busd.One", ":busd.1", unqueued);
+    assert_eq!(reply, Some(RequestNameReply::Exists));
+    let reply = request(&mut registry, "org.busd.Two", ":busd.1", flags);
+    assert_eq!(reply, Some(RequestNameReply::PrimaryOwner));
+    assert_eq!(
+        request(&mut registry, "org.busd.Three", ":busd.1", flags),
+        None
+    );
+    release(&mut registry, "org.busd.Two", ":busd.1");
+    let reply = request(&mut registry, "org.busd.Three", ":busd.1", flags);
+    assert_eq!(reply, Some(RequestNameReply::PrimaryOwner));
 }
 
 /// The names of `peer` in `registry`, sorted.
@@ -494,9 +605,30 @@ fn request(
     owner: &str,
     flags: RequestNameFlags,
 ) -> (RequestNameReply, Option<NameOwnerChanged>) {
+    let user = Users::new(Resources::MAX_PER_USER).user(1);
+
+    request_for(&user, registry, name, owner, flags).unwrap()
+}
+
+/// Request `name` for `owner`, a client of `user`.
+fn request_for(
+    user: &User,
+    registry: &mut NameRegistry,
+    name: &str,
+    owner: &str,
+    flags: RequestNameFlags,
+) -> Result<(RequestNameReply, Option<NameOwnerChanged>)> {
     registry.request_name(
         name.try_into().unwrap(),
         UniqueName::try_from(owner).unwrap(),
         flags,
+        user,
     )
+}
+
+/// The client `name` as one that owns or queues for a name.
+fn owner(name: &str) -> NameOwner {
+    let user = Users::new(Resources::MAX_PER_USER).user(1);
+
+    NameOwner::new(name.try_into().unwrap(), RequestNameFlags::empty(), &user).unwrap()
 }

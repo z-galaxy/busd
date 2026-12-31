@@ -10,7 +10,7 @@ use zbus::{
     names::{OwnedUniqueName, UniqueName},
     Message,
 };
-use zruntime::EventListener;
+use zruntime::{yield_now, EventListener};
 
 use super::{pending_calls::PendingCall, Peers};
 use crate::{
@@ -105,44 +105,70 @@ impl Peers {
                 break false;
             }
         };
-        if canceled {
-            self.serve_on(peer_stream.into_inner(), served.unique_name)
-                .await;
+        // If the peer went, this lets go of its reader. The clean-up after the peer can take a
+        // while.
+        let reader = canceled.then(|| peer_stream.into_inner());
+        if let Some(reader) = reader {
+            self.serve_on(reader, served.unique_name).await;
 
             return Ok(());
         }
         trace!("Peer `{}` disconnected", served.unique_name);
 
+        self.release_most_names(&served.unique_name).await;
         // Stream is done means the peer disconnected, unless the peer sent a message that gets it
         // disconnected. Remove it from the list of peers, or from that of the monitors if it became
-        // one meanwhile. That, and the end of its stream, close its connection, once the peer took
-        // what is left to write to it.
-        let left = {
+        // one meanwhile. That closes its connection, once the peer took what is left to write to
+        // it.
+        let names_changes = {
             let mut routing = self.routing_mut();
-            match routing.remove_peer(served.unique_name.as_str()) {
-                Some((_, waiting)) => {
-                    let names = &mut routing.name_registry;
-                    let mut names_changes = names.release_all(served.unique_name.inner().clone());
-                    names_changes.push(NameOwnerChanged::vanished(served.unique_name));
+            if routing.remove_peer(served.unique_name.as_str()).is_some() {
+                let names = &mut routing.name_registry;
+                let mut names_changes = names.release_all(served.unique_name.inner().clone());
+                names_changes.push(NameOwnerChanged::vanished(served.unique_name));
 
-                    Some((names_changes, waiting))
-                }
-                None => {
-                    // The bus cleaned up after the peer as it turned it into a monitor, and sent
-                    // the signals then.
-                    routing.monitors.remove(&served.unique_name);
+                Some(names_changes)
+            } else {
+                // The bus cleaned up after the peer as it turned it into a monitor, and sent the
+                // signals then.
+                routing.monitors.remove(&served.unique_name);
 
-                    None
-                }
+                None
             }
         };
         // A pause waits for the client no more.
         #[cfg(target_os = "linux")]
         self.inner.paused_changed.notify(usize::MAX);
 
-        match left {
-            Some((names_changes, waiting)) => self.finish_clean_up(&names_changes, &waiting),
-            None => Ok(()),
+        let Some(names_changes) = names_changes else {
+            return Ok(());
+        };
+        // A hand-over waits for the rest of the clean-up.
+        let _chore = self.inner.chores.start();
+        self.signal_name_changes(&names_changes);
+        self.end_calls_of(served.id).await;
+
+        Ok(())
+    }
+
+    /// Release the names of the peer `unique_name` that goes, a few at a time, but for the last
+    /// few.
+    ///
+    /// The other clients have their turns meanwhile, however many names the peer has. The peer
+    /// still has the names that are left, as if it released the others itself. So each name has an
+    /// owner that the bus knows, and the signals tell of each change as it happens.
+    async fn release_most_names(&self, unique_name: &OwnedUniqueName) {
+        loop {
+            let changes = {
+                let names = &mut self.routing_mut().name_registry;
+                if names.names_of(unique_name).len() <= MAX_BATCH {
+                    return;
+                }
+
+                names.release_some(unique_name, MAX_BATCH)
+            };
+            self.signal_name_changes(&changes);
+            yield_now().await;
         }
     }
 
@@ -229,23 +255,55 @@ impl Peers {
         debug!("Monitor {} disconnected", unique_name);
     }
 
-    /// Finish cleaning up after peers that went, or a peer that became a monitor: signal
-    /// `names_changes`, the changes of the owners of their names, and then answer `waiting`, the
-    /// calls that waited for their replies, with errors.
-    pub(super) fn finish_clean_up(
-        &self,
-        names_changes: &[NameOwnerChanged],
-        waiting: &[PendingCall],
-    ) -> Result<()> {
-        let mut msgs = fdo::name_change_signals(names_changes)?;
-        // The calls won't get the replies that they waited for, so they get an error from the bus
-        // instead, as with dbus-broker, rather than wait for as long as their callers do.
-        for call in waiting {
-            msgs.push(call.no_reply()?);
+    /// End the calls of the client numbered `id`, which is no peer any more: those that waited for
+    /// its replies, and those that it made.
+    ///
+    /// The bus ends a few of them at a time. The other clients have their turns meanwhile.
+    pub(super) async fn end_calls_of(self, id: usize) {
+        let mut calls = self.routing_mut().pending_calls.remove_peer(id);
+        loop {
+            let mut batch: Vec<_> = calls.by_ref().take(MAX_BATCH).collect();
+            if batch.is_empty() {
+                return;
+            }
+            {
+                let mut routing = self.routing_mut();
+                // This takes the record of every call away. A call without a record ended
+                // meanwhile, such as because its caller went too. Nobody is left to take the
+                // errors for the calls that the client made.
+                batch.retain(|call| routing.pending_calls.remove(call) && call.caller != id);
+            }
+            self.fail_calls(&batch);
+            yield_now().await;
         }
-        self.send_from_bus(&msgs);
+    }
 
-        Ok(())
+    /// Signal `changes`, changes of the owners of names, in order.
+    pub(super) fn signal_name_changes(&self, changes: &[NameOwnerChanged]) {
+        // The signals take a lot more memory than the changes. So the bus has those of a few
+        // changes at a time.
+        for changes in changes.chunks(MAX_BATCH) {
+            match fdo::name_change_signals(changes) {
+                Ok(signals) => self.send_from_bus(&signals),
+                Err(e) => warn!("Failed to signal that names changed owners: {e}"),
+            }
+        }
+    }
+
+    /// Answer `calls` with errors. They waited for the replies of peers that are gone.
+    ///
+    /// Those replies won't come any more. An error spares the callers the wait for them.
+    /// dbus-broker does the same.
+    pub(super) fn fail_calls(&self, calls: &[PendingCall]) {
+        // The errors take a lot more memory than the calls. So the bus has those of a few calls at
+        // a time.
+        for calls in calls.chunks(MAX_BATCH) {
+            let errors = calls.iter().map(PendingCall::no_reply);
+            match errors.collect::<zbus::Result<Vec<_>>>() {
+                Ok(errors) => self.send_from_bus(&errors),
+                Err(e) => warn!("Failed to answer calls that waited on peers that went: {e}"),
+            }
+        }
     }
 
     /// Close the connection of the client `unique_name`, a peer or a monitor, right away: what is

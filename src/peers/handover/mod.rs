@@ -40,6 +40,9 @@ impl Peers {
     /// for the bus to have answered them. The calls that the tasks didn't take stay with the
     /// connections of their clients, and go to the next instance with those connections.
     ///
+    /// The pause also waits for the clients that go meanwhile, until the bus has released their
+    /// names.
+    ///
     /// From now on, the bus writes to a client only what its socket takes at once
     /// ([`Client::pause`]). What is left to write goes along with the hand-over of its connection,
     /// and the next instance writes it to the client first. So a client that doesn't read holds up
@@ -299,22 +302,35 @@ impl Peers {
         let mut waiting = Vec::new();
         {
             let mut routing = self.routing_mut();
+            let peers: HashMap<_, _> = restored
+                .iter()
+                .map(|(peer, _)| (peer.client().unique_name(), peer))
+                .collect();
             for NameState { name, owners } in names {
-                let mut owners = owners
-                    .into_iter()
-                    .map(|(unique_name, replace, do_not_queue)| {
-                        NameOwner::new(unique_name, replace, do_not_queue)
-                    });
-                let owner = owners.next().context("A name with no owner")?;
-                routing.name_registry.insert(name, owner, owners);
+                let (previous, ..) = owners.first().context("A name with no owner")?.clone();
+                // The names of the peers that went pass on to those that queue for them before the
+                // bus serves anyone, so that no call to one of those names finds its owner gone.
+                let mut left = Vec::new();
+                for (unique_name, allow_replacement, do_not_queue) in owners {
+                    let Some(peer) = peers.get(&unique_name) else {
+                        continue;
+                    };
+                    left.push(NameOwner::taken_over(
+                        unique_name,
+                        allow_replacement,
+                        do_not_queue,
+                        peer.user(),
+                    ));
+                }
+                let owner = left.first().map(|owner| owner.unique_name().clone());
+                if owner.as_ref() != Some(&previous) {
+                    let name = name.clone();
+                    let change = NameOwnerChanged::well_known(name, Some(previous), owner);
+                    names_changes.push(change);
+                }
+                routing.name_registry.insert(name, left);
             }
-            // The names of the peers that went pass on to those that queue for them before the bus
-            // serves anyone, so that no call to one of those names finds its owner gone.
-            for unique_name in gone {
-                let names = &mut routing.name_registry;
-                names_changes.extend(names.release_all(unique_name.inner().clone()));
-                names_changes.push(NameOwnerChanged::vanished(unique_name));
-            }
+            names_changes.extend(gone.into_iter().map(NameOwnerChanged::vanished));
             let peers: HashMap<_, _> = restored
                 .iter()
                 .map(|(peer, _)| (peer.client().id(), peer))
@@ -339,10 +355,9 @@ impl Peers {
                 self.insert_monitor(&mut routing, monitor, reader);
             }
         }
-        // The bus serves its clients from here on, so it goes on whatever comes.
-        if let Err(e) = self.finish_clean_up(&names_changes, &waiting) {
-            warn!("Failed to clean up after the clients that went as the bus handed over: {e}");
-        }
+        // Clean up after the clients that went as the bus handed over.
+        self.signal_name_changes(&names_changes);
+        self.fail_calls(&waiting);
         if !clients.is_empty() {
             warn!(
                 "Closing {} sockets that were handed over for no client",
@@ -403,22 +418,6 @@ impl Peers {
             );
             self.spawn_chore(serving);
         }
-    }
-
-    /// Run `future` in a task of its own, as a chore of the bus, until it is done.
-    #[track_caller]
-    fn spawn_chore<F>(&self, future: F)
-    where
-        F: Future + 'static,
-        F::Output: 'static,
-    {
-        let chore = self.inner.chores.start();
-        spawn_local(async move {
-            let _chore = chore;
-
-            future.await
-        })
-        .detach();
     }
 }
 

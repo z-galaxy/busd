@@ -33,6 +33,7 @@ use zbus::{
     address::{transport::UnixSocket, Transport},
     connection,
     fdo::ConnectionCredentials,
+    message,
     names::OwnedUniqueName,
     wire::DynamicType,
     Address, Connection, Message, OwnedGuid,
@@ -367,6 +368,26 @@ impl RawClient {
         self.read_exact_with_fds(&mut msg[16..], &mut fds)?;
 
         Ok((msg, fds))
+    }
+
+    /// Read the messages that the bus sends, up to the first that isn't a signal.
+    ///
+    /// Fails unless that one is the reply to `call`. An error is no reply.
+    pub fn ensure_replied(&self, call: &Message) -> anyhow::Result<()> {
+        let reply = loop {
+            let msg = Message::from_parts(self.read_message()?, &mut vec![])?;
+            if msg.message_type() != message::Type::Signal {
+                break msg;
+            }
+        };
+        let serial = call.primary_header().serial_num();
+        ensure!(
+            reply.message_type() == message::Type::MethodReturn
+                && reply.header().reply_serial() == Some(serial),
+            "{call:?} got {reply:?}"
+        );
+
+        Ok(())
     }
 
     /// Read what the bus has sent so far, be it whole messages or not. This leaves out the file

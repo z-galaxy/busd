@@ -356,11 +356,14 @@ fn names() -> NameRegistry {
         ("org.zbus.Owned", ":busd.1"),
         ("org.zbus.OwnedByAnother", ":busd.2"),
     ] {
-        names.request_name(
-            WellKnownName::try_from(name).unwrap(),
-            UniqueName::try_from(owner).unwrap(),
-            RequestNameFlags::empty(),
-        );
+        names
+            .request_name(
+                WellKnownName::try_from(name).unwrap(),
+                UniqueName::try_from(owner).unwrap(),
+                RequestNameFlags::empty(),
+                &user(Resources::MAX_PER_USER),
+            )
+            .unwrap();
     }
 
     names

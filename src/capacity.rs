@@ -3,14 +3,16 @@
 /// The capacity that a collection of `len` items should shrink to from `capacity`, or `None` if it
 /// should stay as it is.
 ///
-/// A [`Vec`] or a [`VecDeque`] keeps all of its room as its items go. The bus charges its users for
-/// the items alone. So a collection that a client can fill has to shrink after a burst of items.
+/// A [`Vec`], a [`VecDeque`] or a [`HashMap`] keeps all of its room as its items go. The bus
+/// charges its users for the items alone. So a collection that a client can fill has to shrink
+/// after a burst of items.
 ///
 /// A collection with room for more than 4 times its items should shrink to twice its items. It then
 /// grows or shrinks again only after many more changes. So a change costs little on average. A
 /// collection with room for 64 items or fewer stays as it is.
 ///
 /// [`VecDeque`]: std::collections::VecDeque
+/// [`HashMap`]: std::collections::HashMap
 pub(crate) fn shrunk(capacity: usize, len: usize) -> Option<usize> {
     let len = len.max(FEW);
 
