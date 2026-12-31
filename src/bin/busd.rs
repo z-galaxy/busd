@@ -70,8 +70,9 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let passed = unsafe { zoter::Passed::from_env() }?;
 
-    // Only now, as the subscriber may open file descriptors or start threads of its own.
-    busd::tracing_subscriber::init();
+    // Only now, as this opens file descriptors and starts a thread.
+    let _log = busd::tracing_subscriber::init()
+        .context("Failed to start the thread that writes the log")?;
     if let Err(e) = raised {
         warn!("Failed to raise the limit of open file descriptors: {e}");
     }

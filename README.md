@@ -116,7 +116,7 @@ multiplies each of them by `max_connections_per_user`. It ignores the other limi
 busd logs its errors, warnings and notable events, such as where it listens, to stderr. `RUST_LOG`
 asks for more, or less, with comma-separated `target=level` directives, and a bare level for the
 other targets: `RUST_LOG=busd=debug` adds the debugging logs of busd, and `RUST_LOG=warn` leaves the
-events out.
+events out. If whatever reads the log can't keep up, busd drops lines, and says in the log how many.
 
 Since auto-starting of services is not yet implemented, you'll have to start services manually:
 

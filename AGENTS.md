@@ -139,8 +139,9 @@ argument parsing via clap). Key modules:
 - **`policy/`** — the access-control policy that the bus enforces, built from the parsed one:
   who may connect, own which names, and send and receive which messages; `ids.rs` resolves
   the names of users and groups.
-- **`tracing_subscriber.rs`** — logging setup (behind the default `tracing-subscriber`
-  feature).
+- **`tracing_subscriber/`** — logging setup (behind the default `tracing-subscriber` feature).
+  A thread of its own writes the log (`writer.rs`), so that the bus never waits for whatever
+  reads it. The lines go to it through a pair of sockets, so the threads share no state.
 - **`testing.rs`** — the helpers that the tests under `tests/` share: a bus for a test to run
   against, and its clients (behind the `testing` feature, which the tests turn on).
 

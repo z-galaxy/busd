@@ -22,7 +22,7 @@ use std::{
     pin::pin,
     process::Child,
     str::FromStr,
-    sync::Once,
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -48,6 +48,7 @@ use crate::{
     peer::MAX_MESSAGE_FDS,
     peers::{Peers, WeakPeers},
     process::getuid,
+    tracing_subscriber::{self, Log},
     user::Resources,
 };
 
@@ -85,8 +86,8 @@ where
 ///
 /// The tests of a file run in one process, and a subscriber can be set only once.
 pub fn init_tracing() {
-    static INIT: Once = Once::new();
-    INIT.call_once(crate::tracing_subscriber::init);
+    static LOG: OnceLock<Log> = OnceLock::new();
+    LOG.get_or_init(|| tracing_subscriber::init().unwrap());
 }
 
 /// Run `test` against a bus of its own. `test` is given the bus's address.

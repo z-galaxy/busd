@@ -1,19 +1,32 @@
-pub fn init() {
+#[cfg(feature = "tracing-subscriber")]
+mod writer;
+
+use std::io;
+
+/// Set up the log, which goes to stderr.
+///
+/// The log is written on a thread of its own, so the bus never waits for whatever reads it.
+///
+/// # Errors
+///
+/// Fails if that thread can't start.
+pub fn init() -> io::Result<Log> {
     #[cfg(feature = "tracing-subscriber")]
     {
-        use std::io::{self, IsTerminal};
+        use std::io::IsTerminal;
 
         use tracing_subscriber::{
             filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt, FmtSubscriber,
         };
 
+        let (lines, writer) = writer::start(io::stderr())?;
         let targets = targets(std::env::var("RUST_LOG").ok().as_deref());
         // The formatter's own level filter defaults to INFO, which would cap whatever `targets`
         // lets through, so open it fully and leave the filtering to `targets`. The logs go to
         // stderr, so that stdout carries only what `--print-address` prints.
         let builder = FmtSubscriber::builder()
             .with_max_level(LevelFilter::TRACE)
-            .with_writer(io::stderr);
+            .with_writer(lines);
         // Only a terminal turns the escape codes of the colors into colors: in a journal, a file
         // or a pipe, they would clutter every line. A terminal gets them, unless `NO_COLOR` is set,
         // as the formatter has it by default.
@@ -22,7 +35,21 @@ pub fn init() {
             false => builder.with_ansi(false),
         };
         builder.finish().with(targets).init();
+
+        Ok(Log { _writer: writer })
     }
+    #[cfg(not(feature = "tracing-subscriber"))]
+    Ok(Log {})
+}
+
+/// The log that [`init`] set up.
+///
+/// Dropping this waits for up to a second until all that was logged is written. So `main` keeps it
+/// until the end of the program.
+#[derive(Debug)]
+pub struct Log {
+    #[cfg(feature = "tracing-subscriber")]
+    _writer: writer::Writer,
 }
 
 /// The levels to log each target at, as `directives`, the value of `$RUST_LOG`, set them.
