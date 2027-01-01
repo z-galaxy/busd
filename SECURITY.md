@@ -4,6 +4,9 @@
 
 We take security seriously and provide security updates for the latest version of busd.
 
+busd is not ready for production use before its 1.0 release. Until then, we publish no security
+advisories. What this document says about them applies from 1.0 on.
+
 ## Reporting a Vulnerability
 
 **Please do not report security vulnerabilities through public GitHub issues.**
