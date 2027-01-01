@@ -1,30 +1,58 @@
 # Builds busd with profile-guided optimization, as `build-pgo.sh` does for those who ship it, so
-# that a change that breaks the script, or the training of busd that it runs, shows. Only the
-# changes to what the script builds or runs, or to the script itself, run it: it builds busd twice,
-# and the clients that it trains busd with, which takes a few minutes.
+# that a change that breaks the script, or the training of busd that it runs, shows.
 name: PGO
 
 on:
   push:
     branches: [main]
-    paths: &paths
-      - build-pgo.sh
-      - Cargo.toml
-      - Cargo.lock
-      - src/**
-      - benches/common/**
-      - benches/compare/**
-      - .github/workflows/pgo.yml
   pull_request:
     branches: [main]
-    paths: *paths
 
 permissions:
   contents: read
 
 jobs:
+  # Whether the change is to what the script builds or runs, or to the script itself. Only then does
+  # the build run. It takes a few minutes, as it builds busd twice, and the clients that it trains
+  # busd with.
+  #
+  # The branch protection of main requires the check of the build. GitHub treats a skipped job as
+  # successful. But if it skips the whole workflow, pull requests wait for the check forever. So the
+  # workflow has no `paths` filter.
+  changes:
+    name: Look for what the PGO build uses
+    runs-on: ubuntu-latest
+    outputs:
+      used: ${{ steps.look.outputs.used }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A pull request is checked out as its merge into main. What that and its first parent
+          # differ in is what the pull request changes.
+          fetch-depth: 2
+      - id: look
+        name: Look at what changed
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=HEAD^1
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git fetch --quiet --depth=1 origin "$BEFORE"
+            base=$BEFORE
+          fi
+          if git diff --quiet "$base" HEAD -- build-pgo.sh Cargo.toml Cargo.lock src \
+            benches/common benches/compare .github/workflows/pgo.yml; then
+            echo "::notice::Nothing that the PGO build uses changed: it doesn't run."
+            echo used=false >> "$GITHUB_OUTPUT"
+          else
+            echo used=true >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build busd with PGO
+    needs: changes
+    # The build runs too if the job above fails. Otherwise, the check would pass without a build.
+    if: ${{ !cancelled() && needs.changes.outputs.used != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
